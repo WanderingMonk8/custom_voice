@@ -2958,19 +2958,38 @@ var DEFAULT_AMBIENCE_VOLUME = 0.25;
 function readSoundVolume(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
 }
-function soundCategoryGain(channels, kind) {
-  if (!["event", "ambience"].includes(kind) || ![1, 2].includes(channels.length) || !channels[0]?.length || channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== channels[0].length)) throw new Error("Invalid sound audio.");
-  let sum = 0;
-  let peak = 0;
-  for (const channel of channels) for (const sample of channel) {
-    if (!Number.isFinite(sample)) throw new Error("Invalid audio sample.");
-    sum += sample * sample;
-    peak = Math.max(peak, Math.abs(sample));
+var SoundLevelAccumulator = class {
+  sum = 0;
+  peak = 0;
+  samples = 0;
+  channelCount;
+  add(channels) {
+    if (![1, 2].includes(channels.length) || !channels[0]?.length || channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== channels[0].length)) throw new Error("Invalid sound audio.");
+    if (this.channelCount !== void 0 && channels.length !== this.channelCount) throw new Error("Sound channel count changed.");
+    this.channelCount = channels.length;
+    let sum = 0;
+    let peak = 0;
+    for (const channel of channels) for (const sample of channel) {
+      if (!Number.isFinite(sample)) throw new Error("Invalid audio sample.");
+      sum += sample * sample;
+      peak = Math.max(peak, Math.abs(sample));
+    }
+    this.sum += sum;
+    this.peak = Math.max(this.peak, peak);
+    this.samples += channels.length * channels[0].length;
   }
-  const rms = Math.sqrt(sum / (channels.length * channels[0].length));
-  if (rms < 1e-4 || peak === 0) return 1;
-  const target = kind === "ambience" ? 0.05 : 0.125;
-  return Math.min(kind === "ambience" ? 1 : 4, target / rms, 0.98 / peak);
+  gain(kind) {
+    if (!["event", "ambience"].includes(kind) || !this.samples) throw new Error("Invalid sound audio.");
+    const rms = Math.sqrt(this.sum / this.samples);
+    if (rms < 1e-4 || this.peak === 0) return 1;
+    const target = kind === "ambience" ? 0.05 : 0.125;
+    return Math.min(kind === "ambience" ? 1 : 4, target / rms, 0.98 / this.peak);
+  }
+};
+function soundCategoryGain(channels, kind) {
+  const level = new SoundLevelAccumulator();
+  level.add(channels);
+  return level.gain(kind);
 }
 
 // src/sound-timeline.ts
@@ -5643,13 +5662,16 @@ function setup(ctx) {
       const bytes = new Uint8Array(result.favorite.bytes);
       let decodedBuffer;
       let progressive;
+      let progressiveLevel;
       if (progressiveContext && result.favorite.kind === "ambience" && result.favorite.mime === "audio/wav" && result.chunked) {
+        progressiveLevel = new SoundLevelAccumulator();
         progressive = new ProgressiveWavDecoder(bytes.length, (format) => {
           const frames = format.dataBytes / format.blockAlign;
           if (frames * format.channels * 4 > 128 * 1024 * 1024) throw new Error("Progressive WAV exceeds memory limit.");
           decodedBuffer = progressiveContext.createBuffer(format.channels, frames, format.sampleRate);
         }, (channels, startFrame) => {
           if (!decodedBuffer) throw new Error("Progressive WAV format unavailable.");
+          progressiveLevel.add(channels);
           for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame);
         });
       }
@@ -5660,6 +5682,7 @@ function setup(ctx) {
         } catch {
           progressive = void 0;
           decodedBuffer = void 0;
+          progressiveLevel = void 0;
         }
       };
       onProgress(0, bytes.length);
@@ -5691,9 +5714,10 @@ function setup(ctx) {
           progressive.finish();
         } catch {
           decodedBuffer = void 0;
+          progressiveLevel = void 0;
         }
       }
-      return { favorite: result.favorite, bytes, decodedBuffer };
+      return { favorite: result.favorite, bytes, decodedBuffer, progressiveGain: progressiveLevel?.gain("ambience") };
     } finally {
       if (result.downloadId) void soundLibraryRequest("chat_voice_sound_download_release", { downloadId: result.downloadId }).catch(() => void 0);
     }
@@ -7332,7 +7356,7 @@ function setup(ctx) {
             const provenance = asset.favorite.provenance;
             if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance.license });
             const categoryVolume = asset.favorite.kind === "ambience" ? preferences.ambienceSoundVolume : preferences.eventSoundVolume;
-            eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: soundCategoryGain(channels, asset.favorite.kind) * categoryVolume });
+            eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume });
             soundLoadStatus.set(id, "ready");
             appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`);
           } catch {

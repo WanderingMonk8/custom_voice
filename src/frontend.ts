@@ -11,7 +11,7 @@ import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
-import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain } from './sound-mix'
+import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import {
@@ -2745,7 +2745,7 @@ export function setup(ctx: SpindleFrontendContext) {
   freesoundMore.addEventListener('click', () => { freesoundPage++; void searchFreesound(true) })
   licenseFilter.addEventListener('change', renderFreesoundPage)
 
-  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false, progressiveContext?: AudioContext): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer>; decodedBuffer?: AudioBuffer }> {
+  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false, progressiveContext?: AudioContext): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer>; decodedBuffer?: AudioBuffer; progressiveGain?: number }> {
     const result = await soundLibraryRequest('chat_voice_sound_library_read', { id, automatic })
     try {
     if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
@@ -2753,20 +2753,23 @@ export function setup(ctx: SpindleFrontendContext) {
     const bytes = new Uint8Array(result.favorite.bytes)
     let decodedBuffer: AudioBuffer | undefined
     let progressive: ProgressiveWavDecoder | undefined
+    let progressiveLevel: SoundLevelAccumulator | undefined
     if (progressiveContext && result.favorite.kind === 'ambience' && result.favorite.mime === 'audio/wav' && result.chunked) {
+      progressiveLevel = new SoundLevelAccumulator()
       progressive = new ProgressiveWavDecoder(bytes.length, format => {
         const frames = format.dataBytes / format.blockAlign
         if (frames * format.channels * 4 > 128 * 1024 * 1024) throw new Error('Progressive WAV exceeds memory limit.')
         decodedBuffer = progressiveContext.createBuffer(format.channels, frames, format.sampleRate)
       }, (channels, startFrame) => {
         if (!decodedBuffer) throw new Error('Progressive WAV format unavailable.')
+        progressiveLevel!.add(channels)
         for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame)
       })
     }
     const decodePrefix = (length: number) => {
       if (!progressive) return
       try { progressive.push(bytes.subarray(0, length)) }
-      catch { progressive = undefined; decodedBuffer = undefined }
+      catch { progressive = undefined; decodedBuffer = undefined; progressiveLevel = undefined }
     }
     onProgress(0, bytes.length)
     const decode = (audio: string, offset: number) => {
@@ -2794,9 +2797,9 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     if (progressive) {
       try { progressive.finish() }
-      catch { decodedBuffer = undefined }
+      catch { decodedBuffer = undefined; progressiveLevel = undefined }
     }
-    return { favorite: result.favorite, bytes, decodedBuffer }
+    return { favorite: result.favorite, bytes, decodedBuffer, progressiveGain: progressiveLevel?.gain('ambience') }
     } finally {
       if (result.downloadId) void soundLibraryRequest('chat_voice_sound_download_release', { downloadId: result.downloadId }).catch(() => undefined)
     }
@@ -4489,7 +4492,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const provenance = asset.favorite.provenance
           if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
           const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
-          eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: soundCategoryGain(channels, asset.favorite.kind) * categoryVolume })
+          eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume })
           soundLoadStatus.set(id, 'ready')
           appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`)
         } catch { if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }

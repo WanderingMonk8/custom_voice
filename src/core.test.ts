@@ -10,7 +10,7 @@ import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
-import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain } from './sound-mix'
+import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavDecoder } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
@@ -92,6 +92,18 @@ test('progressive WAV inspection and decoding work from independent frame chunks
   assert.throws(() => truncated.push(wav.subarray(0, 44)))
   view.setUint16(20, 6, true)
   assert.throws(() => inspectProgressiveWav(wav))
+})
+
+test('incremental sound normalization matches complete stereo audio', () => {
+  const channels = [new Float32Array([0.1, -0.2, 0.3, 0.4]), new Float32Array([-0.1, 0.2, -0.3, 0.4])]
+  const level = new SoundLevelAccumulator()
+  level.add(channels.map(channel => channel.subarray(0, 1)))
+  level.add(channels.map(channel => channel.subarray(1, 3)))
+  level.add(channels.map(channel => channel.subarray(3)))
+  for (const kind of ['ambience', 'event'] as const) assert.ok(Math.abs(level.gain(kind) - soundCategoryGain(channels, kind)) < 1e-12)
+  assert.throws(() => level.add([new Float32Array([0.1])]))
+  assert.throws(() => new SoundLevelAccumulator().gain('ambience'))
+  assert.throws(() => new SoundLevelAccumulator().add([new Float32Array([NaN])]))
 })
 
 test('sound library source tabs show one panel and retain existing controls', () => {

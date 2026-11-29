@@ -68,21 +68,44 @@ export function readSoundVolume(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback
 }
 
+/** Accumulates the same category-level statistics across independently decoded chunks. */
+export class SoundLevelAccumulator {
+  private sum = 0
+  private peak = 0
+  private samples = 0
+  private channelCount: number | undefined
+
+  add(channels: readonly Float32Array[]): void {
+    if (![1, 2].includes(channels.length) || !channels[0]?.length
+    || channels.some(channel => !(channel instanceof Float32Array) || channel.length !== channels[0].length)) throw new Error('Invalid sound audio.')
+    if (this.channelCount !== undefined && channels.length !== this.channelCount) throw new Error('Sound channel count changed.')
+    this.channelCount = channels.length
+    let sum = 0
+    let peak = 0
+    for (const channel of channels) for (const sample of channel) {
+      if (!Number.isFinite(sample)) throw new Error('Invalid audio sample.')
+      sum += sample * sample
+      peak = Math.max(peak, Math.abs(sample))
+    }
+    this.sum += sum
+    this.peak = Math.max(this.peak, peak)
+    this.samples += channels.length * channels[0].length
+  }
+
+  gain(kind: 'event' | 'ambience'): number {
+    if (!['event', 'ambience'].includes(kind) || !this.samples) throw new Error('Invalid sound audio.')
+    const rms = Math.sqrt(this.sum / this.samples)
+    if (rms < 0.0001 || this.peak === 0) return 1
+    const target = kind === 'ambience' ? 0.05 : 0.125
+    return Math.min(kind === 'ambience' ? 1 : 4, target / rms, 0.98 / this.peak)
+  }
+}
+
 /** Conservative RMS normalization targets per category; retain original PCM unchanged. */
 export function soundCategoryGain(channels: readonly Float32Array[], kind: 'event' | 'ambience'): number {
-  if (!['event', 'ambience'].includes(kind) || ![1, 2].includes(channels.length) || !channels[0]?.length
-    || channels.some(channel => !(channel instanceof Float32Array) || channel.length !== channels[0].length)) throw new Error('Invalid sound audio.')
-  let sum = 0
-  let peak = 0
-  for (const channel of channels) for (const sample of channel) {
-    if (!Number.isFinite(sample)) throw new Error('Invalid audio sample.')
-    sum += sample * sample
-    peak = Math.max(peak, Math.abs(sample))
-  }
-  const rms = Math.sqrt(sum / (channels.length * channels[0].length))
-  if (rms < 0.0001 || peak === 0) return 1
-  const target = kind === 'ambience' ? 0.05 : 0.125
-  return Math.min(kind === 'ambience' ? 1 : 4, target / rms, 0.98 / peak)
+  const level = new SoundLevelAccumulator()
+  level.add(channels)
+  return level.gain(kind)
 }
 
 /** Render a bounded PCM timeline. All input tracks must share the target sample rate. */
