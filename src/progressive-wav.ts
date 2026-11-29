@@ -26,6 +26,48 @@ export function progressiveWavChunkSchedule(expectedFrame: number, startFrame: n
   return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) }
 }
 
+export interface ProgressiveWavChunk {
+  channels: Float32Array[]
+  startFrame: number
+  sampleRate: number
+}
+
+/** Bounded, per-playback staging for chunks decoded before their cue starts. */
+export class ProgressiveWavBacklog {
+  private readonly chunks = new Map<string, ProgressiveWavChunk[]>()
+  private readonly blocked = new Set<string>()
+  private bytes = 0
+  constructor(private readonly maxBytes = 8 * 1024 * 1024) {}
+
+  add(id: string, chunk: ProgressiveWavChunk): boolean {
+    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length
+      || chunk.channels.some(channel => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length)
+      || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate)
+      || chunk.sampleRate < 8000 || chunk.sampleRate > 192000) return false
+    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0)
+    if (this.bytes + size > this.maxBytes) { this.blocked.add(id); return false }
+    const entries = this.chunks.get(id) ?? []
+    const prior = entries[entries.length - 1]
+    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
+      this.blocked.add(id)
+      return false
+    }
+    entries.push(chunk)
+    this.chunks.set(id, entries)
+    this.bytes += size
+    return true
+  }
+
+  take(id: string): ProgressiveWavChunk[] {
+    const entries = this.chunks.get(id) ?? []
+    this.chunks.delete(id)
+    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength
+    return entries
+  }
+
+  clear(): void { this.chunks.clear(); this.blocked.clear(); this.bytes = 0 }
+}
+
 /**
  * Inspect a prefix of a WAV file. Return null while more header bytes are
  * needed; reject unsupported or malformed files so callers can fall back to

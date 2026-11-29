@@ -11,7 +11,7 @@ import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeou
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
-import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
+import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -132,6 +132,21 @@ test('progressive ambience queues contiguous chunks and records underruns', () =
   assert.deepEqual(progressiveWavChunkSchedule(8000, 8000, 8000, 8000, 10, 12), { start: 12, end: 13, nextFrame: 16000, gap: 2 })
   assert.equal(progressiveWavChunkSchedule(8000, 16000, 8000, 8000, 10, 9), null)
   assert.equal(progressiveWavChunkSchedule(8000, 8000, 0, 8000, 10, 9), null)
+})
+
+test('progressive ambience backlog is bounded, contiguous and releasable', () => {
+  const backlog = new ProgressiveWavBacklog(16)
+  const chunk = (startFrame: number) => ({ channels: [new Float32Array([0.1, 0.2])], startFrame, sampleRate: 8000 })
+  assert.equal(backlog.add('creek', chunk(2)), true)
+  assert.equal(backlog.add('creek', chunk(4)), true)
+  assert.equal(backlog.add('creek', chunk(6)), false)
+  assert.equal(backlog.add('creek', chunk(8)), false)
+  assert.deepEqual(backlog.take('creek').map(entry => entry.startFrame), [2, 4])
+  assert.equal(backlog.add('other', chunk(2)), true)
+  assert.equal(backlog.add('other', chunk(8)), false)
+  backlog.clear()
+  assert.deepEqual(backlog.take('other'), [])
+  assert.equal(backlog.add('creek', chunk(2)), true)
 })
 
 test('sound library source tabs show one panel and retain existing controls', () => {

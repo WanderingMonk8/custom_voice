@@ -5,7 +5,7 @@ import type {
 import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CHUNK_BYTES, isSupportedSoundDuration, type FavoriteSound, type NewFavoriteSound } from './sound-library'
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
-import { ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
+import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
@@ -4432,9 +4432,10 @@ export function setup(ctx: SpindleFrontendContext) {
     const cueArrivalBoundary = new Map<SoundSceneCue, number>()
     const eventAssets = new Map<string, SynthesizedVoiceSegment>()
     const partialAmbience = new Set<string>()
+    const progressiveBacklog = new ProgressiveWavBacklog()
     let onSoundAssetReady: (id: string) => void = () => {}
     let finishPartialAmbience: (id: string, asset: SynthesizedVoiceSegment) => void = () => {}
-    let appendPartialAmbience: (id: string, channels: Float32Array[], startFrame: number, sampleRate: number) => void = () => {}
+    let appendPartialAmbience: (id: string, channels: Float32Array[], startFrame: number, sampleRate: number) => boolean = () => false
     const soundAssetKinds = new Map<string, 'event' | 'ambience'>()
     const soundAssetNames = new Map<string, string>()
     let soundLibrarySnapshot: FavoriteSound[] | null = null
@@ -4492,7 +4493,11 @@ export function setup(ctx: SpindleFrontendContext) {
             partialAmbience.add(id)
             eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume })
             onSoundAssetReady(id)
-          }, (channels, startFrame, sampleRate) => appendPartialAmbience(id, channels, startFrame, sampleRate))
+          }, (channels, startFrame, sampleRate) => {
+            if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels, startFrame, sampleRate)) {
+              progressiveBacklog.add(id, { channels, startFrame, sampleRate })
+            }
+          })
           if (soundWorkClosed || playback.controller.signal.aborted) return
           if (!['event', 'ambience'].includes(asset.favorite.kind)) throw new Error('Unavailable sound.')
           soundAssetNames.set(id, asset.favorite.name)
@@ -4515,11 +4520,12 @@ export function setup(ctx: SpindleFrontendContext) {
           const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume }
           eventAssets.set(id, complete)
           partialAmbience.delete(id)
+          progressiveBacklog.take(id)
           finishPartialAmbience(id, complete)
           onSoundAssetReady(id)
           soundLoadStatus.set(id, 'ready')
           appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`)
-        } catch { partialAmbience.delete(id); eventAssets.delete(id); if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }
+        } catch { partialAmbience.delete(id); progressiveBacklog.take(id); eventAssets.delete(id); if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }
       }, priority)
     }
     if ((preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 30000 && eventSourceText.trim()) {
@@ -5503,10 +5509,10 @@ export function setup(ctx: SpindleFrontendContext) {
       let activeAmbience: { key: string; id: string; gain: GainNode; partial: boolean; nextFrame: number; sampleRate: number; sources: Array<{ source: AudioBufferSourceNode; track: PlaybackTimelineTrack }> } | null = null
       appendPartialAmbience = (id, channels, startFrame, sampleRate) => {
         const current = activeAmbience
-        if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return
+        if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return false
         const previous = current.sources[current.sources.length - 1].track
         const schedule = progressiveWavChunkSchedule(current.nextFrame, startFrame, channels[0].length, sampleRate, previous.endSeconds, audioContext.currentTime)
-        if (!schedule) return
+        if (!schedule) return false
         const buffer = audioContext.createBuffer(channels.length, channels[0].length, sampleRate)
         channels.forEach((channel, index) => buffer.copyToChannel(new Float32Array(channel), index))
         const source = audioContext.createBufferSource()
@@ -5518,6 +5524,7 @@ export function setup(ctx: SpindleFrontendContext) {
         current.nextFrame = schedule.nextFrame
         capturedTimeline.push(track)
         if (schedule.gap) appendSpeakerDebugLog(`Sound timing: progressive ambience underrun=${Math.round(schedule.gap * 1000)}ms.`)
+        return true
       }
       finishPartialAmbience = (id, asset) => {
         const current = activeAmbience
@@ -5616,6 +5623,9 @@ export function setup(ctx: SpindleFrontendContext) {
             timelineUsed = true
             source.start(start)
             activeAmbience = { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial }
+            if (partial) for (const chunk of progressiveBacklog.take(instruction.assetId)) {
+              if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break
+            }
             mixedAmbienceKeys.add(instruction.key)
             const credit = soundCreditAssets.get(instruction.assetId)
             if (credit) usedSoundCredits.set(credit.soundId, credit)
@@ -5740,6 +5750,7 @@ export function setup(ctx: SpindleFrontendContext) {
     } finally {
       stopContinuousAmbience()
       soundWorkClosed = true
+      progressiveBacklog.clear()
       soundLoadQueue.cancel()
       resolveEventSelection(eventSelectionStarted ? selectedAudio : null)
       playback.finishAudible()

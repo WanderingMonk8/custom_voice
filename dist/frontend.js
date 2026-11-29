@@ -143,6 +143,43 @@ function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRa
   const start = Math.max(previousEnd, readyAt);
   return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) };
 }
+var ProgressiveWavBacklog = class {
+  constructor(maxBytes = 8 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+  }
+  chunks = /* @__PURE__ */ new Map();
+  blocked = /* @__PURE__ */ new Set();
+  bytes = 0;
+  add(id, chunk) {
+    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length || chunk.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length) || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate) || chunk.sampleRate < 8e3 || chunk.sampleRate > 192e3) return false;
+    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0);
+    if (this.bytes + size > this.maxBytes) {
+      this.blocked.add(id);
+      return false;
+    }
+    const entries = this.chunks.get(id) ?? [];
+    const prior = entries[entries.length - 1];
+    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
+      this.blocked.add(id);
+      return false;
+    }
+    entries.push(chunk);
+    this.chunks.set(id, entries);
+    this.bytes += size;
+    return true;
+  }
+  take(id) {
+    const entries = this.chunks.get(id) ?? [];
+    this.chunks.delete(id);
+    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength;
+    return entries;
+  }
+  clear() {
+    this.chunks.clear();
+    this.blocked.clear();
+    this.bytes = 0;
+  }
+};
 function inspectProgressiveWav(bytes) {
   if (bytes.length < 12) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -7286,12 +7323,12 @@ function setup(ctx) {
       const cueArrivalBoundary = /* @__PURE__ */ new Map();
       const eventAssets = /* @__PURE__ */ new Map();
       const partialAmbience = /* @__PURE__ */ new Set();
+      const progressiveBacklog = new ProgressiveWavBacklog();
       let onSoundAssetReady = () => {
       };
       let finishPartialAmbience = () => {
       };
-      let appendPartialAmbience = () => {
-      };
+      let appendPartialAmbience = () => false;
       const soundAssetKinds = /* @__PURE__ */ new Map();
       const soundAssetNames = /* @__PURE__ */ new Map();
       let soundLibrarySnapshot = null;
@@ -7365,7 +7402,11 @@ function setup(ctx) {
               partialAmbience.add(id);
               eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels2, "ambience") * preferences.ambienceSoundVolume });
               onSoundAssetReady(id);
-            }, (channels2, startFrame, sampleRate) => appendPartialAmbience(id, channels2, startFrame, sampleRate));
+            }, (channels2, startFrame, sampleRate) => {
+              if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels2, startFrame, sampleRate)) {
+                progressiveBacklog.add(id, { channels: channels2, startFrame, sampleRate });
+              }
+            });
             if (soundWorkClosed || playback.controller.signal.aborted) return;
             if (!["event", "ambience"].includes(asset.favorite.kind)) throw new Error("Unavailable sound.");
             soundAssetNames.set(id, asset.favorite.name);
@@ -7388,12 +7429,14 @@ function setup(ctx) {
             const complete = { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume };
             eventAssets.set(id, complete);
             partialAmbience.delete(id);
+            progressiveBacklog.take(id);
             finishPartialAmbience(id, complete);
             onSoundAssetReady(id);
             soundLoadStatus.set(id, "ready");
             appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`);
           } catch {
             partialAmbience.delete(id);
+            progressiveBacklog.take(id);
             eventAssets.delete(id);
             if (!soundWorkClosed && !playback.controller.signal.aborted) {
               eventAssetFailures++;
@@ -8267,10 +8310,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         let activeAmbience = null;
         appendPartialAmbience = (id, channels, startFrame, sampleRate) => {
           const current = activeAmbience;
-          if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return;
+          if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return false;
           const previous = current.sources[current.sources.length - 1].track;
           const schedule = progressiveWavChunkSchedule(current.nextFrame, startFrame, channels[0].length, sampleRate, previous.endSeconds, audioContext.currentTime);
-          if (!schedule) return;
+          if (!schedule) return false;
           const buffer = audioContext.createBuffer(channels.length, channels[0].length, sampleRate);
           channels.forEach((channel, index) => buffer.copyToChannel(new Float32Array(channel), index));
           const source = audioContext.createBufferSource();
@@ -8282,6 +8325,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           current.nextFrame = schedule.nextFrame;
           capturedTimeline.push(track);
           if (schedule.gap) appendSpeakerDebugLog(`Sound timing: progressive ambience underrun=${Math.round(schedule.gap * 1e3)}ms.`);
+          return true;
         };
         finishPartialAmbience = (id, asset) => {
           const current = activeAmbience;
@@ -8398,6 +8442,9 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               timelineUsed = true;
               source.start(start);
               activeAmbience = { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial };
+              if (partial) for (const chunk of progressiveBacklog.take(instruction.assetId)) {
+                if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break;
+              }
               mixedAmbienceKeys.add(instruction.key);
               const credit = soundCreditAssets.get(instruction.assetId);
               if (credit) usedSoundCredits.set(credit.soundId, credit);
@@ -8521,6 +8568,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       } finally {
         stopContinuousAmbience();
         soundWorkClosed = true;
+        progressiveBacklog.clear();
         soundLoadQueue.cancel();
         resolveEventSelection(eventSelectionStarted ? selectedAudio : null);
         playback.finishAudible();
