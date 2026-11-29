@@ -9,7 +9,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionAtBoundary, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
+import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -431,6 +431,8 @@ interface PlaybackPreferences {
   soundStartupWaitSeconds: number
   eventSoundVolume: number
   ambienceSoundVolume: number
+  narratorVolume: number
+  characterVolume: number
   speed: number
   volume: number
   connectionId: string
@@ -519,6 +521,8 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     soundStartupWaitSeconds: 0,
     eventSoundVolume: DEFAULT_EVENT_VOLUME,
     ambienceSoundVolume: DEFAULT_AMBIENCE_VOLUME,
+    narratorVolume: 1,
+    characterVolume: 1,
     speed: 1,
     volume: 1,
     connectionId: '',
@@ -569,6 +573,8 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     soundStartupWaitSeconds: Math.min(10, Math.max(0, Number.isFinite(Number(row.value?.chatVoiceSoundStartupWaitSeconds)) ? Number(row.value?.chatVoiceSoundStartupWaitSeconds) : 0)),
     eventSoundVolume: readSoundVolume(row.value?.chatVoiceEventSoundVolume, DEFAULT_EVENT_VOLUME),
     ambienceSoundVolume: readSoundVolume(row.value?.chatVoiceAmbienceSoundVolume, DEFAULT_AMBIENCE_VOLUME),
+    narratorVolume: readSoundVolume(row.value?.chatVoiceNarratorVolume, 1),
+    characterVolume: readSoundVolume(row.value?.chatVoiceCharacterVolume, 1),
     speed: Math.min(4, Math.max(0.25, speed)),
     volume: Math.min(1, Math.max(0, volume)),
     connectionId: globalTtsConnectionPreference(row.value ?? {}),
@@ -1837,7 +1843,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   const effectsNote = document.createElement('div')
   effectsNote.className = 'chat-voice-hint'
-  effectsNote.textContent = 'Events play between clips; ambience mixes underneath clips and may pause during buffering. When enabled, the current message and favorite sound names, descriptions, tags, types and IDs are sent to your selected LLM connection; longer messages also get a separate opening-scene request. Competing cues may be sent to the default Decision connection. Automatic online fallback is not available yet. Late or ambiguous effects are skipped.'
+  effectsNote.textContent = 'Events play between clips; ambience continues underneath speech and buffering. When enabled, the current message and favorite sound metadata are sent to your selected LLM connection, with a separate opening-scene request. Competing cues may be sent to the default Decision connection. Late or ambiguous effects may be skipped.'
   const eventSoundsLabel = document.createElement('label')
   eventSoundsLabel.className = 'chat-voice-toggle'
   const eventSoundsToggle = document.createElement('input')
@@ -1882,10 +1888,12 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   const eventSoundVolumeControl = makeSoundVolume('Event volume', DEFAULT_EVENT_VOLUME)
   const ambienceSoundVolumeControl = makeSoundVolume('Ambience volume', DEFAULT_AMBIENCE_VOLUME)
+  const narratorVolumeControl = makeSoundVolume('Narrator volume', 1)
+  const characterVolumeControl = makeSoundVolume('Character voices volume', 1)
   const volumeHint = document.createElement('div')
   volumeHint.className = 'chat-voice-hint'
   volumeHint.textContent = 'Volume applies to previews and newly generated audio. Saved recordings are unchanged until regenerated.'
-  soundEffectsPanel.append(eventSoundsLabel, eventSoundVolumeControl.container, ambienceSoundsLabel, ambienceSoundVolumeControl.container, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, volumeHint, effectsNote)
+  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote)
   const soundTabButtons: HTMLButtonElement[] = []
   const soundPanels = [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel]
   for (const [index, label] of ['Effects', 'Library', 'Advanced'].entries()) {
@@ -2504,6 +2512,8 @@ export function setup(ctx: SpindleFrontendContext) {
   let savingSoundVolumes = 0
   let eventSoundVolume = DEFAULT_EVENT_VOLUME
   let ambienceSoundVolume = DEFAULT_AMBIENCE_VOLUME
+  let narratorVolume = 1
+  let characterVolume = 1
   function updateSoundVolumeControl(control: { input: HTMLInputElement; value: HTMLElement }, label: string, volume: number): void {
     control.input.value = String(Math.round(volume * 100))
     control.value.textContent = `${label}: ${Math.round(volume * 100)}%`
@@ -2511,16 +2521,20 @@ export function setup(ctx: SpindleFrontendContext) {
   for (const [control, kind, label] of [
     [eventSoundVolumeControl, 'event', 'Event volume'],
     [ambienceSoundVolumeControl, 'ambience', 'Ambience volume'],
+    [narratorVolumeControl, 'narrator', 'Narrator volume'],
+    [characterVolumeControl, 'character', 'Character voices volume'],
   ] as const) {
     control.input.addEventListener('input', () => {
-      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : DEFAULT_AMBIENCE_VOLUME)
+      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : kind === 'ambience' ? DEFAULT_AMBIENCE_VOLUME : 1)
       if (kind === 'event') eventSoundVolume = volume
-      else ambienceSoundVolume = volume
+      else if (kind === 'ambience') ambienceSoundVolume = volume
+      else if (kind === 'narrator') narratorVolume = volume
+      else characterVolume = volume
       updateSoundVolumeControl(control, label, volume)
     })
     control.input.addEventListener('change', () => {
-      const volume = kind === 'event' ? eventSoundVolume : ambienceSoundVolume
-      const key = kind === 'event' ? 'chatVoiceEventSoundVolume' : 'chatVoiceAmbienceSoundVolume'
+      const volume = kind === 'event' ? eventSoundVolume : kind === 'ambience' ? ambienceSoundVolume : kind === 'narrator' ? narratorVolume : characterVolume
+      const key = kind === 'event' ? 'chatVoiceEventSoundVolume' : kind === 'ambience' ? 'chatVoiceAmbienceSoundVolume' : kind === 'narrator' ? 'chatVoiceNarratorVolume' : 'chatVoiceCharacterVolume'
       savingSoundVolumes++
       void updateVoiceSettings(current => ({ ...current, [key]: volume }))
         .catch(error => { setStatus(error instanceof Error ? error.message : 'Could not save sound volume.', 'error') })
@@ -4240,6 +4254,8 @@ export function setup(ctx: SpindleFrontendContext) {
     if (savingSoundVolumes) {
       preferences.eventSoundVolume = eventSoundVolume
       preferences.ambienceSoundVolume = ambienceSoundVolume
+      preferences.narratorVolume = narratorVolume
+      preferences.characterVolume = characterVolume
     }
     if (llmSettingsSaveTimer || savingLlmSettings) {
       preferences.speakerParsingMode = speakerParsingMode
@@ -5275,6 +5291,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const decodedBuffer = result.segment.decodedBuffer!
           const voiceKey = plan[index].voice.trim().toLowerCase() || '__connection-default__'
           const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
+            * (plan[index].originalSpeech === undefined ? preferences.narratorVolume : preferences.characterVolume)
           return {
             ok: true,
             segment: { ...result.segment, decodedBuffer, normalizationGain },
@@ -5431,6 +5448,7 @@ export function setup(ctx: SpindleFrontendContext) {
       eventSpans = (preferences.eventSounds || preferences.ambienceSounds) ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : []
       eventSelectionStarted = true
       let activeAmbience: { key: string; source: AudioBufferSourceNode; gain: GainNode; track: PlaybackTimelineTrack } | null = null
+      const expiredAmbienceKeys = new Set<string>()
       stopContinuousAmbience = (fade = false) => {
         if (!activeAmbience) return
         const { source, gain, track } = activeAmbience
@@ -5472,7 +5490,11 @@ export function setup(ctx: SpindleFrontendContext) {
         else if (activeAmbience?.key !== instruction.key) {
           stopContinuousAmbience(true)
           const asset = eventAssets.get(instruction.assetId)
-          if (asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === 'ambience') {
+          if (!ambienceStartIsRelevant(instruction.boundary, boundary) && !expiredAmbienceKeys.has(instruction.key)) {
+            expiredAmbienceKeys.add(instruction.key)
+            appendSpeakerDebugLog(`Sound effects: skipped late ambience at boundary ${boundary}; cue was at boundary ${instruction.boundary}.`)
+          }
+          if (ambienceStartIsRelevant(instruction.boundary, boundary) && asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === 'ambience') {
             const buffer = asset.decodedBuffer
             const source = audioContext.createBufferSource()
             const gain = audioContext.createGain()
@@ -6962,8 +6984,12 @@ export function setup(ctx: SpindleFrontendContext) {
       if (!savingSoundVolumes) {
         eventSoundVolume = preferences.eventSoundVolume
         ambienceSoundVolume = preferences.ambienceSoundVolume
+        narratorVolume = preferences.narratorVolume
+        characterVolume = preferences.characterVolume
         updateSoundVolumeControl(eventSoundVolumeControl, 'Event volume', eventSoundVolume)
         updateSoundVolumeControl(ambienceSoundVolumeControl, 'Ambience volume', ambienceSoundVolume)
+        updateSoundVolumeControl(narratorVolumeControl, 'Narrator volume', narratorVolume)
+        updateSoundVolumeControl(characterVolumeControl, 'Character voices volume', characterVolume)
       }
       llmConnections = loadedLlmConnections
       if (!favoritesSaving && !editingFavoriteVoiceId) {

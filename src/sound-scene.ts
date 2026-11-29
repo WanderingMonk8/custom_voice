@@ -236,7 +236,7 @@ export function shortlistSoundPlannerAssets(message: string, favorites: readonly
 /** Find the latest ambience instruction already reached, even if its asset was late. */
 export function ambienceInstructionAtBoundary(
   mapped: readonly { cue: SoundSceneCue; boundary: number }[], boundary: number,
-): { key: string; assetId: string } | null {
+): { key: string; assetId: string; boundary: number } | null {
   let latest: { cue: SoundSceneCue; boundary: number; index: number } | null = null
   mapped.forEach((item, index) => {
     if (item.cue.kind !== 'ambience' || item.boundary > boundary) return
@@ -244,7 +244,12 @@ export function ambienceInstructionAtBoundary(
   })
   const instruction = latest as { cue: SoundSceneCue; boundary: number; index: number } | null
   if (!instruction || instruction.cue.action !== 'play' || !instruction.cue.assetId) return null
-  return { key: `${instruction.cue.offset}:${instruction.cue.position}:${instruction.cue.assetId}`, assetId: instruction.cue.assetId }
+  return { key: `${instruction.cue.offset}:${instruction.cue.position}:${instruction.cue.assetId}`, assetId: instruction.cue.assetId, boundary: instruction.boundary }
+}
+
+/** A late start may catch up briefly; an already playing ambience is not expired. */
+export function ambienceStartIsRelevant(startBoundary: number, currentBoundary: number, maxLateBoundaries = 2): boolean {
+  return currentBoundary >= startBoundary && currentBoundary - startBoundary <= maxLateBoundaries
 }
 
 /** Insert events at voice boundaries, preserving both voice and event order. */
