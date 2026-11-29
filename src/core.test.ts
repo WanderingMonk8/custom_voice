@@ -106,6 +106,20 @@ test('incremental sound normalization matches complete stereo audio', () => {
   assert.throws(() => new SoundLevelAccumulator().add([new Float32Array([NaN])]))
 })
 
+test('captured playback handoff resumes at the source offset and loops without replaying the prefix', () => {
+  const rate = 8000
+  const source = new Float32Array([0.1, 0.2, 0.3, 0.4])
+  const tracks = [
+    { channels: [source.subarray(0, 2)], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 2 / rate },
+    { channels: [source], sampleRate: rate, gain: 1, startSeconds: 2 / rate, endSeconds: 8 / rate, sourceOffsetSeconds: 2 / rate, loop: true },
+  ]
+  const result = renderPlaybackTimeline(tracks, 8 / rate, rate)[0]
+  const expected = [0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4]
+  expected.forEach((sample, index) => assert.ok(Math.abs(result[index] - sample) < 0.00001))
+  assert.throws(() => renderPlaybackTimeline([{ ...tracks[1], sourceOffsetSeconds: 4 / rate }], 8 / rate, rate))
+  assert.throws(() => renderPlaybackTimeline([{ ...tracks[1], sourceOffsetSeconds: -1 }], 8 / rate, rate))
+})
+
 test('sound library source tabs show one panel and retain existing controls', () => {
   const panels = [{ hidden: false, content: 'uploaded favorite' }, { hidden: false, content: 'existing search results' }]
   const buttons = Array.from({ length: 2 }, () => ({ tabIndex: 0, selected: '', focused: false,

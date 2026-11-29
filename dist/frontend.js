@@ -3005,14 +3005,15 @@ function renderPlaybackTimeline(tracks, durationSeconds, sampleRate) {
   if (!Number.isSafeInteger(frames) || frames * 2 * Float32Array.BYTES_PER_ELEMENT > 128 * 1024 * 1024) throw new Error("Playback timeline exceeds supported limits.");
   const output = [new Float32Array(frames), new Float32Array(frames)];
   for (const track of tracks) {
-    if (!Number.isFinite(track.startSeconds) || !Number.isFinite(track.endSeconds) || track.startSeconds < 0 || track.endSeconds <= track.startSeconds || !Number.isSafeInteger(track.sampleRate) || track.sampleRate < 8e3 || track.sampleRate > 192e3 || !Number.isFinite(track.gain) || track.gain < 0 || track.gain > 4 || !Number.isFinite(track.fadeInSeconds ?? 0) || (track.fadeInSeconds ?? 0) < 0 || !Number.isFinite(track.fadeOutSeconds ?? 0) || (track.fadeOutSeconds ?? 0) < 0) throw new Error("Invalid playback timeline track (timing, gain, rate, or fade).");
+    if (!Number.isFinite(track.startSeconds) || !Number.isFinite(track.endSeconds) || track.startSeconds < 0 || track.endSeconds <= track.startSeconds || !Number.isSafeInteger(track.sampleRate) || track.sampleRate < 8e3 || track.sampleRate > 192e3 || !Number.isFinite(track.gain) || track.gain < 0 || track.gain > 4 || !Number.isFinite(track.sourceOffsetSeconds ?? 0) || (track.sourceOffsetSeconds ?? 0) < 0 || !Number.isFinite(track.fadeInSeconds ?? 0) || (track.fadeInSeconds ?? 0) < 0 || !Number.isFinite(track.fadeOutSeconds ?? 0) || (track.fadeOutSeconds ?? 0) < 0) throw new Error("Invalid playback timeline track (timing, gain, rate, or fade).");
     if (![1, 2].includes(track.channels.length) || !track.channels[0]?.length || track.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== track.channels[0].length)) throw new Error("Invalid playback timeline track (empty or inconsistent audio channels).");
+    if ((track.sourceOffsetSeconds ?? 0) * track.sampleRate >= track.channels[0].length) throw new Error("Invalid playback timeline track (source offset).");
     const first = Math.max(0, Math.ceil(track.startSeconds * sampleRate));
     const end = Math.min(frames, Math.ceil(track.endSeconds * sampleRate));
     const sourceFrames = track.channels[0].length;
     for (let frame = first; frame < end; frame++) {
       const elapsed = Math.max(0, frame / sampleRate - track.startSeconds);
-      const position = elapsed * track.sampleRate;
+      const position = (elapsed + (track.sourceOffsetSeconds ?? 0)) * track.sampleRate;
       if (!track.loop && position >= sourceFrames) break;
       const wrapped = track.loop ? position % sourceFrames : position;
       const lower = Math.floor(wrapped);

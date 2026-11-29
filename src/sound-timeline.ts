@@ -26,6 +26,8 @@ export interface SampledSoundClip extends SoundTimelineClip {
 export interface PlaybackTimelineTrack extends SampledSoundClip {
   startSeconds: number
   endSeconds: number
+  /** Offset within the source at playback start (used for streamed handoffs). */
+  sourceOffsetSeconds?: number
   loop?: boolean
   fadeInSeconds?: number
   fadeOutSeconds?: number
@@ -52,10 +54,12 @@ export function renderPlaybackTimeline(tracks: readonly PlaybackTimelineTrack[],
     if (!Number.isFinite(track.startSeconds) || !Number.isFinite(track.endSeconds) || track.startSeconds < 0 || track.endSeconds <= track.startSeconds
       || !Number.isSafeInteger(track.sampleRate) || track.sampleRate < 8000 || track.sampleRate > 192000
       || !Number.isFinite(track.gain) || track.gain < 0 || track.gain > 4
+      || !Number.isFinite(track.sourceOffsetSeconds ?? 0) || (track.sourceOffsetSeconds ?? 0) < 0
       || !Number.isFinite(track.fadeInSeconds ?? 0) || (track.fadeInSeconds ?? 0) < 0
       || !Number.isFinite(track.fadeOutSeconds ?? 0) || (track.fadeOutSeconds ?? 0) < 0) throw new Error('Invalid playback timeline track (timing, gain, rate, or fade).')
     if (![1, 2].includes(track.channels.length) || !track.channels[0]?.length
       || track.channels.some(channel => !(channel instanceof Float32Array) || channel.length !== track.channels[0].length)) throw new Error('Invalid playback timeline track (empty or inconsistent audio channels).')
+    if ((track.sourceOffsetSeconds ?? 0) * track.sampleRate >= track.channels[0].length) throw new Error('Invalid playback timeline track (source offset).')
     const first = Math.max(0, Math.ceil(track.startSeconds * sampleRate))
     const end = Math.min(frames, Math.ceil(track.endSeconds * sampleRate))
     const sourceFrames = track.channels[0].length
@@ -64,7 +68,7 @@ export function renderPlaybackTimeline(tracks: readonly PlaybackTimelineTrack[],
       // after ceil(), leaving a tiny negative elapsed at an exact boundary.
       // A negative sample index reads undefined and poisons the recording.
       const elapsed = Math.max(0, frame / sampleRate - track.startSeconds)
-      const position = elapsed * track.sampleRate
+      const position = (elapsed + (track.sourceOffsetSeconds ?? 0)) * track.sampleRate
       if (!track.loop && position >= sourceFrames) break
       const wrapped = track.loop ? position % sourceFrames : position
       const lower = Math.floor(wrapped)
