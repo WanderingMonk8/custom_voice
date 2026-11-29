@@ -2827,7 +2827,7 @@ function splitNarrationForSoundEvents(segments, options) {
       if (parts.length) parts[parts.length - 1] += ` ${pending}`;
       else parts.push(pending);
     }
-    if (options && eventTerms.size) {
+    if (options) {
       for (let i = 0; i < parts.length - 1; ) {
         const left = parts[i];
         const right = parts[i + 1];
@@ -2852,7 +2852,7 @@ function splitNarrationForSoundEvents(segments, options) {
     }
   }
   const maxJobs = options?.maxJobs;
-  if (Number.isSafeInteger(maxJobs) && maxJobs > 0 && (eventTerms.size || options?.cues?.length)) {
+  if (Number.isSafeInteger(maxJobs) && maxJobs > 0 && options) {
     while (result.length > maxJobs) {
       let selected = -1;
       let bestLength = Infinity;
@@ -2906,15 +2906,22 @@ function localOpeningAmbience(message, favorites) {
   const { sound, anchor, offset } = matches[0];
   return { kind: "ambience", action: "play", assetId: sound.id, anchor, offset, position: "before" };
 }
-function ambienceInstructionAtBoundary(mapped, boundary) {
-  let latest = null;
-  mapped.forEach((item, index) => {
-    if (item.cue.kind !== "ambience" || item.boundary > boundary) return;
-    if (!latest || item.boundary > latest.boundary || item.boundary === latest.boundary && index > latest.index) latest = { ...item, index };
-  });
-  const instruction = latest;
-  if (!instruction || instruction.cue.action !== "play" || !instruction.cue.assetId) return null;
-  return { key: `${instruction.cue.offset}:${instruction.cue.position}:${instruction.cue.assetId}`, assetId: instruction.cue.assetId, boundary: instruction.boundary };
+function ambienceLayerForSound(sound) {
+  const metadata = [sound.name, sound.description, ...sound.tags].join(" ");
+  return /(?:^|[^\p{L}\p{N}])(?:music|musical|piano|soundtrack|orchestra(?:l)?|symphon(?:y|ic)|guitar|violin|cello|melody|instrumental|song|jazz)(?=$|[^\p{L}\p{N}])/iu.test(metadata) ? "music" : "environment";
+}
+function ambienceInstructionsAtBoundary(mapped, boundary, layerForAsset) {
+  const latest = { music: null, environment: null };
+  for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
+    if (cue.kind !== "ambience" || at > boundary) continue;
+    if (cue.action === "stop") {
+      latest.music = null;
+      latest.environment = null;
+      continue;
+    }
+    if (cue.assetId) latest[layerForAsset(cue.assetId)] = { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at };
+  }
+  return latest;
 }
 function ambienceStartIsRelevant(startBoundary, currentBoundary, maxLateBoundaries = 2) {
   return currentBoundary >= startBoundary && currentBoundary - startBoundary <= maxLateBoundaries;
@@ -7330,6 +7337,7 @@ function setup(ctx) {
       };
       let appendPartialAmbience = () => false;
       const soundAssetKinds = /* @__PURE__ */ new Map();
+      const soundAssetLayers = /* @__PURE__ */ new Map();
       const soundAssetNames = /* @__PURE__ */ new Map();
       let soundLibrarySnapshot = null;
       const soundCreditAssets = /* @__PURE__ */ new Map();
@@ -7346,6 +7354,7 @@ function setup(ctx) {
       logAutomaticSound(`enabled=${preferences.autoSoundLookup}, events=${preferences.eventSounds}, ambience=${preferences.ambienceSounds}, planner=${earlySoundPlan ? "requested" : "not requested"}.`);
       const automaticCache = preferences.autoSoundLookup ? soundLibraryRequest("chat_voice_sound_library_list", { automatic: true }).then((result) => {
         const entries = result.favorites ?? [];
+        for (const sound of entries) if (sound.kind === "ambience") soundAssetLayers.set(sound.id, ambienceLayerForSound(sound));
         logAutomaticSound(`cache loaded: entries=${entries.length}.`);
         return entries;
       }).catch(() => {
@@ -7398,6 +7407,7 @@ function setup(ctx) {
               const provenance2 = favorite.provenance;
               if (provenance2 && isFreesoundImportLicense(provenance2.license)) soundCreditAssets.set(id, { title: provenance2.title || favorite.name, creator: provenance2.creator, soundId: provenance2.soundId, license: isFreesoundCc0(provenance2.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance2.license });
               soundAssetKinds.set(id, "ambience");
+              soundAssetLayers.set(id, ambienceLayerForSound(favorite));
               soundAssetNames.set(id, favorite.name);
               partialAmbience.add(id);
               eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels2, "ambience") * preferences.ambienceSoundVolume });
@@ -7423,6 +7433,7 @@ function setup(ctx) {
             if (cropped !== decoded) for (let channel = 0; channel < decoded.numberOfChannels; channel++) cropped.copyToChannel(decoded.getChannelData(channel).subarray(0, frames), channel);
             const channels = Array.from({ length: cropped.numberOfChannels }, (_, channel) => cropped.getChannelData(channel));
             soundAssetKinds.set(id, asset.favorite.kind);
+            if (asset.favorite.kind === "ambience") soundAssetLayers.set(id, ambienceLayerForSound(asset.favorite));
             const provenance = asset.favorite.provenance;
             if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance.license });
             const categoryVolume = asset.favorite.kind === "ambience" ? preferences.ambienceSoundVolume : preferences.eventSoundVolume;
@@ -7451,7 +7462,10 @@ function setup(ctx) {
         void soundLibraryRequest("chat_voice_sound_library_list").then((result) => {
           appendSpeakerDebugLog(`Sound timing: local library list=${Date.now() - soundListStarted}ms.`);
           soundLibrarySnapshot = result.favorites ?? [];
-          for (const sound of result.favorites ?? []) soundAssetNames.set(sound.id, sound.name);
+          for (const sound of result.favorites ?? []) {
+            soundAssetNames.set(sound.id, sound.name);
+            if (sound.kind === "ambience") soundAssetLayers.set(sound.id, ambienceLayerForSound(sound));
+          }
           const kinds = [];
           if (preferences.eventSounds) kinds.push("event");
           if (preferences.ambienceSounds) kinds.push("ambience");
@@ -7919,7 +7933,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         if (preferences.eventSounds) {
           const recentStarts = sharedSynthesisPacer.recentStarts.filter((start) => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length;
           const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts);
-          const narrationPlan = splitNarrationForSoundEvents(plan, soundLibrarySnapshot === null ? void 0 : { eventSounds: soundLibrarySnapshot, cues: eventCues, maxJobs: remainingBudget });
+          const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget });
           if (narrationPlan.length !== plan.length) {
             appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`);
             plan.splice(0, plan.length, ...narrationPlan);
@@ -8307,9 +8321,9 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         }
         eventSpans = preferences.eventSounds || preferences.ambienceSounds ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : [];
         eventSelectionStarted = true;
-        let activeAmbience = null;
+        const activeAmbience = /* @__PURE__ */ new Map();
         appendPartialAmbience = (id, channels, startFrame, sampleRate) => {
-          const current = activeAmbience;
+          const current = [...activeAmbience.values()].find((item) => item.id === id);
           if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return false;
           const previous = current.sources[current.sources.length - 1].track;
           const schedule = progressiveWavChunkSchedule(current.nextFrame, startFrame, channels[0].length, sampleRate, previous.endSeconds, audioContext.currentTime);
@@ -8328,7 +8342,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           return true;
         };
         finishPartialAmbience = (id, asset) => {
-          const current = activeAmbience;
+          const current = [...activeAmbience.values()].find((item) => item.id === id);
           const buffer = asset.decodedBuffer;
           if (!current || current.id !== id || !current.partial || !buffer || playback.controller.signal.aborted) return;
           const prefix = current.sources[current.sources.length - 1].track;
@@ -8349,15 +8363,16 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1e3)}ms.`);
         };
         const expiredAmbienceKeys = /* @__PURE__ */ new Set();
-        stopContinuousAmbience = (fade = false) => {
-          if (!activeAmbience) return;
-          const { gain, sources, partial } = activeAmbience;
+        const stopAmbienceLayer = (layer, fade = false) => {
+          const current = activeAmbience.get(layer);
+          if (!current) return;
+          const { gain, sources, partial } = current;
           const last = sources[sources.length - 1];
           const now = audioContext.currentTime;
           if (partial && now >= last.track.endSeconds) {
             for (const item of sources) item.source.disconnect();
             gain.disconnect();
-            activeAmbience = null;
+            activeAmbience.delete(layer);
             return;
           }
           let fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0;
@@ -8402,7 +8417,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             if (!fadeSeconds) item.source.disconnect();
           }
           if (!fadeSeconds) gain.disconnect();
-          activeAmbience = null;
+          activeAmbience.delete(layer);
+        };
+        stopContinuousAmbience = (fade = false) => {
+          for (const layer of ["music", "environment"]) stopAmbienceLayer(layer, fade);
         };
         const selectEventsAt = (boundary) => {
           if (fullCues !== null && mergedPlan === null) mergedPlan = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, planReceivedAfterBoundary);
@@ -8414,10 +8432,15 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           }
           const chosen = [];
           const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
-          const instruction = ambienceInstructionAtBoundary(mapped, boundary);
-          if (!instruction) stopContinuousAmbience(true);
-          else if (activeAmbience?.key !== instruction.key) {
-            stopContinuousAmbience(true);
+          const instructions = ambienceInstructionsAtBoundary(mapped, boundary, (id) => soundAssetLayers.get(id) ?? "environment");
+          for (const layer of ["music", "environment"]) {
+            const instruction = instructions[layer];
+            if (!instruction) {
+              stopAmbienceLayer(layer, true);
+              continue;
+            }
+            if (activeAmbience.get(layer)?.key === instruction.key) continue;
+            stopAmbienceLayer(layer, true);
             const asset = eventAssets.get(instruction.assetId);
             if (!ambienceStartIsRelevant(instruction.boundary, boundary) && !expiredAmbienceKeys.has(instruction.key)) {
               expiredAmbienceKeys.add(instruction.key);
@@ -8441,7 +8464,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               capturedTimeline.push(track);
               timelineUsed = true;
               source.start(start);
-              activeAmbience = { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial };
+              activeAmbience.set(layer, { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial });
               if (partial) for (const chunk of progressiveBacklog.take(instruction.assetId)) {
                 if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break;
               }

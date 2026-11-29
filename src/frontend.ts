@@ -10,7 +10,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
+import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceLayerForSound, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type AmbienceLayer, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -4437,6 +4437,7 @@ export function setup(ctx: SpindleFrontendContext) {
     let finishPartialAmbience: (id: string, asset: SynthesizedVoiceSegment) => void = () => {}
     let appendPartialAmbience: (id: string, channels: Float32Array[], startFrame: number, sampleRate: number) => boolean = () => false
     const soundAssetKinds = new Map<string, 'event' | 'ambience'>()
+    const soundAssetLayers = new Map<string, AmbienceLayer>()
     const soundAssetNames = new Map<string, string>()
     let soundLibrarySnapshot: FavoriteSound[] | null = null
     const soundCreditAssets = new Map<string, NonNullable<SavedAudioRecord['soundCredits']>[number]>()
@@ -4452,7 +4453,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     logAutomaticSound(`enabled=${preferences.autoSoundLookup}, events=${preferences.eventSounds}, ambience=${preferences.ambienceSounds}, planner=${earlySoundPlan ? 'requested' : 'not requested'}.`)
     const automaticCache = preferences.autoSoundLookup
-      ? soundLibraryRequest('chat_voice_sound_library_list', { automatic: true }).then(result => { const entries = result.favorites ?? []; logAutomaticSound(`cache loaded: entries=${entries.length}.`); return entries }).catch(() => { logAutomaticSound('cache read failed; continuing with an empty cache.'); return [] as FavoriteSound[] })
+      ? soundLibraryRequest('chat_voice_sound_library_list', { automatic: true }).then(result => { const entries = result.favorites ?? []; for (const sound of entries) if (sound.kind === 'ambience') soundAssetLayers.set(sound.id, ambienceLayerForSound(sound)); logAutomaticSound(`cache loaded: entries=${entries.length}.`); return entries }).catch(() => { logAutomaticSound('cache read failed; continuing with an empty cache.'); return [] as FavoriteSound[] })
       : Promise.resolve([] as FavoriteSound[])
     let soundWorkClosed = false
     const soundLoadStatus = new Map<string, string>()
@@ -4489,6 +4490,7 @@ export function setup(ctx: SpindleFrontendContext) {
             const provenance = favorite.provenance
             if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
             soundAssetKinds.set(id, 'ambience')
+            soundAssetLayers.set(id, ambienceLayerForSound(favorite))
             soundAssetNames.set(id, favorite.name)
             partialAmbience.add(id)
             eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume })
@@ -4514,6 +4516,7 @@ export function setup(ctx: SpindleFrontendContext) {
           if (cropped !== decoded) for (let channel = 0; channel < decoded.numberOfChannels; channel++) cropped.copyToChannel(decoded.getChannelData(channel).subarray(0, frames), channel)
           const channels = Array.from({ length: cropped.numberOfChannels }, (_, channel) => cropped.getChannelData(channel))
           soundAssetKinds.set(id, asset.favorite.kind)
+          if (asset.favorite.kind === 'ambience') soundAssetLayers.set(id, ambienceLayerForSound(asset.favorite))
           const provenance = asset.favorite.provenance
           if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
           const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
@@ -4535,7 +4538,7 @@ export function setup(ctx: SpindleFrontendContext) {
       void soundLibraryRequest('chat_voice_sound_library_list').then(result => {
         appendSpeakerDebugLog(`Sound timing: local library list=${Date.now() - soundListStarted}ms.`)
         soundLibrarySnapshot = result.favorites ?? []
-        for (const sound of result.favorites ?? []) soundAssetNames.set(sound.id, sound.name)
+        for (const sound of result.favorites ?? []) { soundAssetNames.set(sound.id, sound.name); if (sound.kind === 'ambience') soundAssetLayers.set(sound.id, ambienceLayerForSound(sound)) }
         const kinds: Array<'event' | 'ambience'> = []
         if (preferences.eventSounds) kinds.push('event')
         if (preferences.ambienceSounds) kinds.push('ambience')
@@ -5082,7 +5085,7 @@ export function setup(ctx: SpindleFrontendContext) {
       if (preferences.eventSounds) {
         const recentStarts = sharedSynthesisPacer.recentStarts.filter(start => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length
         const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts)
-        const narrationPlan = splitNarrationForSoundEvents(plan, soundLibrarySnapshot === null ? undefined : { eventSounds: soundLibrarySnapshot, cues: eventCues, maxJobs: remainingBudget })
+        const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget })
         if (narrationPlan.length !== plan.length) {
           appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`)
           plan.splice(0, plan.length, ...narrationPlan)
@@ -5506,9 +5509,10 @@ export function setup(ctx: SpindleFrontendContext) {
 
       eventSpans = (preferences.eventSounds || preferences.ambienceSounds) ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : []
       eventSelectionStarted = true
-      let activeAmbience: { key: string; id: string; gain: GainNode; partial: boolean; nextFrame: number; sampleRate: number; sources: Array<{ source: AudioBufferSourceNode; track: PlaybackTimelineTrack }> } | null = null
+      type ActiveAmbience = { key: string; id: string; gain: GainNode; partial: boolean; nextFrame: number; sampleRate: number; sources: Array<{ source: AudioBufferSourceNode; track: PlaybackTimelineTrack }> }
+      const activeAmbience = new Map<AmbienceLayer, ActiveAmbience>()
       appendPartialAmbience = (id, channels, startFrame, sampleRate) => {
-        const current = activeAmbience
+        const current = [...activeAmbience.values()].find(item => item.id === id)
         if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return false
         const previous = current.sources[current.sources.length - 1].track
         const schedule = progressiveWavChunkSchedule(current.nextFrame, startFrame, channels[0].length, sampleRate, previous.endSeconds, audioContext.currentTime)
@@ -5527,7 +5531,7 @@ export function setup(ctx: SpindleFrontendContext) {
         return true
       }
       finishPartialAmbience = (id, asset) => {
-        const current = activeAmbience
+        const current = [...activeAmbience.values()].find(item => item.id === id)
         const buffer = asset.decodedBuffer
         if (!current || current.id !== id || !current.partial || !buffer || playback.controller.signal.aborted) return
         const prefix = current.sources[current.sources.length - 1].track
@@ -5548,14 +5552,15 @@ export function setup(ctx: SpindleFrontendContext) {
         appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1000)}ms.`)
       }
       const expiredAmbienceKeys = new Set<string>()
-      stopContinuousAmbience = (fade = false) => {
-        if (!activeAmbience) return
-        const { gain, sources, partial } = activeAmbience
+      const stopAmbienceLayer = (layer: AmbienceLayer, fade = false) => {
+        const current = activeAmbience.get(layer)
+        if (!current) return
+        const { gain, sources, partial } = current
         const last = sources[sources.length - 1]
         const now = audioContext.currentTime
         if (partial && now >= last.track.endSeconds) {
           for (const item of sources) item.source.disconnect()
-          gain.disconnect(); activeAmbience = null
+          gain.disconnect(); activeAmbience.delete(layer)
           return
         }
         let fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0
@@ -5588,8 +5593,9 @@ export function setup(ctx: SpindleFrontendContext) {
           if (!fadeSeconds) item.source.disconnect()
         }
         if (!fadeSeconds) gain.disconnect()
-        activeAmbience = null
+        activeAmbience.delete(layer)
       }
+      stopContinuousAmbience = (fade = false) => { for (const layer of ['music', 'environment'] as const) stopAmbienceLayer(layer, fade) }
       const selectEventsAt = (boundary: number): SynthesizedVoiceSegment[] => {
         if (fullCues !== null && mergedPlan === null) mergedPlan = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, planReceivedAfterBoundary)
         if (mergedPlan !== null) eventCues = mergedPlan
@@ -5597,10 +5603,12 @@ export function setup(ctx: SpindleFrontendContext) {
         if (!eventCues.length) { stopContinuousAmbience(true); return [] }
         const chosen: SynthesizedVoiceSegment[] = []
         const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
-        const instruction = ambienceInstructionAtBoundary(mapped, boundary)
-        if (!instruction) stopContinuousAmbience(true)
-        else if (activeAmbience?.key !== instruction.key) {
-          stopContinuousAmbience(true)
+        const instructions = ambienceInstructionsAtBoundary(mapped, boundary, id => soundAssetLayers.get(id) ?? 'environment')
+        for (const layer of ['music', 'environment'] as const) {
+          const instruction = instructions[layer]
+          if (!instruction) { stopAmbienceLayer(layer, true); continue }
+          if (activeAmbience.get(layer)?.key === instruction.key) continue
+          stopAmbienceLayer(layer, true)
           const asset = eventAssets.get(instruction.assetId)
           if (!ambienceStartIsRelevant(instruction.boundary, boundary) && !expiredAmbienceKeys.has(instruction.key)) {
             expiredAmbienceKeys.add(instruction.key)
@@ -5622,7 +5630,7 @@ export function setup(ctx: SpindleFrontendContext) {
             capturedTimeline.push(track)
             timelineUsed = true
             source.start(start)
-            activeAmbience = { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial }
+            activeAmbience.set(layer, { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial })
             if (partial) for (const chunk of progressiveBacklog.take(instruction.assetId)) {
               if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break
             }

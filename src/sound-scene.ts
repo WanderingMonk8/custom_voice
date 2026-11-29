@@ -127,8 +127,9 @@ export function splitNarrationForSoundEvents(
     }
     // Commas are useful near an event, but splitting every comma can exhaust
     // the TTS request window. Keep sentence boundaries and any known cue edge.
-    // If metadata is unavailable, retain the prior conservative behavior.
-    if (options && eventTerms.size) {
+    // Without metadata, preserve known cue edges but avoid speculative comma
+    // splits; an unavailable library must not defeat the request budget.
+    if (options) {
       for (let i = 0; i < parts.length - 1;) {
         const left = parts[i]
         const right = parts[i + 1]
@@ -150,7 +151,7 @@ export function splitNarrationForSoundEvents(
     else for (const text of parts) { result.push({ ...segment, text }); groupIds.push(group) }
   }
   const maxJobs = options?.maxJobs
-  if (Number.isSafeInteger(maxJobs) && maxJobs! > 0 && (eventTerms.size || options?.cues?.length)) {
+  if (Number.isSafeInteger(maxJobs) && maxJobs! > 0 && options) {
     while (result.length > maxJobs!) {
       let selected = -1
       let bestLength = Infinity
@@ -245,6 +246,28 @@ export function ambienceInstructionAtBoundary(
   const instruction = latest as { cue: SoundSceneCue; boundary: number; index: number } | null
   if (!instruction || instruction.cue.action !== 'play' || !instruction.cue.assetId) return null
   return { key: `${instruction.cue.offset}:${instruction.cue.position}:${instruction.cue.assetId}`, assetId: instruction.cue.assetId, boundary: instruction.boundary }
+}
+
+export type AmbienceLayer = 'music' | 'environment'
+
+/** Only explicit musical metadata opts a sound into the separate music bed. */
+export function ambienceLayerForSound(sound: Pick<FavoriteSound, 'name' | 'description' | 'tags'>): AmbienceLayer {
+  const metadata = [sound.name, sound.description, ...sound.tags].join(' ')
+  return /(?:^|[^\p{L}\p{N}])(?:music|musical|piano|soundtrack|orchestra(?:l)?|symphon(?:y|ic)|guitar|violin|cello|melody|instrumental|song|jazz)(?=$|[^\p{L}\p{N}])/iu.test(metadata) ? 'music' : 'environment'
+}
+
+/** Stop cues without a layer apply to both beds; plays replace only their bed. */
+export function ambienceInstructionsAtBoundary(
+  mapped: readonly { cue: SoundSceneCue; boundary: number }[], boundary: number,
+  layerForAsset: (id: string) => AmbienceLayer,
+): Record<AmbienceLayer, { key: string; assetId: string; boundary: number } | null> {
+  const latest: Record<AmbienceLayer, { key: string; assetId: string; boundary: number } | null> = { music: null, environment: null }
+  for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
+    if (cue.kind !== 'ambience' || at > boundary) continue
+    if (cue.action === 'stop') { latest.music = null; latest.environment = null; continue }
+    if (cue.assetId) latest[layerForAsset(cue.assetId)] = { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at }
+  }
+  return latest
 }
 
 /** A late start may catch up briefly; an already playing ambience is not expired. */
