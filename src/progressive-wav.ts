@@ -1,0 +1,74 @@
+/** Metadata needed to decode a PCM WAV a frame at a time. */
+export interface ProgressiveWavFormat {
+  channels: 1 | 2
+  sampleRate: number
+  bitsPerSample: 16 | 24 | 32
+  floatingPoint: boolean
+  blockAlign: number
+  dataOffset: number
+  dataBytes: number
+}
+
+/**
+ * Inspect a prefix of a WAV file. Return null while more header bytes are
+ * needed; reject unsupported or malformed files so callers can fall back to
+ * the existing complete-file decoder. Does not require the data chunk itself.
+ */
+export function inspectProgressiveWav(bytes: Uint8Array): ProgressiveWavFormat | null {
+  if (bytes.length < 12) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const id = (offset: number) => String.fromCharCode(...bytes.subarray(offset, offset + 4))
+  if (id(0) !== 'RIFF' || id(8) !== 'WAVE') throw new Error('Not a RIFF WAV file.')
+  const fileBytes = view.getUint32(4, true) + 8
+  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error('Invalid WAV length.')
+  let format: Omit<ProgressiveWavFormat, 'dataOffset' | 'dataBytes'> | null = null
+  let offset = 12
+  while (offset + 8 <= bytes.length) {
+    const name = id(offset)
+    const size = view.getUint32(offset + 4, true)
+    const start = offset + 8
+    const end = start + size
+    if (end > fileBytes) throw new Error('WAV chunk exceeds file length.')
+    if (name === 'data') {
+      if (!format || !size || size % format.blockAlign) throw new Error('Invalid WAV data.')
+      if (size / format.blockAlign / format.sampleRate > 180) throw new Error('WAV exceeds duration limit.')
+      return { ...format, dataOffset: start, dataBytes: size }
+    }
+    if (end + (size % 2) > bytes.length) return null
+    if (name === 'fmt ') {
+      if (size < 16) throw new Error('Invalid WAV format.')
+      const encoding = view.getUint16(start, true)
+      const channels = view.getUint16(start + 2, true)
+      const sampleRate = view.getUint32(start + 4, true)
+      const blockAlign = view.getUint16(start + 12, true)
+      const bits = view.getUint16(start + 14, true)
+      if ((encoding !== 1 && encoding !== 3) || (channels !== 1 && channels !== 2)
+        || sampleRate < 8000 || sampleRate > 192000 || ![16, 24, 32].includes(bits)
+        || (encoding === 3 && bits !== 32) || blockAlign !== channels * bits / 8) throw new Error('Unsupported WAV format.')
+      format = { channels, sampleRate, bitsPerSample: bits as 16 | 24 | 32, floatingPoint: encoding === 3, blockAlign }
+    }
+    offset = end + (size % 2)
+  }
+  if (offset + 8 > fileBytes) throw new Error('WAV data chunk is missing.')
+  return null
+}
+
+/** Decode complete, frame-aligned PCM bytes without retaining earlier chunks. */
+export function decodeProgressiveWavFrames(bytes: Uint8Array, format: ProgressiveWavFormat): Float32Array[] {
+  if (!bytes.length || bytes.length % format.blockAlign) throw new Error('Incomplete WAV frame.')
+  const frames = bytes.length / format.blockAlign
+  const result = Array.from({ length: format.channels }, () => new Float32Array(frames))
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const width = format.bitsPerSample / 8
+  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
+    const at = frame * format.blockAlign + channel * width
+    let value: number
+    if (format.floatingPoint) value = view.getFloat32(at, true)
+    else if (width === 2) value = view.getInt16(at, true) / 32768
+    else if (width === 3) value = ((view.getUint8(at) | (view.getUint8(at + 1) << 8) | (view.getInt8(at + 2) << 16)) / 8388608)
+    else value = view.getInt32(at, true) / 2147483648
+    if (!Number.isFinite(value)) throw new Error('Invalid WAV sample.')
+    result[channel][frame] = Math.max(-1, Math.min(1, value))
+  }
+  return result
+}

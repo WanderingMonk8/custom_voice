@@ -11,6 +11,7 @@ import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeou
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain } from './sound-mix'
+import { decodeProgressiveWavFrames, inspectProgressiveWav } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -57,6 +58,25 @@ test('sound duration validation accepts up to three minutes', () => {
   assert.equal(isSupportedSoundDuration(0), false)
   assert.equal(isSupportedSoundDuration(Number.NaN), false)
   assert.equal(isSupportedSoundDuration(Infinity), false)
+})
+
+test('progressive WAV inspection and decoding work from independent frame chunks', () => {
+  const wav = new Uint8Array(48)
+  const view = new DataView(wav.buffer)
+  const put = (at: number, text: string) => [...text].forEach((char, index) => { wav[at + index] = char.charCodeAt(0) })
+  put(0, 'RIFF'); view.setUint32(4, 40, true); put(8, 'WAVE'); put(12, 'fmt ')
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+  view.setUint32(24, 8000, true); view.setUint32(28, 16000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+  put(36, 'data'); view.setUint32(40, 4, true); view.setInt16(44, -32768, true); view.setInt16(46, 16384, true)
+  assert.equal(inspectProgressiveWav(wav.subarray(0, 32)), null)
+  const format = inspectProgressiveWav(wav.subarray(0, 44))!
+  assert.equal(format.dataOffset, 44)
+  assert.equal(format.dataBytes, 4)
+  assert.deepEqual([...decodeProgressiveWavFrames(wav.subarray(44, 46), format)[0]], [-1])
+  assert.deepEqual([...decodeProgressiveWavFrames(wav.subarray(46), format)[0]], [0.5])
+  assert.throws(() => decodeProgressiveWavFrames(wav.subarray(44, 45), format))
+  view.setUint16(20, 6, true)
+  assert.throws(() => inspectProgressiveWav(wav))
 })
 
 test('sound library source tabs show one panel and retain existing controls', () => {
