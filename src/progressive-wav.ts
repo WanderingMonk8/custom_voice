@@ -18,6 +18,14 @@ export function progressiveWavHandoff(prefixStart: number, prefixDuration: numbe
   return { start, offset: prefixDuration, gap: Math.max(0, start - prefixEnd) }
 }
 
+/** Schedule only the next contiguous PCM chunk; a missed chunk uses the full-file fallback. */
+export function progressiveWavChunkSchedule(expectedFrame: number, startFrame: number, frames: number, sampleRate: number, previousEnd: number, readyAt: number): { start: number; end: number; nextFrame: number; gap: number } | null {
+  if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame
+    || frames <= 0 || sampleRate < 8000 || sampleRate > 192000 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null
+  const start = Math.max(previousEnd, readyAt)
+  return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) }
+}
+
 /**
  * Inspect a prefix of a WAV file. Return null while more header bytes are
  * needed; reject unsupported or malformed files so callers can fall back to
