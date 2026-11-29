@@ -11,7 +11,7 @@ import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeou
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
-import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavDecoder } from './progressive-wav'
+import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavDecoder, progressiveWavHandoff } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -118,6 +118,13 @@ test('captured playback handoff resumes at the source offset and loops without r
   expected.forEach((sample, index) => assert.ok(Math.abs(result[index] - sample) < 0.00001))
   assert.throws(() => renderPlaybackTimeline([{ ...tracks[1], sourceOffsetSeconds: 4 / rate }], 8 / rate, rate))
   assert.throws(() => renderPlaybackTimeline([{ ...tracks[1], sourceOffsetSeconds: -1 }], 8 / rate, rate))
+})
+
+test('progressive ambience handoff keeps the source offset through an underrun', () => {
+  assert.deepEqual(progressiveWavHandoff(10, 4, 11, 30), { start: 14, offset: 4, gap: 0 })
+  assert.deepEqual(progressiveWavHandoff(10, 4, 16, 30), { start: 16, offset: 4, gap: 2 })
+  assert.equal(progressiveWavHandoff(10, 4, 11, 4), null)
+  assert.equal(progressiveWavHandoff(10, 4, NaN, 30), null)
 })
 
 test('sound library source tabs show one panel and retain existing controls', () => {

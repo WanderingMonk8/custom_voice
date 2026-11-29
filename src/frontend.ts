@@ -5,7 +5,7 @@ import type {
 import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CHUNK_BYTES, isSupportedSoundDuration, type FavoriteSound, type NewFavoriteSound } from './sound-library'
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
-import { ProgressiveWavDecoder } from './progressive-wav'
+import { ProgressiveWavDecoder, progressiveWavHandoff } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
@@ -2745,7 +2745,7 @@ export function setup(ctx: SpindleFrontendContext) {
   freesoundMore.addEventListener('click', () => { freesoundPage++; void searchFreesound(true) })
   licenseFilter.addEventListener('change', renderFreesoundPage)
 
-  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false, progressiveContext?: AudioContext): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer>; decodedBuffer?: AudioBuffer; progressiveGain?: number }> {
+  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false, progressiveContext?: AudioContext, onFirstFrames?: (buffer: AudioBuffer, favorite: FavoriteSound) => void): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer>; decodedBuffer?: AudioBuffer; progressiveGain?: number }> {
     const result = await soundLibraryRequest('chat_voice_sound_library_read', { id, automatic })
     try {
     if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
@@ -2764,6 +2764,11 @@ export function setup(ctx: SpindleFrontendContext) {
         if (!decodedBuffer) throw new Error('Progressive WAV format unavailable.')
         progressiveLevel!.add(channels)
         for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame)
+        if (startFrame === 0 && onFirstFrames && channels[0].length < decodedBuffer.length) {
+          const first = progressiveContext.createBuffer(channels.length, channels[0].length, decodedBuffer.sampleRate)
+          for (let channel = 0; channel < channels.length; channel++) first.copyToChannel(new Float32Array(channels[channel]), channel)
+          onFirstFrames(first, result.favorite!)
+        }
       })
     }
     const decodePrefix = (length: number) => {
@@ -4425,6 +4430,9 @@ export function setup(ctx: SpindleFrontendContext) {
     let eventSpans: Array<{ start: number; end: number } | null> = []
     const cueArrivalBoundary = new Map<SoundSceneCue, number>()
     const eventAssets = new Map<string, SynthesizedVoiceSegment>()
+    const partialAmbience = new Set<string>()
+    let onSoundAssetReady: (id: string) => void = () => {}
+    let finishPartialAmbience: (id: string, asset: SynthesizedVoiceSegment) => void = () => {}
     const soundAssetKinds = new Map<string, 'event' | 'ambience'>()
     const soundAssetNames = new Map<string, string>()
     let soundLibrarySnapshot: FavoriteSound[] | null = null
@@ -4472,7 +4480,17 @@ export function setup(ctx: SpindleFrontendContext) {
         const loadStart = Date.now()
         soundLoadStatus.set(id, 'requesting')
         try {
-          const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => { soundLoadStatus.set(id, `transferring ${received}/${total} bytes`) }, automaticSoundIds.has(id), audioContext)
+          const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => { soundLoadStatus.set(id, `transferring ${received}/${total} bytes`) }, automaticSoundIds.has(id), audioContext, (buffer, favorite) => {
+            if (soundWorkClosed || playback.controller.signal.aborted) return
+            const channels = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))
+            const provenance = favorite.provenance
+            if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
+            soundAssetKinds.set(id, 'ambience')
+            soundAssetNames.set(id, favorite.name)
+            partialAmbience.add(id)
+            eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume })
+            onSoundAssetReady(id)
+          })
           if (soundWorkClosed || playback.controller.signal.aborted) return
           if (!['event', 'ambience'].includes(asset.favorite.kind)) throw new Error('Unavailable sound.')
           soundAssetNames.set(id, asset.favorite.name)
@@ -4492,10 +4510,14 @@ export function setup(ctx: SpindleFrontendContext) {
           const provenance = asset.favorite.provenance
           if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
           const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
-          eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume })
+          const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume }
+          eventAssets.set(id, complete)
+          partialAmbience.delete(id)
+          finishPartialAmbience(id, complete)
+          onSoundAssetReady(id)
           soundLoadStatus.set(id, 'ready')
           appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`)
-        } catch { if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }
+        } catch { partialAmbience.delete(id); eventAssets.delete(id); if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }
       }, priority)
     }
     if ((preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 30000 && eventSourceText.trim()) {
@@ -4512,15 +4534,17 @@ export function setup(ctx: SpindleFrontendContext) {
         const local = preferences.ambienceSounds ? localOpeningAmbience(eventSourceText, result.favorites ?? []) : null
         if (local?.assetId && !soundWorkClosed && !playback.controller.signal.aborted) {
           appendSpeakerDebugLog('Sound timing: local opening ambience identified; prioritizing asset.')
-          void prepareEventAsset(local.assetId, true).then(() => {
-            if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(local.assetId!) || fullCues !== null || openingPlanState === 'completed') { resolveLocalOpening(false); return }
+          const acceptLocal = () => {
+            if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(local.assetId!) || fullCues !== null || openingPlanState === 'completed') return
             localOpeningCue = local
             openingCues = [local]
             cueArrivalBoundary.set(local, lastReachedSoundBoundary)
             eventCues = [local]
             appendSpeakerDebugLog('Sound timing: local opening ambience ready; playback need not wait for the model.')
             resolveLocalOpening(true)
-          })
+          }
+          onSoundAssetReady = id => { if (id === local.assetId) acceptLocal() }
+          void prepareEventAsset(local.assetId, true).then(() => { acceptLocal(); resolveLocalOpening(false) })
         } else resolveLocalOpening(false)
         if (!soundWorkClosed && !playback.controller.signal.aborted) for (const sound of shortlistSoundAssets(eventSourceText, result.favorites ?? [], 8, kinds)) void prepareEventAsset(sound.id)
       }).catch(() => { eventAssetFailures++; resolveLocalOpening(false) })
@@ -5474,27 +5498,60 @@ export function setup(ctx: SpindleFrontendContext) {
 
       eventSpans = (preferences.eventSounds || preferences.ambienceSounds) ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : []
       eventSelectionStarted = true
-      let activeAmbience: { key: string; source: AudioBufferSourceNode; gain: GainNode; track: PlaybackTimelineTrack } | null = null
+      let activeAmbience: { key: string; id: string; source: AudioBufferSourceNode; gain: GainNode; track: PlaybackTimelineTrack; prefix?: { source: AudioBufferSourceNode; track: PlaybackTimelineTrack }; partial: boolean } | null = null
+      finishPartialAmbience = (id, asset) => {
+        const current = activeAmbience
+        const buffer = asset.decodedBuffer
+        if (!current || current.id !== id || !current.partial || !buffer || playback.controller.signal.aborted) return
+        const prefix = current.track
+        const handoff = progressiveWavHandoff(prefix.startSeconds, prefix.channels[0].length / prefix.sampleRate, audioContext.currentTime, buffer.duration)
+        if (!handoff) return
+        const source = audioContext.createBufferSource()
+        source.buffer = buffer
+        source.loop = true
+        source.connect(current.gain)
+        const { start, offset, gap } = handoff
+        const track: PlaybackTimelineTrack = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: prefix.gain, startSeconds: start, endSeconds: start, sourceOffsetSeconds: offset, loop: true }
+        capturedTimeline.push(track)
+        source.start(start, offset)
+        current.prefix = { source: current.source, track: prefix }
+        current.source = source
+        current.track = track
+        current.partial = false
+        appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1000)}ms.`)
+      }
       const expiredAmbienceKeys = new Set<string>()
       stopContinuousAmbience = (fade = false) => {
         if (!activeAmbience) return
-        const { source, gain, track } = activeAmbience
+        const { source, gain, track, prefix, partial } = activeAmbience
         const now = audioContext.currentTime
-        const fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0
+        if (partial && now >= track.endSeconds) {
+          source.disconnect(); gain.disconnect(); activeAmbience = null
+          return
+        }
+        let fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0
+        if (partial) fadeSeconds = Math.min(fadeSeconds, Math.max(0, track.endSeconds - now))
+        // A fade spanning the two independently captured sources cannot be
+        // represented by either track alone; stop immediately at that edge.
+        if (prefix && track.startSeconds > now && track.startSeconds < now + fadeSeconds) fadeSeconds = 0
         const end = now + fadeSeconds
         let finishFade: (() => void) | undefined
         let fadePromise: Promise<void> | undefined
-        track.endSeconds = Math.max(track.startSeconds, end)
+        track.endSeconds = partial ? Math.min(track.endSeconds, Math.max(track.startSeconds, end)) : Math.max(track.startSeconds, end)
+        if (prefix) prefix.track.endSeconds = Math.min(prefix.track.endSeconds, Math.max(prefix.track.startSeconds, end))
         if (fadeSeconds) {
-          track.fadeOutSeconds = fadeSeconds
+          if (end > track.startSeconds) track.fadeOutSeconds = Math.min(fadeSeconds, end - track.startSeconds)
+          if (prefix && now < prefix.track.endSeconds) prefix.track.fadeOutSeconds = Math.min(fadeSeconds, prefix.track.endSeconds - now)
           gain.gain.cancelScheduledValues(now)
-          gain.gain.setValueAtTime(track.gain * preferences.volume * ambienceFadeInLevel(track.startSeconds, now, track.fadeInSeconds ?? 0), now)
+          const fadeTrack = prefix && now < track.startSeconds ? prefix.track : track
+          gain.gain.setValueAtTime(track.gain * preferences.volume * ambienceFadeInLevel(fadeTrack.startSeconds, now, fadeTrack.fadeInSeconds ?? 0), now)
           gain.gain.linearRampToValueAtTime(0, end)
           fadePromise = new Promise<void>(resolve => { finishFade = resolve })
           pendingAmbienceFades.add(fadePromise)
           const ended = fadePromise
           source.onended = () => { source.disconnect(); gain.disconnect(); pendingAmbienceFades.delete(ended); finishFade?.() }
         }
+        try { prefix?.source.stop(end) } catch { /* prefix already ended */ }
         try { source.stop(end) } catch {
           track.endSeconds = Math.max(track.startSeconds, now)
           track.fadeOutSeconds = undefined
@@ -5527,16 +5584,17 @@ export function setup(ctx: SpindleFrontendContext) {
             const gain = audioContext.createGain()
             const start = audioContext.currentTime
             const level = asset.normalizationGain ?? 1
-            source.buffer = buffer; source.loop = true
+            const partial = partialAmbience.has(instruction.assetId)
+            source.buffer = buffer; source.loop = !partial
             gain.gain.setValueAtTime(0, start)
             gain.gain.linearRampToValueAtTime(level * preferences.volume, start + 0.25)
             source.connect(gain); gain.connect(audioContext.destination)
-            const track: PlaybackTimelineTrack = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: level, startSeconds: start, endSeconds: start, loop: true, fadeInSeconds: 0.25 }
+            const track: PlaybackTimelineTrack = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: level, startSeconds: start, endSeconds: partial ? start + buffer.duration : start, loop: !partial, fadeInSeconds: 0.25 }
             timelineOrigin ??= start
             capturedTimeline.push(track)
             timelineUsed = true
             source.start(start)
-            activeAmbience = { key: instruction.key, source, gain, track }
+            activeAmbience = { key: instruction.key, id: instruction.assetId, source, gain, track, partial }
             mixedAmbienceKeys.add(instruction.key)
             const credit = soundCreditAssets.get(instruction.assetId)
             if (credit) usedSoundCredits.set(credit.soundId, credit)

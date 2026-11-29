@@ -9,6 +9,15 @@ export interface ProgressiveWavFormat {
   dataBytes: number
 }
 
+/** Preserve source position at a prefix-to-complete handoff, including an underrun. */
+export function progressiveWavHandoff(prefixStart: number, prefixDuration: number, readyAt: number, fullDuration: number): { start: number; offset: number; gap: number } | null {
+  if (![prefixStart, prefixDuration, readyAt, fullDuration].every(Number.isFinite)
+    || prefixStart < 0 || prefixDuration <= 0 || readyAt < 0 || fullDuration <= prefixDuration) return null
+  const prefixEnd = prefixStart + prefixDuration
+  const start = Math.max(prefixEnd, readyAt)
+  return { start, offset: prefixDuration, gap: Math.max(0, start - prefixEnd) }
+}
+
 /**
  * Inspect a prefix of a WAV file. Return null while more header bytes are
  * needed; reject unsupported or malformed files so callers can fall back to

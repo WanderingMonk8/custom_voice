@@ -138,6 +138,12 @@ var SoundLoadQueue = class {
 };
 
 // src/progressive-wav.ts
+function progressiveWavHandoff(prefixStart, prefixDuration, readyAt, fullDuration) {
+  if (![prefixStart, prefixDuration, readyAt, fullDuration].every(Number.isFinite) || prefixStart < 0 || prefixDuration <= 0 || readyAt < 0 || fullDuration <= prefixDuration) return null;
+  const prefixEnd = prefixStart + prefixDuration;
+  const start = Math.max(prefixEnd, readyAt);
+  return { start, offset: prefixDuration, gap: Math.max(0, start - prefixEnd) };
+}
 function inspectProgressiveWav(bytes) {
   if (bytes.length < 12) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -5655,7 +5661,7 @@ function setup(ctx) {
     void searchFreesound(true);
   });
   licenseFilter.addEventListener("change", renderFreesoundPage);
-  async function readSoundAudio(id, isCancelled = () => false, onProgress = () => void 0, automatic = false, progressiveContext) {
+  async function readSoundAudio(id, isCancelled = () => false, onProgress = () => void 0, automatic = false, progressiveContext, onFirstFrames) {
     const result = await soundLibraryRequest("chat_voice_sound_library_read", { id, automatic });
     try {
       if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
@@ -5674,6 +5680,11 @@ function setup(ctx) {
           if (!decodedBuffer) throw new Error("Progressive WAV format unavailable.");
           progressiveLevel.add(channels);
           for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame);
+          if (startFrame === 0 && onFirstFrames && channels[0].length < decodedBuffer.length) {
+            const first = progressiveContext.createBuffer(channels.length, channels[0].length, decodedBuffer.sampleRate);
+            for (let channel = 0; channel < channels.length; channel++) first.copyToChannel(new Float32Array(channels[channel]), channel);
+            onFirstFrames(first, result.favorite);
+          }
         });
       }
       const decodePrefix = (length) => {
@@ -7274,6 +7285,11 @@ function setup(ctx) {
       let eventSpans = [];
       const cueArrivalBoundary = /* @__PURE__ */ new Map();
       const eventAssets = /* @__PURE__ */ new Map();
+      const partialAmbience = /* @__PURE__ */ new Set();
+      let onSoundAssetReady = () => {
+      };
+      let finishPartialAmbience = () => {
+      };
       const soundAssetKinds = /* @__PURE__ */ new Map();
       const soundAssetNames = /* @__PURE__ */ new Map();
       let soundLibrarySnapshot = null;
@@ -7337,7 +7353,17 @@ function setup(ctx) {
           try {
             const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => {
               soundLoadStatus.set(id, `transferring ${received}/${total} bytes`);
-            }, automaticSoundIds.has(id), audioContext);
+            }, automaticSoundIds.has(id), audioContext, (buffer, favorite) => {
+              if (soundWorkClosed || playback.controller.signal.aborted) return;
+              const channels2 = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel));
+              const provenance2 = favorite.provenance;
+              if (provenance2 && isFreesoundImportLicense(provenance2.license)) soundCreditAssets.set(id, { title: provenance2.title || favorite.name, creator: provenance2.creator, soundId: provenance2.soundId, license: isFreesoundCc0(provenance2.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance2.license });
+              soundAssetKinds.set(id, "ambience");
+              soundAssetNames.set(id, favorite.name);
+              partialAmbience.add(id);
+              eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels2, "ambience") * preferences.ambienceSoundVolume });
+              onSoundAssetReady(id);
+            });
             if (soundWorkClosed || playback.controller.signal.aborted) return;
             if (!["event", "ambience"].includes(asset.favorite.kind)) throw new Error("Unavailable sound.");
             soundAssetNames.set(id, asset.favorite.name);
@@ -7357,10 +7383,16 @@ function setup(ctx) {
             const provenance = asset.favorite.provenance;
             if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance.license });
             const categoryVolume = asset.favorite.kind === "ambience" ? preferences.ambienceSoundVolume : preferences.eventSoundVolume;
-            eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume });
+            const complete = { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume };
+            eventAssets.set(id, complete);
+            partialAmbience.delete(id);
+            finishPartialAmbience(id, complete);
+            onSoundAssetReady(id);
             soundLoadStatus.set(id, "ready");
             appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`);
           } catch {
+            partialAmbience.delete(id);
+            eventAssets.delete(id);
             if (!soundWorkClosed && !playback.controller.signal.aborted) {
               eventAssetFailures++;
               soundLoadStatus.set(id, "failed");
@@ -7381,17 +7413,21 @@ function setup(ctx) {
           const local = preferences.ambienceSounds ? localOpeningAmbience(eventSourceText, result.favorites ?? []) : null;
           if (local?.assetId && !soundWorkClosed && !playback.controller.signal.aborted) {
             appendSpeakerDebugLog("Sound timing: local opening ambience identified; prioritizing asset.");
-            void prepareEventAsset(local.assetId, true).then(() => {
-              if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(local.assetId) || fullCues !== null || openingPlanState === "completed") {
-                resolveLocalOpening(false);
-                return;
-              }
+            const acceptLocal = () => {
+              if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(local.assetId) || fullCues !== null || openingPlanState === "completed") return;
               localOpeningCue = local;
               openingCues = [local];
               cueArrivalBoundary.set(local, lastReachedSoundBoundary);
               eventCues = [local];
               appendSpeakerDebugLog("Sound timing: local opening ambience ready; playback need not wait for the model.");
               resolveLocalOpening(true);
+            };
+            onSoundAssetReady = (id) => {
+              if (id === local.assetId) acceptLocal();
+            };
+            void prepareEventAsset(local.assetId, true).then(() => {
+              acceptLocal();
+              resolveLocalOpening(false);
             });
           } else resolveLocalOpening(false);
           if (!soundWorkClosed && !playback.controller.signal.aborted) for (const sound of shortlistSoundAssets(eventSourceText, result.favorites ?? [], 8, kinds)) void prepareEventAsset(sound.id);
@@ -8227,20 +8263,52 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         eventSpans = preferences.eventSounds || preferences.ambienceSounds ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : [];
         eventSelectionStarted = true;
         let activeAmbience = null;
+        finishPartialAmbience = (id, asset) => {
+          const current = activeAmbience;
+          const buffer = asset.decodedBuffer;
+          if (!current || current.id !== id || !current.partial || !buffer || playback.controller.signal.aborted) return;
+          const prefix = current.track;
+          const handoff = progressiveWavHandoff(prefix.startSeconds, prefix.channels[0].length / prefix.sampleRate, audioContext.currentTime, buffer.duration);
+          if (!handoff) return;
+          const source = audioContext.createBufferSource();
+          source.buffer = buffer;
+          source.loop = true;
+          source.connect(current.gain);
+          const { start, offset, gap } = handoff;
+          const track = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: prefix.gain, startSeconds: start, endSeconds: start, sourceOffsetSeconds: offset, loop: true };
+          capturedTimeline.push(track);
+          source.start(start, offset);
+          current.prefix = { source: current.source, track: prefix };
+          current.source = source;
+          current.track = track;
+          current.partial = false;
+          appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1e3)}ms.`);
+        };
         const expiredAmbienceKeys = /* @__PURE__ */ new Set();
         stopContinuousAmbience = (fade = false) => {
           if (!activeAmbience) return;
-          const { source, gain, track } = activeAmbience;
+          const { source, gain, track, prefix, partial } = activeAmbience;
           const now = audioContext.currentTime;
-          const fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0;
+          if (partial && now >= track.endSeconds) {
+            source.disconnect();
+            gain.disconnect();
+            activeAmbience = null;
+            return;
+          }
+          let fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0;
+          if (partial) fadeSeconds = Math.min(fadeSeconds, Math.max(0, track.endSeconds - now));
+          if (prefix && track.startSeconds > now && track.startSeconds < now + fadeSeconds) fadeSeconds = 0;
           const end = now + fadeSeconds;
           let finishFade;
           let fadePromise;
-          track.endSeconds = Math.max(track.startSeconds, end);
+          track.endSeconds = partial ? Math.min(track.endSeconds, Math.max(track.startSeconds, end)) : Math.max(track.startSeconds, end);
+          if (prefix) prefix.track.endSeconds = Math.min(prefix.track.endSeconds, Math.max(prefix.track.startSeconds, end));
           if (fadeSeconds) {
-            track.fadeOutSeconds = fadeSeconds;
+            if (end > track.startSeconds) track.fadeOutSeconds = Math.min(fadeSeconds, end - track.startSeconds);
+            if (prefix && now < prefix.track.endSeconds) prefix.track.fadeOutSeconds = Math.min(fadeSeconds, prefix.track.endSeconds - now);
             gain.gain.cancelScheduledValues(now);
-            gain.gain.setValueAtTime(track.gain * preferences.volume * ambienceFadeInLevel(track.startSeconds, now, track.fadeInSeconds ?? 0), now);
+            const fadeTrack = prefix && now < track.startSeconds ? prefix.track : track;
+            gain.gain.setValueAtTime(track.gain * preferences.volume * ambienceFadeInLevel(fadeTrack.startSeconds, now, fadeTrack.fadeInSeconds ?? 0), now);
             gain.gain.linearRampToValueAtTime(0, end);
             fadePromise = new Promise((resolve) => {
               finishFade = resolve;
@@ -8253,6 +8321,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               pendingAmbienceFades.delete(ended);
               finishFade?.();
             };
+          }
+          try {
+            prefix?.source.stop(end);
+          } catch {
           }
           try {
             source.stop(end);
@@ -8296,18 +8368,19 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               const gain = audioContext.createGain();
               const start = audioContext.currentTime;
               const level = asset.normalizationGain ?? 1;
+              const partial = partialAmbience.has(instruction.assetId);
               source.buffer = buffer;
-              source.loop = true;
+              source.loop = !partial;
               gain.gain.setValueAtTime(0, start);
               gain.gain.linearRampToValueAtTime(level * preferences.volume, start + 0.25);
               source.connect(gain);
               gain.connect(audioContext.destination);
-              const track = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: level, startSeconds: start, endSeconds: start, loop: true, fadeInSeconds: 0.25 };
+              const track = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: level, startSeconds: start, endSeconds: partial ? start + buffer.duration : start, loop: !partial, fadeInSeconds: 0.25 };
               timelineOrigin ??= start;
               capturedTimeline.push(track);
               timelineUsed = true;
               source.start(start);
-              activeAmbience = { key: instruction.key, source, gain, track };
+              activeAmbience = { key: instruction.key, id: instruction.assetId, source, gain, track, partial };
               mixedAmbienceKeys.add(instruction.key);
               const credit = soundCreditAssets.get(instruction.assetId);
               if (credit) usedSoundCredits.set(credit.soundId, credit);
