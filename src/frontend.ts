@@ -3165,14 +3165,14 @@ export function setup(ctx: SpindleFrontendContext) {
 
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: '',
-    placeholder: 'tracker, prefix:http:, prefix:https:\nenclosed: ![ | ]',
+    placeholder: 'tracker, state:, prefix:http:\nenclosed: ![ | ]',
     rows: 3,
     ariaLabel: 'Tags, prefixes, or enclosed text to skip globally',
     onChange: () => scheduleSkippedTrackerTagsSave(),
   })
   const skippedTagsHint = document.createElement('div')
   skippedTagsHint.className = 'chat-voice-hint'
-  skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas, for example: tracker, prefix:http:, prefix:https:. A prefix skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
+  skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
   skippedTagsField.slot.append(skippedTagsHint)
 
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {

@@ -3566,6 +3566,8 @@ function normalizeTrackerTagName(value: string): string | null {
 /**
  * Parse the global exclusion setting. Each comma-separated entry is one of:
  * - a tag name (`tracker`), treated as a symmetric pair;
+ * - a tag-name prefix ending in `:` (`state:`), matching each complete
+ *   namespaced tag such as `<state:inv>...</state:inv>`;
  * - a single full tag (`<tracker>`), treated as a symmetric pair;
  * - a full pair (`<o_ledger></o_l>`), which may open and close with different
  *   names;
@@ -3698,6 +3700,19 @@ function stripTagBlock(value: string, openTag: string, closeTag: string): string
   ))
 }
 
+/** Expand a namespace prefix to complete tag names; never pair different names. */
+function stripTagFamilyBlocks(value: string, prefix: string): string {
+  const pattern = new RegExp(`\\\\?<\\s*(${escapedPattern(prefix)}[a-z0-9:._-]+)(?=\\s|/?>)[^>]*>`, 'giu')
+  const names = new Set<string>()
+  for (const match of value.matchAll(pattern)) {
+    if (match[1]) names.add(match[1].toLowerCase())
+  }
+  let result = value
+  for (const name of names) result = stripTagBlock(result, name, name)
+  // A self-closing family tag has no body, so remove just the marker.
+  return result.replace(new RegExp(`\\\\?<\\s*${escapedPattern(prefix)}[a-z0-9:._-]+(?=\\s|/?>)[^>]*?/\\s*>`, 'giu'), ' ')
+}
+
 /** Remove everything between two literal markers, such as HTML comments. */
 function stripMarkerBlock(value: string, openMarker: string, closeMarker: string): string {
   if (openMarker.toLowerCase() === closeMarker.toLowerCase()) {
@@ -3748,7 +3763,9 @@ export function stripSkippedTrackerBlocks(content: string, tagPairs: string): st
     if (pair.marker) result = stripMarkerBlock(result, pair.open, pair.close)
   }
   for (const pair of pairs) {
-    if (!pair.marker) result = stripTagBlock(result, pair.open, pair.close)
+    if (!pair.marker) result = pair.open === pair.close && pair.open.endsWith(':')
+      ? stripTagFamilyBlocks(result, pair.open)
+      : stripTagBlock(result, pair.open, pair.close)
   }
   result = result.replace(/<!--[\s\S]*?-->/g, ' ')
   const prefixes = [...decodePlaybackEntities(enclosedRules.remaining).matchAll(/(?:^|,)\s*prefix:([^,\s]+)\s*(?=,|$)/giu)]

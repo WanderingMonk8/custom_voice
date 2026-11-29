@@ -1617,6 +1617,16 @@ function stripTagBlock(value, openTag, closeTag) {
     "giu"
   ));
 }
+function stripTagFamilyBlocks(value, prefix) {
+  const pattern = new RegExp(`\\\\?<\\s*(${escapedPattern(prefix)}[a-z0-9:._-]+)(?=\\s|/?>)[^>]*>`, "giu");
+  const names = /* @__PURE__ */ new Set();
+  for (const match of value.matchAll(pattern)) {
+    if (match[1]) names.add(match[1].toLowerCase());
+  }
+  let result = value;
+  for (const name of names) result = stripTagBlock(result, name, name);
+  return result.replace(new RegExp(`\\\\?<\\s*${escapedPattern(prefix)}[a-z0-9:._-]+(?=\\s|/?>)[^>]*?/\\s*>`, "giu"), " ");
+}
 function stripMarkerBlock(value, openMarker, closeMarker) {
   if (openMarker.toLowerCase() === closeMarker.toLowerCase()) {
     const ranges = [];
@@ -1658,7 +1668,7 @@ function stripSkippedTrackerBlocks(content, tagPairs) {
     if (pair.marker) result = stripMarkerBlock(result, pair.open, pair.close);
   }
   for (const pair of pairs) {
-    if (!pair.marker) result = stripTagBlock(result, pair.open, pair.close);
+    if (!pair.marker) result = pair.open === pair.close && pair.open.endsWith(":") ? stripTagFamilyBlocks(result, pair.open) : stripTagBlock(result, pair.open, pair.close);
   }
   result = result.replace(/<!--[\s\S]*?-->/g, " ");
   const prefixes = [...decodePlaybackEntities(enclosedRules.remaining).matchAll(/(?:^|,)\s*prefix:([^,\s]+)\s*(?=,|$)/giu)].map((match) => (match[1] ?? "").toLowerCase());
@@ -6088,14 +6098,14 @@ function setup(ctx) {
   favoritePickers.add(userFavoritePicker);
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: "",
-    placeholder: "tracker, prefix:http:, prefix:https:\nenclosed: ![ | ]",
+    placeholder: "tracker, state:, prefix:http:\nenclosed: ![ | ]",
     rows: 3,
     ariaLabel: "Tags, prefixes, or enclosed text to skip globally",
     onChange: () => scheduleSkippedTrackerTagsSave()
   });
   const skippedTagsHint = document.createElement("div");
   skippedTagsHint.className = "chat-voice-hint";
-  skippedTagsHint.textContent = "Separate tag names, tag/comment marker pairs, and prefix rules with commas, for example: tracker, prefix:http:, prefix:https:. A prefix skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.";
+  skippedTagsHint.textContent = "Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.";
   skippedTagsField.slot.append(skippedTagsHint);
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
     value: "ambiguous",

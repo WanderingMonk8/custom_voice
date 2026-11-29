@@ -2843,6 +2843,18 @@ test('parses comma-separated tracker tag names and removes their contents before
   )
 })
 
+test('a namespace prefix skips each matching state tag and its content', () => {
+  const text = 'Before <state:story_notes>hidden "speech"</state:story_notes> middle <STATE:inv id="x">items <state:other>nested</state:other></STATE:inv> after <state:flag/> end <stateful:inv>keep</stateful:inv>.'
+  assert.deepEqual(parseSkippedTrackerTags('state:, tracker'), ['state:', 'tracker'])
+  assert.equal(stripSkippedTrackerBlocks(text, 'state:'), 'Before   middle   after   end <stateful:inv>keep</stateful:inv>.')
+  assert.equal(stripSkippedTrackerBlocks('A &lt;state:inv&gt;secret&lt;/state:inv&gt; B', 'STATE:'), 'A   B')
+  assert.equal(stripSkippedTrackerBlocks('A <state:inv>unfinished B', 'state:'), 'A <state:inv>unfinished B')
+  assert.equal(stripSkippedTrackerBlocks('A <state:inv>body</state:other> B', 'state:'), 'A <state:inv>body</state:other> B')
+  assert.deepEqual(parseRosterVoiceSegments('Narration. <state:story_notes>"Do not speak."</state:story_notes> "Keep this."', 'alice', [{ id: 'alice', name: 'Alice' }], 'state:'), [
+    { text: 'Narration.', speakerId: null }, { text: 'Keep this.', speakerId: 'alice' },
+  ])
+})
+
 test('skips whitespace-delimited text containing configured literal prefixes', () => {
   const setting = 'tracker, prefix:http:, prefix:https:'
   assert.deepEqual(parseSkippedTrackerTags(setting), ['tracker'])
