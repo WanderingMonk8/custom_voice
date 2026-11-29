@@ -72,3 +72,43 @@ export function decodeProgressiveWavFrames(bytes: Uint8Array, format: Progressiv
   }
   return result
 }
+
+/** Decode newly received frame-aligned data from an increasing file prefix. */
+export class ProgressiveWavDecoder {
+  private format: ProgressiveWavFormat | null = null
+  private decodedBytes = 0
+  private receivedBytes = 0
+
+  constructor(
+    private readonly totalBytes: number,
+    private readonly onFormat: (format: ProgressiveWavFormat) => void,
+    private readonly onFrames: (channels: Float32Array[], startFrame: number) => void,
+  ) {}
+
+  push(prefix: Uint8Array): void {
+    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error('Invalid progressive WAV prefix.')
+    this.receivedBytes = prefix.length
+    if (!this.format) {
+      const format = inspectProgressiveWav(prefix)
+      if (!format) return
+      if (format.dataOffset + format.dataBytes > this.totalBytes) throw new Error('Truncated WAV data.')
+      this.onFormat(format)
+      this.format = format
+    }
+    const format = this.format
+    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset))
+    const aligned = available - available % format.blockAlign
+    if (aligned > this.decodedBytes) {
+      const start = format.dataOffset + this.decodedBytes
+      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format)
+      this.onFrames(channels, this.decodedBytes / format.blockAlign)
+      this.decodedBytes = aligned
+    }
+  }
+
+  finish(): void {
+    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
+      throw new Error('Incomplete progressive WAV download.')
+    }
+  }
+}

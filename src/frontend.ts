@@ -5,6 +5,7 @@ import type {
 import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CHUNK_BYTES, isSupportedSoundDuration, type FavoriteSound, type NewFavoriteSound } from './sound-library'
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
+import { ProgressiveWavDecoder } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
@@ -2744,12 +2745,29 @@ export function setup(ctx: SpindleFrontendContext) {
   freesoundMore.addEventListener('click', () => { freesoundPage++; void searchFreesound(true) })
   licenseFilter.addEventListener('change', renderFreesoundPage)
 
-  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer> }> {
+  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false, progressiveContext?: AudioContext): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer>; decodedBuffer?: AudioBuffer }> {
     const result = await soundLibraryRequest('chat_voice_sound_library_read', { id, automatic })
     try {
     if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
     if (!result.favorite || result.favorite.id !== id || !Number.isSafeInteger(result.favorite.bytes) || result.favorite.bytes < 1 || result.favorite.bytes > MAX_FAVORITE_SOUND_BYTES) throw new Error('Invalid sound record.')
     const bytes = new Uint8Array(result.favorite.bytes)
+    let decodedBuffer: AudioBuffer | undefined
+    let progressive: ProgressiveWavDecoder | undefined
+    if (progressiveContext && result.favorite.kind === 'ambience' && result.favorite.mime === 'audio/wav' && result.chunked) {
+      progressive = new ProgressiveWavDecoder(bytes.length, format => {
+        const frames = format.dataBytes / format.blockAlign
+        if (frames * format.channels * 4 > 128 * 1024 * 1024) throw new Error('Progressive WAV exceeds memory limit.')
+        decodedBuffer = progressiveContext.createBuffer(format.channels, frames, format.sampleRate)
+      }, (channels, startFrame) => {
+        if (!decodedBuffer) throw new Error('Progressive WAV format unavailable.')
+        for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame)
+      })
+    }
+    const decodePrefix = (length: number) => {
+      if (!progressive) return
+      try { progressive.push(bytes.subarray(0, length)) }
+      catch { progressive = undefined; decodedBuffer = undefined }
+    }
     onProgress(0, bytes.length)
     const decode = (audio: string, offset: number) => {
       const binary = atob(audio)
@@ -2765,14 +2783,20 @@ export function setup(ctx: SpindleFrontendContext) {
       for (let offset = 0; offset < bytes.length;) {
         if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
         const chunk = await soundLibraryRequest('chat_voice_sound_library_read_chunk', { downloadId: result.downloadId, offset })
+        if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
         if (!chunk.audio || chunk.offset !== offset || chunk.favorite?.id !== id || chunk.favorite.bytes !== bytes.length) throw new Error('Invalid sound download response.')
         const length = decode(chunk.audio, offset)
         if (length !== Math.min(SOUND_TRANSFER_CHUNK_BYTES, bytes.length - offset)) throw new Error('Incomplete sound download chunk.')
         offset += length
+        decodePrefix(offset)
         onProgress(offset, bytes.length)
       }
     }
-    return { favorite: result.favorite, bytes }
+    if (progressive) {
+      try { progressive.finish() }
+      catch { decodedBuffer = undefined }
+    }
+    return { favorite: result.favorite, bytes, decodedBuffer }
     } finally {
       if (result.downloadId) void soundLibraryRequest('chat_voice_sound_download_release', { downloadId: result.downloadId }).catch(() => undefined)
     }
@@ -4445,14 +4469,14 @@ export function setup(ctx: SpindleFrontendContext) {
         const loadStart = Date.now()
         soundLoadStatus.set(id, 'requesting')
         try {
-          const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => { soundLoadStatus.set(id, `transferring ${received}/${total} bytes`) }, automaticSoundIds.has(id))
+          const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => { soundLoadStatus.set(id, `transferring ${received}/${total} bytes`) }, automaticSoundIds.has(id), audioContext)
           if (soundWorkClosed || playback.controller.signal.aborted) return
           if (!['event', 'ambience'].includes(asset.favorite.kind)) throw new Error('Unavailable sound.')
           soundAssetNames.set(id, asset.favorite.name)
           const transferMs = Date.now() - loadStart
           soundLoadStatus.set(id, 'decoding')
           const decodeStart = Date.now()
-          const decoded = await audioContext.decodeAudioData(asset.bytes.buffer)
+          const decoded = asset.decodedBuffer ?? await audioContext.decodeAudioData(asset.bytes.buffer)
           if (soundWorkClosed || playback.controller.signal.aborted) return
           const decodeMs = Date.now() - decodeStart
           if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels < 1 || decoded.numberOfChannels > 2) throw new Error('Unsupported sound.')
@@ -4467,7 +4491,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
           eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: soundCategoryGain(channels, asset.favorite.kind) * categoryVolume })
           soundLoadStatus.set(id, 'ready')
-          appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, reused-decoded=${cropped === decoded}.`)
+          appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`)
         } catch { if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }
       }, priority)
     }

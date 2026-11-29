@@ -137,6 +137,97 @@ var SoundLoadQueue = class {
   }
 };
 
+// src/progressive-wav.ts
+function inspectProgressiveWav(bytes) {
+  if (bytes.length < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const id = (offset2) => String.fromCharCode(...bytes.subarray(offset2, offset2 + 4));
+  if (id(0) !== "RIFF" || id(8) !== "WAVE") throw new Error("Not a RIFF WAV file.");
+  const fileBytes = view.getUint32(4, true) + 8;
+  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error("Invalid WAV length.");
+  let format = null;
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const name = id(offset);
+    const size = view.getUint32(offset + 4, true);
+    const start = offset + 8;
+    const end = start + size;
+    if (end > fileBytes) throw new Error("WAV chunk exceeds file length.");
+    if (name === "data") {
+      if (!format || !size || size % format.blockAlign) throw new Error("Invalid WAV data.");
+      if (size / format.blockAlign / format.sampleRate > 180) throw new Error("WAV exceeds duration limit.");
+      return { ...format, dataOffset: start, dataBytes: size };
+    }
+    if (end + size % 2 > bytes.length) return null;
+    if (name === "fmt ") {
+      if (size < 16) throw new Error("Invalid WAV format.");
+      const encoding = view.getUint16(start, true);
+      const channels = view.getUint16(start + 2, true);
+      const sampleRate = view.getUint32(start + 4, true);
+      const blockAlign = view.getUint16(start + 12, true);
+      const bits = view.getUint16(start + 14, true);
+      if (encoding !== 1 && encoding !== 3 || channels !== 1 && channels !== 2 || sampleRate < 8e3 || sampleRate > 192e3 || ![16, 24, 32].includes(bits) || encoding === 3 && bits !== 32 || blockAlign !== channels * bits / 8) throw new Error("Unsupported WAV format.");
+      format = { channels, sampleRate, bitsPerSample: bits, floatingPoint: encoding === 3, blockAlign };
+    }
+    offset = end + size % 2;
+  }
+  if (offset + 8 > fileBytes) throw new Error("WAV data chunk is missing.");
+  return null;
+}
+function decodeProgressiveWavFrames(bytes, format) {
+  if (!bytes.length || bytes.length % format.blockAlign) throw new Error("Incomplete WAV frame.");
+  const frames = bytes.length / format.blockAlign;
+  const result = Array.from({ length: format.channels }, () => new Float32Array(frames));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = format.bitsPerSample / 8;
+  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
+    const at = frame * format.blockAlign + channel * width;
+    let value;
+    if (format.floatingPoint) value = view.getFloat32(at, true);
+    else if (width === 2) value = view.getInt16(at, true) / 32768;
+    else if (width === 3) value = (view.getUint8(at) | view.getUint8(at + 1) << 8 | view.getInt8(at + 2) << 16) / 8388608;
+    else value = view.getInt32(at, true) / 2147483648;
+    if (!Number.isFinite(value)) throw new Error("Invalid WAV sample.");
+    result[channel][frame] = Math.max(-1, Math.min(1, value));
+  }
+  return result;
+}
+var ProgressiveWavDecoder = class {
+  constructor(totalBytes, onFormat, onFrames) {
+    this.totalBytes = totalBytes;
+    this.onFormat = onFormat;
+    this.onFrames = onFrames;
+  }
+  format = null;
+  decodedBytes = 0;
+  receivedBytes = 0;
+  push(prefix) {
+    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error("Invalid progressive WAV prefix.");
+    this.receivedBytes = prefix.length;
+    if (!this.format) {
+      const format2 = inspectProgressiveWav(prefix);
+      if (!format2) return;
+      if (format2.dataOffset + format2.dataBytes > this.totalBytes) throw new Error("Truncated WAV data.");
+      this.onFormat(format2);
+      this.format = format2;
+    }
+    const format = this.format;
+    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset));
+    const aligned = available - available % format.blockAlign;
+    if (aligned > this.decodedBytes) {
+      const start = format.dataOffset + this.decodedBytes;
+      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format);
+      this.onFrames(channels, this.decodedBytes / format.blockAlign);
+      this.decodedBytes = aligned;
+    }
+  }
+  finish() {
+    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
+      throw new Error("Incomplete progressive WAV download.");
+    }
+  }
+};
+
 // src/sound-library-tabs.ts
 function selectSoundLibraryTab(panels, buttons, index, focus = false) {
   if (!Number.isInteger(index) || index < 0 || index >= panels.length || panels.length !== buttons.length) return;
@@ -5544,12 +5635,33 @@ function setup(ctx) {
     void searchFreesound(true);
   });
   licenseFilter.addEventListener("change", renderFreesoundPage);
-  async function readSoundAudio(id, isCancelled = () => false, onProgress = () => void 0, automatic = false) {
+  async function readSoundAudio(id, isCancelled = () => false, onProgress = () => void 0, automatic = false, progressiveContext) {
     const result = await soundLibraryRequest("chat_voice_sound_library_read", { id, automatic });
     try {
       if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
       if (!result.favorite || result.favorite.id !== id || !Number.isSafeInteger(result.favorite.bytes) || result.favorite.bytes < 1 || result.favorite.bytes > MAX_FAVORITE_SOUND_BYTES) throw new Error("Invalid sound record.");
       const bytes = new Uint8Array(result.favorite.bytes);
+      let decodedBuffer;
+      let progressive;
+      if (progressiveContext && result.favorite.kind === "ambience" && result.favorite.mime === "audio/wav" && result.chunked) {
+        progressive = new ProgressiveWavDecoder(bytes.length, (format) => {
+          const frames = format.dataBytes / format.blockAlign;
+          if (frames * format.channels * 4 > 128 * 1024 * 1024) throw new Error("Progressive WAV exceeds memory limit.");
+          decodedBuffer = progressiveContext.createBuffer(format.channels, frames, format.sampleRate);
+        }, (channels, startFrame) => {
+          if (!decodedBuffer) throw new Error("Progressive WAV format unavailable.");
+          for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame);
+        });
+      }
+      const decodePrefix = (length) => {
+        if (!progressive) return;
+        try {
+          progressive.push(bytes.subarray(0, length));
+        } catch {
+          progressive = void 0;
+          decodedBuffer = void 0;
+        }
+      };
       onProgress(0, bytes.length);
       const decode = (audio, offset) => {
         const binary = atob(audio);
@@ -5565,14 +5677,23 @@ function setup(ctx) {
         for (let offset = 0; offset < bytes.length; ) {
           if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
           const chunk = await soundLibraryRequest("chat_voice_sound_library_read_chunk", { downloadId: result.downloadId, offset });
+          if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
           if (!chunk.audio || chunk.offset !== offset || chunk.favorite?.id !== id || chunk.favorite.bytes !== bytes.length) throw new Error("Invalid sound download response.");
           const length = decode(chunk.audio, offset);
           if (length !== Math.min(SOUND_TRANSFER_CHUNK_BYTES, bytes.length - offset)) throw new Error("Incomplete sound download chunk.");
           offset += length;
+          decodePrefix(offset);
           onProgress(offset, bytes.length);
         }
       }
-      return { favorite: result.favorite, bytes };
+      if (progressive) {
+        try {
+          progressive.finish();
+        } catch {
+          decodedBuffer = void 0;
+        }
+      }
+      return { favorite: result.favorite, bytes, decodedBuffer };
     } finally {
       if (result.downloadId) void soundLibraryRequest("chat_voice_sound_download_release", { downloadId: result.downloadId }).catch(() => void 0);
     }
@@ -7191,14 +7312,14 @@ function setup(ctx) {
           try {
             const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => {
               soundLoadStatus.set(id, `transferring ${received}/${total} bytes`);
-            }, automaticSoundIds.has(id));
+            }, automaticSoundIds.has(id), audioContext);
             if (soundWorkClosed || playback.controller.signal.aborted) return;
             if (!["event", "ambience"].includes(asset.favorite.kind)) throw new Error("Unavailable sound.");
             soundAssetNames.set(id, asset.favorite.name);
             const transferMs = Date.now() - loadStart;
             soundLoadStatus.set(id, "decoding");
             const decodeStart = Date.now();
-            const decoded = await audioContext.decodeAudioData(asset.bytes.buffer);
+            const decoded = asset.decodedBuffer ?? await audioContext.decodeAudioData(asset.bytes.buffer);
             if (soundWorkClosed || playback.controller.signal.aborted) return;
             const decodeMs = Date.now() - decodeStart;
             if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels < 1 || decoded.numberOfChannels > 2) throw new Error("Unsupported sound.");
@@ -7213,7 +7334,7 @@ function setup(ctx) {
             const categoryVolume = asset.favorite.kind === "ambience" ? preferences.ambienceSoundVolume : preferences.eventSoundVolume;
             eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: soundCategoryGain(channels, asset.favorite.kind) * categoryVolume });
             soundLoadStatus.set(id, "ready");
-            appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, reused-decoded=${cropped === decoded}.`);
+            appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`);
           } catch {
             if (!soundWorkClosed && !playback.controller.signal.aborted) {
               eventAssetFailures++;

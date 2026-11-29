@@ -11,7 +11,7 @@ import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeou
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain } from './sound-mix'
-import { decodeProgressiveWavFrames, inspectProgressiveWav } from './progressive-wav'
+import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavDecoder } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -75,6 +75,21 @@ test('progressive WAV inspection and decoding work from independent frame chunks
   assert.deepEqual([...decodeProgressiveWavFrames(wav.subarray(44, 46), format)[0]], [-1])
   assert.deepEqual([...decodeProgressiveWavFrames(wav.subarray(46), format)[0]], [0.5])
   assert.throws(() => decodeProgressiveWavFrames(wav.subarray(44, 45), format))
+  const frames: number[] = []
+  const offsets: number[] = []
+  const progressive = new ProgressiveWavDecoder(wav.length, header => assert.equal(header.sampleRate, 8000), (channels, start) => {
+    offsets.push(start); frames.push(...channels[0])
+  })
+  for (const length of [10, 40, 45, 47, 48]) progressive.push(wav.subarray(0, length))
+  progressive.finish()
+  assert.deepEqual(offsets, [0, 1])
+  assert.deepEqual(frames, [-1, 0.5])
+  assert.throws(() => progressive.push(wav.subarray(0, 47)))
+  const incomplete = new ProgressiveWavDecoder(wav.length, () => {}, () => {})
+  incomplete.push(wav.subarray(0, 47))
+  assert.throws(() => incomplete.finish())
+  const truncated = new ProgressiveWavDecoder(46, () => {}, () => {})
+  assert.throws(() => truncated.push(wav.subarray(0, 44)))
   view.setUint16(20, 6, true)
   assert.throws(() => inspectProgressiveWav(wav))
 })
