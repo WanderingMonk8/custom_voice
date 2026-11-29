@@ -2873,6 +2873,9 @@ function soundCategoryGain(channels, kind) {
 function copyPlaybackChannels(channels) {
   return channels.map((channel) => channel.slice());
 }
+function ambienceFadeInLevel(start, now, fadeSeconds) {
+  return fadeSeconds > 0 ? Math.min(1, Math.max(0, (now - start) / fadeSeconds)) : 1;
+}
 function renderPlaybackTimeline(tracks, durationSeconds, sampleRate) {
   if (!Number.isSafeInteger(sampleRate) || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(durationSeconds) || durationSeconds <= 0 || tracks.length > 2048) throw new Error("Invalid playback timeline.");
   const frames = Math.ceil(durationSeconds * sampleRate);
@@ -2892,9 +2895,10 @@ function renderPlaybackTimeline(tracks, durationSeconds, sampleRate) {
       const lower = Math.floor(wrapped);
       const upper = track.loop ? (lower + 1) % sourceFrames : Math.min(lower + 1, sourceFrames - 1);
       const fraction = wrapped - lower;
-      const fadeIn = track.fadeInSeconds ? Math.min(1, elapsed / track.fadeInSeconds) : 1;
-      const fadeOut = track.fadeOutSeconds ? Math.min(1, (track.endSeconds - frame / sampleRate) / track.fadeOutSeconds) : 1;
-      const gain = track.gain * Math.max(0, Math.min(fadeIn, fadeOut));
+      const fadeIn = ambienceFadeInLevel(track.startSeconds, frame / sampleRate, track.fadeInSeconds ?? 0);
+      const fadeStart = track.endSeconds - (track.fadeOutSeconds ?? 0);
+      const fadeOut = track.fadeOutSeconds && frame / sampleRate >= fadeStart ? Math.max(0, (track.endSeconds - frame / sampleRate) / track.fadeOutSeconds) * ambienceFadeInLevel(track.startSeconds, fadeStart, track.fadeInSeconds ?? 0) : fadeIn;
+      const gain = track.gain * fadeOut;
       for (let channel = 0; channel < 2; channel++) {
         const input = track.channels[Math.min(channel, track.channels.length - 1)];
         const sample = input[lower] + (input[upper] - input[lower]) * fraction;
@@ -7137,6 +7141,7 @@ function setup(ctx) {
       let timelineUsed = false;
       let stopContinuousAmbience = () => {
       };
+      const pendingAmbienceFades = /* @__PURE__ */ new Set();
       const selectedAudio = { events: selectedEvents, voices: mixedVoices, timeline: capturedTimeline, get origin() {
         return timelineOrigin;
       }, get end() {
@@ -8040,27 +8045,63 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         eventSpans = preferences.eventSounds || preferences.ambienceSounds ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : [];
         eventSelectionStarted = true;
         let activeAmbience = null;
-        stopContinuousAmbience = () => {
+        stopContinuousAmbience = (fade = false) => {
           if (!activeAmbience) return;
-          activeAmbience.track.endSeconds = Math.max(activeAmbience.track.startSeconds, audioContext.currentTime);
-          try {
-            activeAmbience.source.stop();
-          } catch {
+          const { source, gain, track } = activeAmbience;
+          const now = audioContext.currentTime;
+          const fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0;
+          const end = now + fadeSeconds;
+          let finishFade;
+          let fadePromise;
+          track.endSeconds = Math.max(track.startSeconds, end);
+          if (fadeSeconds) {
+            track.fadeOutSeconds = fadeSeconds;
+            gain.gain.cancelScheduledValues(now);
+            gain.gain.setValueAtTime(track.gain * preferences.volume * ambienceFadeInLevel(track.startSeconds, now, track.fadeInSeconds ?? 0), now);
+            gain.gain.linearRampToValueAtTime(0, end);
+            fadePromise = new Promise((resolve) => {
+              finishFade = resolve;
+            });
+            pendingAmbienceFades.add(fadePromise);
+            const ended = fadePromise;
+            source.onended = () => {
+              source.disconnect();
+              gain.disconnect();
+              pendingAmbienceFades.delete(ended);
+              finishFade?.();
+            };
           }
-          activeAmbience.source.disconnect();
+          try {
+            source.stop(end);
+          } catch {
+            track.endSeconds = Math.max(track.startSeconds, now);
+            track.fadeOutSeconds = void 0;
+            source.onended = null;
+            if (fadePromise) pendingAmbienceFades.delete(fadePromise);
+            finishFade?.();
+            source.disconnect();
+            gain.disconnect();
+          }
+          if (!fadeSeconds) {
+            source.disconnect();
+            gain.disconnect();
+          }
           activeAmbience = null;
         };
         const selectEventsAt = (boundary) => {
           if (fullCues !== null && mergedPlan === null) mergedPlan = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, planReceivedAfterBoundary);
           if (mergedPlan !== null) eventCues = mergedPlan;
           lastReachedSoundBoundary = boundary;
-          if (!eventCues.length) return [];
+          if (!eventCues.length) {
+            stopContinuousAmbience(true);
+            return [];
+          }
           const chosen = [];
           const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
           const instruction = ambienceInstructionAtBoundary(mapped, boundary);
-          if (!instruction) stopContinuousAmbience();
+          if (!instruction) stopContinuousAmbience(true);
           else if (activeAmbience?.key !== instruction.key) {
-            stopContinuousAmbience();
+            stopContinuousAmbience(true);
             const asset = eventAssets.get(instruction.assetId);
             if (asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === "ambience") {
               const buffer = asset.decodedBuffer;
@@ -8079,7 +8120,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               capturedTimeline.push(track);
               timelineUsed = true;
               source.start(start);
-              activeAmbience = { key: instruction.key, source, track };
+              activeAmbience = { key: instruction.key, source, gain, track };
               mixedAmbienceKeys.add(instruction.key);
               const credit = soundCreditAssets.get(instruction.assetId);
               if (credit) usedSoundCredits.set(credit.soundId, credit);
@@ -8153,8 +8194,22 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         const lastEvents = selectEventsAt(plan.length);
         if (lastEvents.length) selectedEvents.set(plan.length, lastEvents);
         for (const event of lastEvents) await playMeasured(event, "event");
+        stopContinuousAmbience(true);
+        if (pendingAmbienceFades.size) await new Promise((resolve, reject) => {
+          const signal = playback.controller.signal;
+          const abort = () => reject(new DOMException("Playback stopped.", "AbortError"));
+          signal.addEventListener("abort", abort, { once: true });
+          if (signal.aborted) {
+            signal.removeEventListener("abort", abort);
+            abort();
+            return;
+          }
+          void Promise.all([...pendingAmbienceFades]).then(() => {
+            signal.removeEventListener("abort", abort);
+            resolve();
+          });
+        });
         timelineEnd = audioContext.currentTime;
-        stopContinuousAmbience();
         if (preferences.eventSounds || preferences.ambienceSounds) {
           const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
           const aligned = mapped.length;

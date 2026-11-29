@@ -11,7 +11,7 @@ import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeou
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain } from './sound-mix'
-import { buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
+import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
@@ -673,6 +673,16 @@ test('captured playback timeline keeps ambience continuous through speech gaps',
   for (let i = 0; i < expected.length; i++) assert.ok(Math.abs(rendered[0][i] - expected[i]) < 0.00001)
   assert.deepEqual(rendered[0], rendered[1])
   assert.throws(() => renderPlaybackTimeline(tracks, 999999, rate), /exceeds/)
+})
+
+test('saved ambience fade matches live fade when the scene ends during fade-in', () => {
+  const rate = 8000
+  const track = { channels: [new Float32Array([1])], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 0.375, loop: true, fadeInSeconds: 0.25, fadeOutSeconds: 0.25 }
+  const rendered = renderPlaybackTimeline([track], track.endSeconds, rate)[0]
+  assert.equal(ambienceFadeInLevel(0, 0.125, 0.25), 0.5)
+  assert.ok(Math.abs(rendered[1000] - 0.5) < 0.001)
+  assert.ok(Math.abs(rendered[2000] - 0.25) < 0.001)
+  assert.ok(rendered.at(-1)! < 0.001)
 })
 
 test('timeline channel snapshots survive source buffer detachment', () => {

@@ -36,6 +36,11 @@ export function copyPlaybackChannels(channels: readonly Float32Array[]): Float32
   return channels.map(channel => channel.slice())
 }
 
+/** Level reached by a linear fade-in at a given audio-clock time. */
+export function ambienceFadeInLevel(start: number, now: number, fadeSeconds: number): number {
+  return fadeSeconds > 0 ? Math.min(1, Math.max(0, (now - start) / fadeSeconds)) : 1
+}
+
 /** Render captured audio-clock positions into the recording, preserving gaps. */
 export function renderPlaybackTimeline(tracks: readonly PlaybackTimelineTrack[], durationSeconds: number, sampleRate: number): Float32Array[] {
   if (!Number.isSafeInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000
@@ -65,9 +70,12 @@ export function renderPlaybackTimeline(tracks: readonly PlaybackTimelineTrack[],
       const lower = Math.floor(wrapped)
       const upper = track.loop ? (lower + 1) % sourceFrames : Math.min(lower + 1, sourceFrames - 1)
       const fraction = wrapped - lower
-      const fadeIn = track.fadeInSeconds ? Math.min(1, elapsed / track.fadeInSeconds) : 1
-      const fadeOut = track.fadeOutSeconds ? Math.min(1, (track.endSeconds - frame / sampleRate) / track.fadeOutSeconds) : 1
-      const gain = track.gain * Math.max(0, Math.min(fadeIn, fadeOut))
+      const fadeIn = ambienceFadeInLevel(track.startSeconds, frame / sampleRate, track.fadeInSeconds ?? 0)
+      const fadeStart = track.endSeconds - (track.fadeOutSeconds ?? 0)
+      const fadeOut = track.fadeOutSeconds && frame / sampleRate >= fadeStart
+        ? Math.max(0, (track.endSeconds - frame / sampleRate) / track.fadeOutSeconds) * ambienceFadeInLevel(track.startSeconds, fadeStart, track.fadeInSeconds ?? 0)
+        : fadeIn
+      const gain = track.gain * fadeOut
       for (let channel = 0; channel < 2; channel++) {
         const input = track.channels[Math.min(channel, track.channels.length - 1)]
         const sample = input[lower] + (input[upper] - input[lower]) * fraction

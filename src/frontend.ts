@@ -11,7 +11,7 @@ import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan
 import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain } from './sound-mix'
-import { copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
+import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import {
   activeGhostVoices,
@@ -4415,7 +4415,8 @@ export function setup(ctx: SpindleFrontendContext) {
     let timelineOrigin: number | null = null
     let timelineEnd = 0
     let timelineUsed = false
-    let stopContinuousAmbience = () => {}
+    let stopContinuousAmbience: (fade?: boolean) => void = () => {}
+    const pendingAmbienceFades = new Set<Promise<void>>()
     const selectedAudio = { events: selectedEvents, voices: mixedVoices, timeline: capturedTimeline, get origin() { return timelineOrigin }, get end() { return timelineEnd }, get continuous() { return timelineUsed } }
     let eventSelectionStarted = false
     let resolveEventSelection!: (selection: typeof selectedAudio | null) => void
@@ -5420,25 +5421,47 @@ export function setup(ctx: SpindleFrontendContext) {
 
       eventSpans = (preferences.eventSounds || preferences.ambienceSounds) ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : []
       eventSelectionStarted = true
-      let activeAmbience: { key: string; source: AudioBufferSourceNode; track: PlaybackTimelineTrack } | null = null
-      stopContinuousAmbience = () => {
+      let activeAmbience: { key: string; source: AudioBufferSourceNode; gain: GainNode; track: PlaybackTimelineTrack } | null = null
+      stopContinuousAmbience = (fade = false) => {
         if (!activeAmbience) return
-        activeAmbience.track.endSeconds = Math.max(activeAmbience.track.startSeconds, audioContext.currentTime)
-        try { activeAmbience.source.stop() } catch { /* already stopped */ }
-        activeAmbience.source.disconnect()
+        const { source, gain, track } = activeAmbience
+        const now = audioContext.currentTime
+        const fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0
+        const end = now + fadeSeconds
+        let finishFade: (() => void) | undefined
+        let fadePromise: Promise<void> | undefined
+        track.endSeconds = Math.max(track.startSeconds, end)
+        if (fadeSeconds) {
+          track.fadeOutSeconds = fadeSeconds
+          gain.gain.cancelScheduledValues(now)
+          gain.gain.setValueAtTime(track.gain * preferences.volume * ambienceFadeInLevel(track.startSeconds, now, track.fadeInSeconds ?? 0), now)
+          gain.gain.linearRampToValueAtTime(0, end)
+          fadePromise = new Promise<void>(resolve => { finishFade = resolve })
+          pendingAmbienceFades.add(fadePromise)
+          const ended = fadePromise
+          source.onended = () => { source.disconnect(); gain.disconnect(); pendingAmbienceFades.delete(ended); finishFade?.() }
+        }
+        try { source.stop(end) } catch {
+          track.endSeconds = Math.max(track.startSeconds, now)
+          track.fadeOutSeconds = undefined
+          source.onended = null
+          if (fadePromise) pendingAmbienceFades.delete(fadePromise)
+          finishFade?.(); source.disconnect(); gain.disconnect()
+        }
+        if (!fadeSeconds) { source.disconnect(); gain.disconnect() }
         activeAmbience = null
       }
       const selectEventsAt = (boundary: number): SynthesizedVoiceSegment[] => {
         if (fullCues !== null && mergedPlan === null) mergedPlan = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, planReceivedAfterBoundary)
         if (mergedPlan !== null) eventCues = mergedPlan
         lastReachedSoundBoundary = boundary
-        if (!eventCues.length) return []
+        if (!eventCues.length) { stopContinuousAmbience(true); return [] }
         const chosen: SynthesizedVoiceSegment[] = []
         const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
         const instruction = ambienceInstructionAtBoundary(mapped, boundary)
-        if (!instruction) stopContinuousAmbience()
+        if (!instruction) stopContinuousAmbience(true)
         else if (activeAmbience?.key !== instruction.key) {
-          stopContinuousAmbience()
+          stopContinuousAmbience(true)
           const asset = eventAssets.get(instruction.assetId)
           if (asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === 'ambience') {
             const buffer = asset.decodedBuffer
@@ -5455,7 +5478,7 @@ export function setup(ctx: SpindleFrontendContext) {
             capturedTimeline.push(track)
             timelineUsed = true
             source.start(start)
-            activeAmbience = { key: instruction.key, source, track }
+            activeAmbience = { key: instruction.key, source, gain, track }
             mixedAmbienceKeys.add(instruction.key)
             const credit = soundCreditAssets.get(instruction.assetId)
             if (credit) usedSoundCredits.set(credit.soundId, credit)
@@ -5529,8 +5552,15 @@ export function setup(ctx: SpindleFrontendContext) {
       const lastEvents = selectEventsAt(plan.length)
       if (lastEvents.length) selectedEvents.set(plan.length, lastEvents)
       for (const event of lastEvents) await playMeasured(event, 'event')
+      stopContinuousAmbience(true)
+      if (pendingAmbienceFades.size) await new Promise<void>((resolve, reject) => {
+        const signal = playback.controller.signal
+        const abort = () => reject(new DOMException('Playback stopped.', 'AbortError'))
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted) { signal.removeEventListener('abort', abort); abort(); return }
+        void Promise.all([...pendingAmbienceFades]).then(() => { signal.removeEventListener('abort', abort); resolve() })
+      })
       timelineEnd = audioContext.currentTime
-      stopContinuousAmbience()
       if (preferences.eventSounds || preferences.ambienceSounds) {
         const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
         const aligned = mapped.length
