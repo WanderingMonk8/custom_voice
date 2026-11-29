@@ -6,6 +6,7 @@ import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { AutomaticSoundCache } from './sound-auto-cache'
 import { selectSoundLibraryTab } from './sound-library-tabs'
+import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
@@ -76,6 +77,19 @@ test('sound library source tabs show one panel and retain existing controls', ()
   assert.deepEqual(panels.map(panel => panel.content), ['uploaded favorite', 'existing search results'])
   selectSoundLibraryTab(panelElements, buttonElements, 9)
   assert.deepEqual(panels.map(panel => panel.hidden), [true, false])
+})
+
+test('automatic cache clearing only removes the provided snapshot and reports partial failures', async () => {
+  const cache = new Set(['one', 'two', 'added-later'])
+  const attempted: string[] = []
+  const result = await clearAutomaticSoundCache(['one', 'two', 'one'], async id => {
+    attempted.push(id)
+    if (id === 'two') throw new Error('unavailable')
+    cache.delete(id)
+  })
+  assert.deepEqual(attempted, ['one', 'two'])
+  assert.deepEqual(result, { removed: 1, failed: 1 })
+  assert.deepEqual([...cache], ['two', 'added-later'])
 })
 
 test('sound planner diagnostic categories never expose provider error text', () => {

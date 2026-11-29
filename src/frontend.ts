@@ -6,6 +6,7 @@ import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CH
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { selectSoundLibraryTab } from './sound-library-tabs'
+import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
@@ -1975,6 +1976,7 @@ export function setup(ctx: SpindleFrontendContext) {
   const freesoundPanel = document.createElement('div')
   const automaticCacheHeading = document.createElement('div'); automaticCacheHeading.className = 'chat-voice-hint'; automaticCacheHeading.textContent = 'Automatically cached sounds'
   const automaticCacheRefresh = document.createElement('button'); automaticCacheRefresh.type = 'button'; automaticCacheRefresh.className = 'chat-voice-add-button'; automaticCacheRefresh.textContent = 'Show cached sounds'
+  const automaticCacheClear = document.createElement('button'); automaticCacheClear.type = 'button'; automaticCacheClear.className = 'chat-voice-add-button'; automaticCacheClear.textContent = 'Clear automatic cache'
   const automaticCacheList = document.createElement('div'); automaticCacheList.className = 'chat-voice-favorite-list'
   const libraryPanels = [ownSoundsPanel, freesoundPanel]
   const libraryTabButtons: HTMLButtonElement[] = []
@@ -1996,7 +1998,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   selectLibraryTab(0)
   ownSoundsPanel.append(soundsHint, soundFile, soundName, soundTags, soundKind, soundAdd, soundSearch, soundFilter, soundList)
-  freesoundPanel.append(freesoundSearchHint, missingSoundSuggestions, freesoundQuery, licenseFilter, freesoundSearchButton, freesoundResults, freesoundMore, automaticCacheHeading, automaticCacheRefresh, automaticCacheList)
+  freesoundPanel.append(freesoundSearchHint, missingSoundSuggestions, freesoundQuery, licenseFilter, freesoundSearchButton, freesoundResults, freesoundMore, automaticCacheHeading, automaticCacheRefresh, automaticCacheClear, automaticCacheList)
   soundLibraryPanel.append(libraryTabs, ownSoundsPanel, freesoundPanel)
   const creditsButton = document.createElement('button')
   creditsButton.type = 'button'; creditsButton.className = 'chat-voice-add-button'; creditsButton.textContent = 'Show saved recording credits'
@@ -2790,6 +2792,19 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
   automaticCacheRefresh.addEventListener('click', () => { void refreshAutomaticCache().catch(error => setStatus(error instanceof Error ? error.message : 'Could not load cached sounds.', 'error')) })
+  automaticCacheClear.addEventListener('click', () => { void (async () => {
+    automaticCacheClear.disabled = true
+    try {
+      const entries = (await soundLibraryRequest('chat_voice_sound_library_list', { automatic: true })).favorites ?? []
+      if (!entries.length) { await refreshAutomaticCache(); setStatus('Automatic sound cache is already empty.'); return }
+      const { confirmed } = await ctx.ui.showConfirm({ title: 'Clear automatic sound cache?', message: `Remove ${entries.length} automatically cached sound${entries.length === 1 ? '' : 's'}? Favorites and saved recordings will not be affected. New sounds cached during this operation will remain.`, confirmLabel: 'Clear cache', cancelLabel: 'Cancel', variant: 'warning' })
+      if (!confirmed) return
+      const result = await clearAutomaticSoundCache(entries.map(entry => entry.id), id => soundLibraryRequest('chat_voice_sound_library_remove', { id, automatic: true }))
+      await refreshAutomaticCache()
+      setStatus(result.failed ? `Removed ${result.removed} cached sounds; ${result.failed} could not be removed.` : `Removed ${result.removed} cached sound${result.removed === 1 ? '' : 's'}.`, result.failed ? 'error' : 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not clear automatic sound cache.', 'error') }
+    finally { automaticCacheClear.disabled = false }
+  })() })
 
   async function updateFreesoundKey(action: 'status' | 'save' | 'remove'): Promise<void> {
     freesoundSave.disabled = true; freesoundRemove.disabled = true
