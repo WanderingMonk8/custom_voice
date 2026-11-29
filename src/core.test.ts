@@ -9,7 +9,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceLayerForSound, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
+import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
@@ -446,7 +446,6 @@ test('sound scene plans require unique source anchors and known compatible asset
   ] })
   assert.deepEqual(parseSoundScenePlan(data, message, [door, rain]), [
     { kind: 'event', action: 'play', assetId: door.id, anchor: 'The door shut.', position: 'after', offset: 11 },
-    { kind: 'ambience', action: 'stop', anchor: 'The door shut.', position: 'before', offset: 11 },
   ])
   assert.deepEqual(parseSoundScenePlan('not JSON', message, [door]), [])
 })
@@ -626,19 +625,20 @@ test('missing sound metadata does not split short phrases or ignore the request 
   assert.ok(protectedPlan.length > 1)
 })
 
-test('music and environmental ambience coexist until a stop cue', () => {
-  assert.equal(ambienceLayerForSound({ name: 'Atmospheric Piano Soundtrack', description: '', tags: ['ambient'] }), 'music')
-  assert.equal(ambienceLayerForSound({ name: 'room-tone wind rain', description: '', tags: [] }), 'environment')
+test('scene ambience layers sounds, preserves duplicates and stops only the requested asset', () => {
   const piano = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'piano', offset: 0, position: 'before' as const }
   const rain = { ...piano, assetId: 'rain', anchor: 'rain', offset: 20 }
   const wind = { ...piano, assetId: 'wind', anchor: 'wind', offset: 40 }
-  const stop = { kind: 'ambience' as const, action: 'stop' as const, anchor: 'silence', offset: 60, position: 'after' as const }
-  const mapped = [{ cue: piano, boundary: 0 }, { cue: rain, boundary: 3 }, { cue: wind, boundary: 5 }, { cue: stop, boundary: 8 }]
-  const layer = (id: string) => id === 'piano' ? 'music' as const : 'environment' as const
-  assert.equal(ambienceInstructionsAtBoundary(mapped, 0, layer).music?.assetId, 'piano')
-  assert.deepEqual(Object.values(ambienceInstructionsAtBoundary(mapped, 3, layer)).map(item => item?.assetId), ['piano', 'rain'])
-  assert.deepEqual(Object.values(ambienceInstructionsAtBoundary(mapped, 5, layer)).map(item => item?.assetId), ['piano', 'wind'])
-  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 8, layer), { music: null, environment: null })
+  const repeat = { ...piano, anchor: 'piano continued', offset: 50 }
+  const stop = { kind: 'ambience' as const, action: 'stop' as const, assetId: 'rain', anchor: 'rain stopped', offset: 60, position: 'after' as const }
+  const scene = { kind: 'ambience' as const, action: 'scene' as const, anchor: 'the next morning', offset: 80, position: 'before' as const }
+  const mapped = [{ cue: piano, boundary: 0 }, { cue: rain, boundary: 3 }, { cue: wind, boundary: 5 }, { cue: repeat, boundary: 6 }, { cue: stop, boundary: 8 }, { cue: scene, boundary: 10 }]
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 5).map(item => item.assetId), ['piano', 'rain', 'wind'])
+  assert.equal(ambienceInstructionsAtBoundary(mapped, 6)[0].key, ambienceInstructionsAtBoundary(mapped, 0)[0].key)
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 8).map(item => item.assetId), ['piano', 'wind'])
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 10), [])
+  assert.equal(isClearSceneChangeAnchor('she looked outside'), false)
+  assert.equal(isClearSceneChangeAnchor('the next morning'), true)
   const rate = 8000
   const tracks = [
     { channels: [new Float32Array([0.1])], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 4 / rate, loop: true },
@@ -647,6 +647,23 @@ test('music and environmental ambience coexist until a stop cue', () => {
   const rendered = renderPlaybackTimeline(tracks, 4 / rate, rate)[0]
   assert.ok(Math.abs(rendered[0] - 0.1) < 0.00001)
   assert.ok(Math.abs(rendered[2] - 0.3) < 0.00001)
+})
+
+test('scene sound parser rejects unscoped stops and unsupported scene-change anchors', () => {
+  const sound = { version: 1 as const, id: 'piano', name: 'piano', description: '', tags: [], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const message = 'Piano played. She looked outside. The piano stopped. The next morning she arrived at the station.'
+  const make = (action: string, anchor: string, assetId?: string) => ({ kind: 'ambience', action, anchor, position: 'before', ...(assetId ? { assetId } : {}) })
+  const cues = parseSoundScenePlan(JSON.stringify({ cues: [make('play', 'Piano played', 'piano'), make('stop', 'She looked outside'), make('scene', 'She looked outside'), make('stop', 'The piano stopped', 'piano'), make('scene', 'The next morning')] }), message, [sound])
+  assert.deepEqual(cues.map(cue => [cue.action, cue.assetId]), [['play', 'piano'], ['stop', 'piano'], ['scene', undefined]])
+  const dialogue = '“The next morning we should leave,” she said.'
+  assert.deepEqual(parseSoundScenePlan(JSON.stringify({ cues: [make('scene', 'The next morning')] }), dialogue, [sound]), [])
+})
+
+test('opening and full plans retain distinct ambience assets at the same anchor', () => {
+  const first = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'music and rain', offset: 0, position: 'before' as const }
+  const second = { ...first, assetId: 'rain' }
+  const merged = mergeOpeningSoundCues([first], [second], [{ start: 0, end: 14 }], 14, -1)
+  assert.deepEqual(merged.map(cue => cue.assetId), ['piano', 'rain'])
 })
 
 test('sound budget does not merge footsteps narration with a distinct creek ambience', () => {

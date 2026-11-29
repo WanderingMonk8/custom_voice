@@ -3,7 +3,7 @@ import { DEFAULT_MAX_TTS_SEGMENT_CHARS, isSpokenTitlePeriod, stripTtsTags, type 
 
 export interface SoundSceneCue {
   kind: 'event' | 'ambience'
-  action: 'play' | 'stop'
+  action: 'play' | 'stop' | 'scene'
   assetId?: string
   anchor: string
   position: 'before' | 'after'
@@ -70,6 +70,8 @@ export function mergeOpeningSoundCues(opening: readonly SoundSceneCue[], full: r
   const boundaries = new Map(mapped.map(item => [item.cue, item.boundary]))
   const overlap = (left: SoundSceneCue, right: SoundSceneCue) => left.offset < right.offset + right.anchor.length && right.offset < left.offset + left.anchor.length
   const sameLocation = (left: SoundSceneCue, right: SoundSceneCue) => {
+    // Distinct ambience assets can overlap intentionally in one scene.
+    if (left.kind === 'ambience' && (left.action === 'play' || left.action === 'stop') && left.assetId !== right.assetId) return false
     const a = boundaries.get(left); const b = boundaries.get(right)
     if (overlap(left, right)) return true
     // Different events can share a coarse clip boundary; do not collapse them
@@ -248,26 +250,37 @@ export function ambienceInstructionAtBoundary(
   return { key: `${instruction.cue.offset}:${instruction.cue.position}:${instruction.cue.assetId}`, assetId: instruction.cue.assetId, boundary: instruction.boundary }
 }
 
-export type AmbienceLayer = 'music' | 'environment'
+export const MAX_SCENE_AMBIENCE = 5
 
-/** Only explicit musical metadata opts a sound into the separate music bed. */
-export function ambienceLayerForSound(sound: Pick<FavoriteSound, 'name' | 'description' | 'tags'>): AmbienceLayer {
-  const metadata = [sound.name, sound.description, ...sound.tags].join(' ')
-  return /(?:^|[^\p{L}\p{N}])(?:music|musical|piano|soundtrack|orchestra(?:l)?|symphon(?:y|ic)|guitar|violin|cello|melody|instrumental|song|jazz)(?=$|[^\p{L}\p{N}])/iu.test(metadata) ? 'music' : 'environment'
+/** A conservative lexical gate: uncertain scene shifts retain existing ambience. */
+export function isClearSceneChangeAnchor(anchor: string): boolean {
+  return /\b(?:the next (?:morning|afternoon|evening|night|day|week)|(?:hours?|days?|weeks?|months?|years?) later|later (?:that|the next) (?:morning|afternoon|evening|night|day)|meanwhile|back at|elsewhere|scene (?:changes|shifts|cuts)|(?:arrived|arrives) at|(?:entered|enters) (?:the|a|an) |(?:stepped|steps|walked|walks) (?:outside|inside)|(?:left|leaves) (?:the|a|an) (?:room|house|building|cabin|restaurant|shop|street|park|office|station))\b/iu.test(anchor)
 }
 
-/** Stop cues without a layer apply to both beds; plays replace only their bed. */
+function isNarratedSceneAnchor(message: string, offset: number): boolean {
+  let quote: 'straight' | 'curly' | null = null
+  for (let index = 0; index < offset; index++) {
+    const char = message[index]
+    if (char === '\n' && message[index + 1] === '\n') quote = null
+    else if (char === '“' && !quote) quote = 'curly'
+    else if (char === '”' && quote === 'curly') quote = null
+    else if (char === '"' && message[index - 1] !== '\\' && (!quote || quote === 'straight')) quote = quote ? null : 'straight'
+  }
+  return quote === null
+}
+
+/** Repeated plays preserve a sound; only targeted stops or scene changes remove it. */
 export function ambienceInstructionsAtBoundary(
   mapped: readonly { cue: SoundSceneCue; boundary: number }[], boundary: number,
-  layerForAsset: (id: string) => AmbienceLayer,
-): Record<AmbienceLayer, { key: string; assetId: string; boundary: number } | null> {
-  const latest: Record<AmbienceLayer, { key: string; assetId: string; boundary: number } | null> = { music: null, environment: null }
+): Array<{ key: string; assetId: string; boundary: number }> {
+  const latest = new Map<string, { key: string; assetId: string; boundary: number }>()
   for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
     if (cue.kind !== 'ambience' || at > boundary) continue
-    if (cue.action === 'stop') { latest.music = null; latest.environment = null; continue }
-    if (cue.assetId) latest[layerForAsset(cue.assetId)] = { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at }
+    if (cue.action === 'scene') { latest.clear(); continue }
+    if (cue.action === 'stop') { if (cue.assetId) latest.delete(cue.assetId); continue }
+    if (cue.assetId && !latest.has(cue.assetId)) latest.set(cue.assetId, { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at })
   }
-  return latest
+  return [...latest.values()]
 }
 
 /** A late start may catch up briefly; an already playing ambience is not expired. */
@@ -379,18 +392,20 @@ export function parseSoundScenePlan(raw: string, message: string, favorites: rea
   for (const value of (parsed as { cues: unknown[] }).cues.slice(0, 48)) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue
     const item = value as Record<string, unknown>
-    if ((item.kind !== 'event' && item.kind !== 'ambience') || (item.action !== 'play' && item.action !== 'stop')
+    if ((item.kind !== 'event' && item.kind !== 'ambience') || (item.action !== 'play' && item.action !== 'stop' && item.action !== 'scene')
       || (item.position !== 'before' && item.position !== 'after') || typeof item.anchor !== 'string'
       || item.anchor.length < 3 || item.anchor.length > 200) continue
-    if (item.action === 'stop' && item.kind !== 'ambience') continue
+    if (item.action !== 'play' && item.kind !== 'ambience') continue
+    if (item.action === 'scene' && !isClearSceneChangeAnchor(item.anchor)) continue
     const offset = message.indexOf(item.anchor)
     if (offset < 0 || message.lastIndexOf(item.anchor) !== offset) continue
+    if (item.action === 'scene' && !isNarratedSceneAnchor(message, offset)) continue
     const assetId = typeof item.assetId === 'string' ? item.assetId : ''
-    if (item.action === 'play' && (!available.has(assetId) || available.get(assetId)?.kind !== item.kind)) continue
+    if (item.action !== 'scene' && (!available.has(assetId) || available.get(assetId)?.kind !== item.kind)) continue
     const key = `${item.kind}\u0000${item.action}\u0000${assetId}\u0000${offset}\u0000${item.position}`
     if (seen.has(key)) continue
     seen.add(key)
-    result.push({ kind: item.kind, action: item.action, ...(item.action === 'play' ? { assetId } : {}), anchor: item.anchor, position: item.position, offset })
+    result.push({ kind: item.kind, action: item.action, ...(item.action !== 'scene' ? { assetId } : {}), anchor: item.anchor, position: item.position, offset })
     if (result.length >= 16) break
   }
   return result.sort((a, b) => a.offset - b.offset)
