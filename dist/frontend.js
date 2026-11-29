@@ -7785,6 +7785,14 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         };
         let synthesisCursor = 0;
         let localSynthesisTasks = 0;
+        const cancelUnscheduledSynthesis = () => {
+          const error = new DOMException("Playback stopped.", "AbortError");
+          while (synthesisCursor < plan.length) {
+            preparedResolvers[synthesisCursor++]({ ok: false, error });
+          }
+        };
+        synthesisController.signal.addEventListener("abort", cancelUnscheduledSynthesis, { once: true });
+        if (synthesisController.signal.aborted) cancelUnscheduledSynthesis();
         const initialAdaptiveState = adaptiveGenerationConcurrency(
           adaptiveConcurrency,
           preferences.concurrentGenerations,
@@ -7810,7 +7818,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           `Initial synthesis concurrency=${adaptiveConcurrency}, readyAhead=${readySynthesisAhead()}, bufferTarget=${preferences.playbackBufferSegments}, configuredMax=${preferences.concurrentGenerations}.`
         );
         const scheduleSynthesis = () => {
-          while (localSynthesisTasks < adaptiveConcurrency && synthesisCursor < plan.length) {
+          while (!synthesisController.signal.aborted && localSynthesisTasks < adaptiveConcurrency && synthesisCursor < plan.length) {
             const index = synthesisCursor++;
             localSynthesisTasks += 1;
             void prepare(index).then((result) => {
@@ -7818,7 +7826,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               preparedResolvers[index](result);
             }).finally(() => {
               localSynthesisTasks -= 1;
-              if (!rateLimitedForRemainder) {
+              if (!synthesisController.signal.aborted && !rateLimitedForRemainder) {
                 const nextState = adaptiveGenerationConcurrency(
                   adaptiveConcurrency,
                   preferences.concurrentGenerations,
@@ -7854,6 +7862,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         };
         scheduleSynthesis();
         void Promise.all(prepared).finally(() => {
+          synthesisController.signal.removeEventListener("abort", cancelUnscheduledSynthesis);
           adaptiveSynthesisLimits.delete(adaptiveLimitToken);
           drainSynthesisQueue();
         });
@@ -8031,7 +8040,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             }
           });
         }
-        const initialBufferSize = Math.min(preferences.eventSounds ? 1 : preferences.playbackBufferSegments, plan.length);
+        const initialBufferSize = Math.min(preferences.playbackBufferSegments, plan.length);
         setStatus(
           `Buffering ${initialBufferSize} voice segment${initialBufferSize === 1 ? "" : "s"} before playback\u2026`
         );
