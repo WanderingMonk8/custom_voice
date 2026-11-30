@@ -3342,6 +3342,23 @@ export function speakerIdMatchingCardTitle(
   return matchingSpeakerIds.size === 1 ? [...matchingSpeakerIds][0] : null
 }
 
+/** Preserve a unique named card prior when additional roster entries are NPCs. */
+export function singleCharacterCardPrior(
+  messageCard: { id: string; name: string } | undefined,
+  cardCount: number,
+  speakers: CharacterLike[],
+  scenarioCardIds: ReadonlySet<string>,
+  isUserMessage: boolean,
+): string | null {
+  if (isUserMessage || !messageCard || scenarioCardIds.has(messageCard.id) || isScenarioCardTitle(messageCard.name)) return null
+  const configured = speakers.filter(speaker => speaker.id !== USER_SPEAKER_ID && !speaker.id.startsWith('unconfigured:'))
+  if (configured.length !== 1 && cardCount !== 1) return null
+  const matched = speakerIdMatchingCardTitle(messageCard.name, configured)
+  // With extra cast entries, only the actual card identity gets this prior.
+  if (configured.length > 1 && matched !== messageCard.id) return null
+  return matched
+}
+
 export function preferredCardSpeakerId(
   message: { name?: string; extra?: Record<string, unknown> },
   speakers: CharacterLike[],

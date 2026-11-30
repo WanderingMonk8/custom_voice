@@ -1090,6 +1090,7 @@ import {
   withRelationshipAliases,
   speakerAliasIdLookup,
   speakerIdMatchingCardTitle,
+  singleCharacterCardPrior,
   speakerReviewQuoteIndexes,
   speakersForMessageRole,
   shouldPersistMessageAudio,
@@ -6239,6 +6240,31 @@ test('cast candidates require independent scene or lookback evidence, not their 
   const groundedGhosts = independentlyGroundedSpeakerIds(plan, ghostContext)
   assert.ok(groundedGhosts.has('ghost:active'))
   assert.equal(groundedGhosts.has('ghost:stale'), false)
+})
+
+test('a single named card stays grounded when the cast includes a separate NPC', () => {
+  const card = { id: 'card:monica', name: 'Monica' }
+  const speakers = [{ id: card.id, name: 'Monica' }, { id: 'npc:mrs. kwan', name: 'Mrs. Kwan' }, { id: USER_SPEAKER_ID, name: 'Ken' }]
+  const prior = singleCharacterCardPrior(card, 1, speakers, new Set(), false)
+  assert.equal(prior, card.id)
+  const text = 'She closes her hand around his neck. "You had one job," she said. "Ten minutes."'
+  const plan = buildSpeakerDecisionPlan(text, speakers, false)
+  const context = { previousMessages: [{ id: 'prior', role: 'user' as const, text: 'I kiss her forehead. "I always want you."' }], ghosts: [] }
+  const answers: Record<string, SpeakerDecisionChoice> = { speech_s0: confidentDecision('known_0'), speech_s1: confidentDecision('known_0') }
+  suppressUngroundedSpeakerChoices(plan, answers, context, prior)
+  assert.equal(answers.speech_s0.choice, 'known_0')
+  assert.equal(answers.speech_s1.choice, 'known_0')
+  const segments = resolveSpeakerDecisionSegments(text, plan, answers, speakers, { isUserMessage: false, cardSpeakerId: prior, historicalSpeakerId: null, evidenceOnly: true })
+  assert.deepEqual(segments.filter(segment => segment.speakerId !== null).map(segment => segment.speakerId), [card.id, card.id])
+  assert.equal(singleCharacterCardPrior(card, 2, speakers, new Set(), false), null)
+  assert.equal(singleCharacterCardPrior(card, 1, speakers, new Set([card.id]), false), null)
+  assert.equal(singleCharacterCardPrior(card, 1, speakers, new Set(), true), null)
+  assert.equal(singleCharacterCardPrior({ ...card, name: 'Free Use World / Monica' }, 1, speakers, new Set(), false), null)
+  assert.equal(singleCharacterCardPrior({ ...card, name: 'Monica and Mrs. Kwan' }, 1, speakers, new Set(), false), null)
+  assert.equal(singleCharacterCardPrior({ ...card, name: 'Mrs. Kwan' }, 1, speakers, new Set(), false), null)
+  const npcAnswers: Record<string, SpeakerDecisionChoice> = { speech_s0: confidentDecision('known_1') }
+  suppressUngroundedSpeakerChoices(plan, npcAnswers, context, prior)
+  assert.equal(npcAnswers.speech_s0.choice, 'no_clear_identity')
 })
 
 test('verified self-introduction reconciles earlier uncertain identities without crossing scene changes or explicit speakers', () => {

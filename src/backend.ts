@@ -93,7 +93,7 @@ import {
   resolveTtsTagAnswers,
   resolveUncastVoiceDecisions,
   type CastSpeaker,
-  speakerIdMatchingCardTitle,
+  singleCharacterCardPrior,
   speakerAliases,
   speakersForMessageRole,
   SPEAKER_DECISION_SCHEMA,
@@ -1224,9 +1224,7 @@ function queueSpeakerParse(
     const messageCard = messageCardId
       ? cards.find(card => card.id === messageCardId)
       : undefined
-    const titleMatchedCardSpeakerId = !message.is_user && messageCard && !scenarioCardIds.has(messageCard.id) && configuredSpeakers.filter(speaker => speaker.id !== USER_SPEAKER_ID && !speaker.id.startsWith('unconfigured:')).length === 1
-      ? speakerIdMatchingCardTitle(messageCard.name, configuredSpeakers.filter(speaker => !speaker.id.startsWith('unconfigured:')))
-      : null
+    const titleMatchedCardSpeakerId = singleCharacterCardPrior(messageCard, cards.length, configuredSpeakers, scenarioCardIds, message.is_user)
     const defaultSpeakerId = message.is_user
       ? USER_SPEAKER_ID
       : null
@@ -1284,7 +1282,7 @@ function queueSpeakerParse(
           })),
           cardSpeakerId: titleMatchedCardSpeakerId,
           historicalSpeakerId,
-          relationshipReview: { version: 'cross-message-run-22', context: relationshipContext, speakerLookback, strategy: payload.runReview !== false ? 'run' : 'scene', focusedOpeningFallback: payload.focusedOpeningFallback === true, bestAvailableSpeaker: payload.bestAvailableSpeaker !== false },
+          relationshipReview: { version: 'cross-message-run-23', context: relationshipContext, speakerLookback, strategy: payload.runReview !== false ? 'run' : 'scene', focusedOpeningFallback: payload.focusedOpeningFallback === true, bestAvailableSpeaker: payload.bestAvailableSpeaker !== false },
           reduction,
           skippedTrackerTags,
         }))

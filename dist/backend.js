@@ -2089,6 +2089,14 @@ function speakerIdMatchingCardTitle(cardTitle, speakers) {
   }
   return matchingSpeakerIds.size === 1 ? [...matchingSpeakerIds][0] : null;
 }
+function singleCharacterCardPrior(messageCard, cardCount, speakers, scenarioCardIds, isUserMessage) {
+  if (isUserMessage || !messageCard || scenarioCardIds.has(messageCard.id) || isScenarioCardTitle(messageCard.name)) return null;
+  const configured = speakers.filter((speaker) => speaker.id !== USER_SPEAKER_ID && !speaker.id.startsWith("unconfigured:"));
+  if (configured.length !== 1 && cardCount !== 1) return null;
+  const matched = speakerIdMatchingCardTitle(messageCard.name, configured);
+  if (configured.length > 1 && matched !== messageCard.id) return null;
+  return matched;
+}
 function preferredCardSpeakerId(message, speakers, cardCharacterIds) {
   const speakerIds = new Set(speakers.map((speaker) => speaker.id));
   const explicitId = typeof message.extra?.character_id === "string" ? message.extra.character_id : "";
@@ -7914,7 +7922,7 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
     );
     const messageCardId = !message.is_user ? defaultMessageSpeakerId(message, cards, cards.map((card) => card.id)) : null;
     const messageCard = messageCardId ? cards.find((card) => card.id === messageCardId) : void 0;
-    const titleMatchedCardSpeakerId = !message.is_user && messageCard && !scenarioCardIds.has(messageCard.id) && configuredSpeakers.filter((speaker) => speaker.id !== USER_SPEAKER_ID && !speaker.id.startsWith("unconfigured:")).length === 1 ? speakerIdMatchingCardTitle(messageCard.name, configuredSpeakers.filter((speaker) => !speaker.id.startsWith("unconfigured:"))) : null;
+    const titleMatchedCardSpeakerId = singleCharacterCardPrior(messageCard, cards.length, configuredSpeakers, scenarioCardIds, message.is_user);
     const defaultSpeakerId = message.is_user ? USER_SPEAKER_ID : null;
     const historicalSpeakerId = null;
     const deterministic = markUnresolvedSpeechSegments(parseRosterVoiceSegments(
@@ -7960,7 +7968,7 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
           })),
           cardSpeakerId: titleMatchedCardSpeakerId,
           historicalSpeakerId,
-          relationshipReview: { version: "cross-message-run-22", context: relationshipContext, speakerLookback, strategy: payload.runReview !== false ? "run" : "scene", focusedOpeningFallback: payload.focusedOpeningFallback === true, bestAvailableSpeaker: payload.bestAvailableSpeaker !== false },
+          relationshipReview: { version: "cross-message-run-23", context: relationshipContext, speakerLookback, strategy: payload.runReview !== false ? "run" : "scene", focusedOpeningFallback: payload.focusedOpeningFallback === true, bestAvailableSpeaker: payload.bestAvailableSpeaker !== false },
           reduction,
           skippedTrackerTags
         }));
