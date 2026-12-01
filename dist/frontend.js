@@ -3100,6 +3100,22 @@ function waitForAutoplayDeadline(deadline, signal) {
     signal.addEventListener("abort", abort, { once: true });
   });
 }
+async function waitForAutoplayMessage(load, ready, signal, retries = 10, intervalMs = 200) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries && !signal.aborted; attempt++) {
+    try {
+      const value = await load();
+      if (signal.aborted) return null;
+      if (ready(value)) return value;
+      lastError = new Error("The generated message is not ready for playback.");
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < retries && !await waitForAutoplayDeadline(Date.now() + intervalMs, signal)) return null;
+  }
+  if (signal.aborted) return null;
+  throw lastError;
+}
 var AutoplayRequestRegistry = class {
   pending = /* @__PURE__ */ new Map();
   begin(key) {
@@ -10667,7 +10683,11 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       playbackStartup.cancelAutomaticFor(event.chatId, event.messageId);
       if (activePlayback?.messageId === event.messageId) stopPlayback();
     }
-    const snapshot = requestPlaybackMessage(event.chatId, event.messageId).then(autoplaySwipeSnapshot).catch((error) => {
+    const snapshot = waitForAutoplayMessage(
+      () => requestPlaybackMessage(event.chatId, event.messageId),
+      (message) => !message.is_user && !!message.content.trim(),
+      requestSignal
+    ).then((message) => message ? autoplaySwipeSnapshot(message) : null).catch((error) => {
       if (!requestSignal.aborted) appendSpeakerDebugLog(`Autoplay skipped: could not snapshot message ${event.messageId}: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     });

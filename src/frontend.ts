@@ -13,7 +13,7 @@ import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults
 import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
-import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import {
   activeGhostVoices,
   adaptiveGenerationConcurrency,
@@ -7884,7 +7884,11 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     // The generation event does not carry a swipe ID. Capture the saved
     // message immediately, before the delay or another playback can queue it.
-    const snapshot = requestPlaybackMessage(event.chatId, event.messageId).then(autoplaySwipeSnapshot).catch(error => {
+    const snapshot = waitForAutoplayMessage(
+      () => requestPlaybackMessage(event.chatId, event.messageId),
+      message => !message.is_user && !!message.content.trim(),
+      requestSignal,
+    ).then(message => message ? autoplaySwipeSnapshot(message) : null).catch(error => {
       if (!requestSignal.aborted) appendSpeakerDebugLog(`Autoplay skipped: could not snapshot message ${event.messageId}: ${error instanceof Error ? error.message : String(error)}`)
       return null
     })

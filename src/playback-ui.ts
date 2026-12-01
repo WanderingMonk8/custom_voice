@@ -18,6 +18,22 @@ export function waitForAutoplayDeadline(deadline: number, signal: AbortSignal): 
   })
 }
 
+/** The host can report generation completion before the message is readable. */
+export async function waitForAutoplayMessage<T>(load: () => Promise<T>, ready: (value: T) => boolean, signal: AbortSignal, retries = 10, intervalMs = 200): Promise<T | null> {
+  let lastError: unknown
+  for (let attempt = 0; attempt <= retries && !signal.aborted; attempt++) {
+    try {
+      const value = await load()
+      if (signal.aborted) return null
+      if (ready(value)) return value
+      lastError = new Error('The generated message is not ready for playback.')
+    } catch (error) { lastError = error }
+    if (attempt < retries && !await waitForAutoplayDeadline(Date.now() + intervalMs, signal)) return null
+  }
+  if (signal.aborted) return null
+  throw lastError
+}
+
 /** Keep only the latest queued generation for each message. */
 export class AutoplayRequestRegistry {
   private pending = new Map<string, AbortController>()

@@ -14,7 +14,7 @@ import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSou
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
-import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
 class FakeSoundStorage implements SoundUserStorage {
@@ -5921,6 +5921,26 @@ test('autoplay deadline waits and can be cancelled without blocking the queue', 
   pending.abort()
   assert.equal(await waiting, false)
   assert.equal(await waitForAutoplayDeadline(Date.now() + 5, new AbortController().signal), true)
+})
+
+test('autoplay waits for the generated message without imposing a fixed delay', async () => {
+  let attempts = 0
+  const signal = new AbortController().signal
+  const result = await waitForAutoplayMessage(async () => {
+    attempts++
+    if (attempts === 1) throw new Error('The message is no longer available.')
+    return attempts === 2 ? '' : 'Ready'
+  }, value => !!value, signal, 3, 1)
+  assert.equal(result, 'Ready')
+  assert.equal(attempts, 3)
+  attempts = 0
+  assert.equal(await waitForAutoplayMessage(async () => { attempts++; return 'Ready' }, Boolean, signal), 'Ready')
+  assert.equal(attempts, 1)
+  const controller = new AbortController()
+  const pending = waitForAutoplayMessage(async () => '', Boolean, controller.signal, 10, 10000)
+  controller.abort()
+  assert.equal(await pending, null)
+  await assert.rejects(waitForAutoplayMessage(async () => '', Boolean, signal, 1, 1), /not ready/)
 })
 
 test('new rerolls supersede the same message without cancelling other messages', async () => {
