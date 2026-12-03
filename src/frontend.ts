@@ -8,6 +8,7 @@ import { SoundLoadQueue } from './sound-load-queue'
 import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
+import { isTtsRateLimited } from './tts-rate-limit'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -1015,7 +1016,8 @@ async function synthesizeVoiceSegment(
         fingerprint: fingerprintAudio(audioData!),
       }
     }
-    if (response.status === 429) {
+    const detail = await response.text().catch(() => '')
+    if (isTtsRateLimited(response.status, detail)) {
       rateLimitBudget.recovering = true
       const now = Date.now()
       pacer.windowRequestLimit = reducedRequestWindowLimit(
@@ -1049,7 +1051,6 @@ async function synthesizeVoiceSegment(
       onRateLimit(retryDelay, rateLimitBudget.cumulativeWaitMs)
       continue
     }
-    const detail = await response.text().catch(() => '')
     throw new Error(detail || `TTS synthesis failed (${response.status}).`)
   }
 }
@@ -5221,9 +5222,10 @@ export function setup(ctx: SpindleFrontendContext) {
       if (preferences.eventSounds) {
         const recentStarts = sharedSynthesisPacer.recentStarts.filter(start => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length
         const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts)
-        const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget })
+        const tightBudget = remainingBudget <= plan.length
+        const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget, tightBudget })
         if (narrationPlan.length !== plan.length) {
-          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`)
+          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`)
           plan.splice(0, plan.length, ...narrationPlan)
         }
       }

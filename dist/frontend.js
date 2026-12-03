@@ -2765,7 +2765,7 @@ function splitNarrationForSoundEvents(segments, options) {
         const length = left.text.length + 1 + right.text.length;
         if (length > DEFAULT_MAX_TTS_SEGMENT_CHARS) continue;
         const knownCue = (options?.cues ?? []).some((cue) => cue.position === "after" && left.text.includes(cue.anchor) || cue.position === "before" && right.text.includes(cue.anchor));
-        if (knownCue || wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word))) continue;
+        if (knownCue || !options.tightBudget && (wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word)))) continue;
         if (length < bestLength) {
           selected = i;
           bestLength = length;
@@ -2932,6 +2932,13 @@ async function runTagPlacementQueue(items, opening, run, stopped) {
 }
 function vocalCueDiagnostics(text) {
   return text.match(/\[[^\]\r\n]{1,255}\]|<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/giu) ?? [];
+}
+
+// src/tts-rate-limit.ts
+function isTtsRateLimited(status, body) {
+  if (status === 429) return true;
+  if (status !== 502 && status !== 503) return false;
+  return /\b(?:openrouter|upstream|provider)\b[^\r\n]{0,300}\b(?:429|too many requests)\b/iu.test(body) || /\b(?:openrouter|upstream|provider)\b[^\r\n]{0,300}\brate limit exceeded\b/iu.test(body);
 }
 
 // src/explicit-speaker-tags.ts
@@ -3981,7 +3988,8 @@ async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, 
         fingerprint: fingerprintAudio(audioData)
       };
     }
-    if (response.status === 429) {
+    const detail = await response.text().catch(() => "");
+    if (isTtsRateLimited(response.status, detail)) {
       rateLimitBudget.recovering = true;
       const now = Date.now();
       pacer.windowRequestLimit = reducedRequestWindowLimit(
@@ -4015,7 +4023,6 @@ async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, 
       onRateLimit(retryDelay, rateLimitBudget.cumulativeWaitMs);
       continue;
     }
-    const detail = await response.text().catch(() => "");
     throw new Error(detail || `TTS synthesis failed (${response.status}).`);
   }
 }
@@ -8272,9 +8279,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         if (preferences.eventSounds) {
           const recentStarts = sharedSynthesisPacer.recentStarts.filter((start) => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length;
           const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts);
-          const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget });
+          const tightBudget = remainingBudget <= plan.length;
+          const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget, tightBudget });
           if (narrationPlan.length !== plan.length) {
-            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`);
+            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`);
             plan.splice(0, plan.length, ...narrationPlan);
           }
         }

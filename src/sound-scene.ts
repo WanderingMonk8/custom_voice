@@ -104,7 +104,7 @@ export function mergeOpeningSoundCues(opening: readonly SoundSceneCue[], full: r
 /** Add natural narration boundaries without changing dialogue or vocal-tag jobs. */
 export function splitNarrationForSoundEvents(
   segments: readonly VoicePlanSegment[],
-  options?: { eventSounds: readonly FavoriteSound[]; cues?: readonly SoundSceneCue[]; maxJobs?: number },
+  options?: { eventSounds: readonly FavoriteSound[]; cues?: readonly SoundSceneCue[]; maxJobs?: number; tightBudget?: boolean },
 ): VoicePlanSegment[] {
   const result: VoicePlanSegment[] = []
   const groupIds: number[] = []
@@ -176,7 +176,7 @@ export function splitNarrationForSoundEvents(
         if (length > DEFAULT_MAX_TTS_SEGMENT_CHARS) continue
         // Only remove boundaries with no known or likely event/ambience cue.
         const knownCue = (options?.cues ?? []).some(cue => (cue.position === 'after' && left.text.includes(cue.anchor)) || (cue.position === 'before' && right.text.includes(cue.anchor)))
-        if (knownCue || wordForms(left.text).some(word => soundTerms.has(word)) || wordForms(right.text).some(word => soundTerms.has(word))) continue
+        if (knownCue || (!options.tightBudget && (wordForms(left.text).some(word => soundTerms.has(word)) || wordForms(right.text).some(word => soundTerms.has(word))))) continue
         if (length < bestLength) { selected = i; bestLength = length }
       }
       if (selected < 0) break

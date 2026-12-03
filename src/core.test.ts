@@ -18,6 +18,7 @@ import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncA
 import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
+import { isTtsRateLimited } from './tts-rate-limit'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -65,6 +66,14 @@ test('placement queue includes pending opening request in its concurrency limit'
 
 test('vocal cue diagnostics omit dialogue and preserve scoped cues', () => {
   assert.deepEqual(vocalCueDiagnostics('[calm] Hello <whisper>secret words</whisper>.'), ['[calm]', '<whisper>', '</whisper>'])
+})
+
+test('recognizes wrapped provider rate limits without retrying unrelated gateway errors', () => {
+  assert.equal(isTtsRateLimited(429, ''), true)
+  assert.equal(isTtsRateLimited(502, '{"error":"OpenRouter TTS tts synthesize failed (429): Rate limit exceeded: free-models-per-min."}'), true)
+  assert.equal(isTtsRateLimited(503, 'upstream returned too many requests'), true)
+  assert.equal(isTtsRateLimited(502, '{"error":"OpenRouter server is unavailable"}'), false)
+  assert.equal(isTtsRateLimited(400, 'OpenRouter returned 429'), false)
 })
 
 class FakeSoundStorage implements SoundUserStorage {
@@ -725,6 +734,17 @@ test('sound splitting uses available budget only where cue boundaries are safe t
   const protectedPlan = splitNarrationForSoundEvents([narration], { eventSounds: [sound], cues: [protectedCue], maxJobs: 1 })
   assert.ok(protectedPlan.length > 1)
   assert.ok(protectedPlan.some(item => item.text === 'The air was cold.'))
+})
+
+test('tight sound budget removes speculative but not confirmed event boundaries', () => {
+  const sound = { version: 1 as const, id: 'door', name: 'door', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const text = 'She opened the door. She crossed the room. She paused by the window.'
+  const narration = [{ voice: 'narrator', text }]
+  assert.deepEqual(splitNarrationForSoundEvents(narration, { eventSounds: [sound], maxJobs: 1, tightBudget: true }).map(item => item.text), [text])
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'She opened the door.', offset: 0, position: 'after' as const }
+  const plan = splitNarrationForSoundEvents(narration, { eventSounds: [sound], cues: [cue], maxJobs: 1, tightBudget: true })
+  assert.ok(plan.length > 1)
+  assert.equal(plan[0].text, 'She opened the door.')
 })
 
 test('missing sound metadata does not split short phrases or ignore the request budget', () => {
