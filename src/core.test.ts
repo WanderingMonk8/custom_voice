@@ -21,6 +21,7 @@ import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue
 import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
+import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -85,6 +86,16 @@ test('favorite gender editor offers only male and female while preserving unknow
     assert.equal(options.some(option => option.value === 'unspecified'), false)
     assert.equal(options.some(option => option.value === '' && option.disabled), gender === 'unknown')
   }
+})
+
+test('speech volumes combine, validate and survive plan splitting', () => {
+  assert.equal(combinedSpeechVolume(0.5, 0.4), 0.2)
+  assert.equal(readSpeechVolume(NaN), 1)
+  assert.equal(readSpeechVolume(2), 1)
+  assert.deepEqual(readSpeechVolumes({ a: 0.4, b: 'bad' }), { a: 0.4 })
+  const plan = splitLargeVoicePlanSegments(mergeVoicePlan([{ voice: 'v', text: 'word '.repeat(120), volume: 0.4 }]), 100)
+  assert.ok(plan.length > 1)
+  assert.ok(plan.every(item => item.volume === 0.4))
 })
 
 test('speech speed adjustments combine and remain bounded', () => {

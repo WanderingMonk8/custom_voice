@@ -999,6 +999,7 @@ function mergeVoicePlan(segments) {
         text,
         voice: segment.voice,
         ...segment.speed !== void 0 ? { speed: segment.speed } : {},
+        ...segment.volume !== void 0 ? { volume: segment.volume } : {},
         ...segment.originalSpeech !== void 0 ? { originalSpeech: segment.originalSpeech } : {},
         ...segment.tagId ? { tagId: segment.tagId } : {}
       });
@@ -1065,6 +1066,7 @@ function splitLargeVoicePlanSegments(segments, maximumChars = DEFAULT_MAX_TTS_SE
         text,
         voice: segment.voice,
         ...segment.speed !== void 0 ? { speed: segment.speed } : {},
+        ...segment.volume !== void 0 ? { volume: segment.volume } : {},
         ...segment.originalSpeech !== void 0 ? { originalSpeech: segment.originalSpeech } : {},
         ...segment.tagId ? { tagId: segment.tagId } : {}
       });
@@ -1075,6 +1077,7 @@ function splitLargeVoicePlanSegments(segments, maximumChars = DEFAULT_MAX_TTS_SE
         text: remaining,
         voice: segment.voice,
         ...segment.speed !== void 0 ? { speed: segment.speed } : {},
+        ...segment.volume !== void 0 ? { volume: segment.volume } : {},
         ...segment.originalSpeech !== void 0 ? { originalSpeech: segment.originalSpeech } : {},
         ...segment.tagId ? { tagId: segment.tagId } : {}
       });
@@ -3027,6 +3030,18 @@ function speechSpeedKey(chatId, speakerId) {
   return JSON.stringify([chatId, speakerId]);
 }
 
+// src/speech-volume.ts
+function readSpeechVolume(value, fallback = 1) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+}
+function readSpeechVolumes(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter(([key, item]) => key.length <= 600 && typeof item === "number" && Number.isFinite(item)).map(([key, item]) => [key, readSpeechVolume(item)]));
+}
+function combinedSpeechVolume(global, individual) {
+  return readSpeechVolume(global) * readSpeechVolume(individual);
+}
+
 // src/explicit-speaker-tags.ts
 var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
@@ -3691,6 +3706,8 @@ async function loadPlaybackPreferences() {
     ambienceSoundVolume: DEFAULT_AMBIENCE_VOLUME,
     narratorVolume: 1,
     characterVolume: 1,
+    globalSpeechVolume: 1,
+    speechVolumes: {},
     speed: 1,
     globalSpeechSpeed: 0,
     speechSpeedOffsets: {},
@@ -3742,6 +3759,8 @@ async function loadPlaybackPreferences() {
     ambienceSoundVolume: readSoundVolume(row.value?.chatVoiceAmbienceSoundVolume, DEFAULT_AMBIENCE_VOLUME),
     narratorVolume: readSoundVolume(row.value?.chatVoiceNarratorVolume, 1),
     characterVolume: readSoundVolume(row.value?.chatVoiceCharacterVolume, 1),
+    globalSpeechVolume: readSpeechVolume(row.value?.chatVoiceGlobalSpeechVolume),
+    speechVolumes: readSpeechVolumes(row.value?.chatVoiceSpeechVolumes),
     speed: Math.min(4, Math.max(0.25, speed)),
     globalSpeechSpeed: readSpeechSpeedOffset(row.value?.chatVoiceGlobalSpeechSpeed),
     speechSpeedOffsets: readSpeechSpeedOffsets(row.value?.chatVoiceSpeechSpeedOffsets),
@@ -5022,8 +5041,7 @@ function setup(ctx) {
   }
   const eventSoundVolumeControl = makeSoundVolume("Event volume", DEFAULT_EVENT_VOLUME);
   const ambienceSoundVolumeControl = makeSoundVolume("Ambience volume", DEFAULT_AMBIENCE_VOLUME);
-  const narratorVolumeControl = makeSoundVolume("Narrator volume", 1);
-  const characterVolumeControl = makeSoundVolume("Character voices volume", 1);
+  const globalSpeechVolumeControl = makeSoundVolume("Global speech volume", 1);
   function makeSpeechSpeedControl(label) {
     const container = document.createElement("label");
     container.className = "chat-voice-advanced";
@@ -5042,11 +5060,11 @@ function setup(ctx) {
   const globalSpeechSpeedControl = makeSpeechSpeedControl("Global speech speed");
   const volumeHint = document.createElement("div");
   volumeHint.className = "chat-voice-hint";
-  volumeHint.textContent = "Volume applies to previews and newly generated audio. Saved recordings are unchanged until regenerated.";
+  volumeHint.textContent = "Global speech volume combines with each voice\u2019s volume. Changes apply to previews and newly generated audio; saved recordings are unchanged until regenerated.";
   const speedHint = document.createElement("div");
   speedHint.className = "chat-voice-hint";
   speedHint.textContent = "Speech speed combines the global adjustment with each voice\u2019s adjustment. Changes apply to previews and newly generated audio; saved recordings are unchanged.";
-  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, globalSpeechSpeedControl.container, speedHint, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote);
+  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, globalSpeechVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, globalSpeechSpeedControl.container, speedHint, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote);
   const soundTabButtons = [];
   const soundPanels = [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel];
   for (const [index, label] of ["Effects", "Library", "Advanced"].entries()) {
@@ -5708,6 +5726,11 @@ function setup(ctx) {
   let ambienceSoundVolume = DEFAULT_AMBIENCE_VOLUME;
   let narratorVolume = 1;
   let characterVolume = 1;
+  let globalSpeechVolume = 1;
+  let speechVolumes = {};
+  let volumeSettingsDirty = false;
+  let volumeSettingsRevision = 0;
+  const roleVolumeControls = /* @__PURE__ */ new Map();
   let globalSpeechSpeed = 0;
   let speechSpeedOffsets = {};
   let previewBaseSpeed = 1;
@@ -5768,23 +5791,66 @@ function setup(ctx) {
     control.input.value = String(Math.round(volume * 100));
     control.value.textContent = `${label}: ${Math.round(volume * 100)}%`;
   }
+  function individualSpeechVolume(chatId, id) {
+    return speechVolumes[speechSpeedKey(chatId, id)] ?? (id === "@narrator" ? narratorVolume : characterVolume);
+  }
+  function refreshRoleVolumeControls() {
+    for (const [id, control] of roleVolumeControls) {
+      control.input.disabled = !activeChat;
+      updateSoundVolumeControl(control, "Voice volume", activeChat ? individualSpeechVolume(activeChat.id, id) : 1);
+    }
+  }
+  function makeIndividualVolumeControl(id, label, role = false) {
+    const control = makeSoundVolume("Voice volume", 1);
+    control.input.setAttribute("aria-label", `${label} volume`);
+    const chatId = activeChat?.id ?? "";
+    const getChatId = () => role ? activeChat?.id ?? "" : chatId;
+    control.input.disabled = !getChatId();
+    updateSoundVolumeControl(control, "Voice volume", individualSpeechVolume(getChatId(), id));
+    if (role) roleVolumeControls.set(id, control);
+    control.input.addEventListener("input", () => {
+      const value = readSpeechVolume(control.input.valueAsNumber / 100);
+      speechVolumes[speechSpeedKey(getChatId(), id)] = value;
+      volumeSettingsDirty = true;
+      volumeSettingsRevision++;
+      updateSoundVolumeControl(control, "Voice volume", value);
+    });
+    control.input.addEventListener("change", () => {
+      const key = speechSpeedKey(getChatId(), id);
+      const value = speechVolumes[key] ?? 1;
+      const revision = volumeSettingsRevision;
+      void updateVoiceSettings((current) => ({ ...current, chatVoiceSpeechVolumes: { ...readSpeechVolumes(current.chatVoiceSpeechVolumes), [key]: value } })).then(() => {
+        if (revision === volumeSettingsRevision) volumeSettingsDirty = false;
+      }).catch((error) => setStatus(error instanceof Error ? error.message : "Could not save voice volume.", "error"));
+    });
+    return control.container;
+  }
+  globalSpeechVolumeControl.input.addEventListener("input", () => {
+    globalSpeechVolume = readSpeechVolume(globalSpeechVolumeControl.input.valueAsNumber / 100);
+    volumeSettingsDirty = true;
+    volumeSettingsRevision++;
+    updateSoundVolumeControl(globalSpeechVolumeControl, "Global speech volume", globalSpeechVolume);
+  });
+  globalSpeechVolumeControl.input.addEventListener("change", () => {
+    const value = globalSpeechVolume;
+    const revision = volumeSettingsRevision;
+    void updateVoiceSettings((current) => ({ ...current, chatVoiceGlobalSpeechVolume: value })).then(() => {
+      if (revision === volumeSettingsRevision) volumeSettingsDirty = false;
+    }).catch((error) => setStatus(error instanceof Error ? error.message : "Could not save speech volume.", "error"));
+  });
   for (const [control, kind, label] of [
     [eventSoundVolumeControl, "event", "Event volume"],
-    [ambienceSoundVolumeControl, "ambience", "Ambience volume"],
-    [narratorVolumeControl, "narrator", "Narrator volume"],
-    [characterVolumeControl, "character", "Character voices volume"]
+    [ambienceSoundVolumeControl, "ambience", "Ambience volume"]
   ]) {
     control.input.addEventListener("input", () => {
       const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === "event" ? DEFAULT_EVENT_VOLUME : kind === "ambience" ? DEFAULT_AMBIENCE_VOLUME : 1);
       if (kind === "event") eventSoundVolume = volume;
       else if (kind === "ambience") ambienceSoundVolume = volume;
-      else if (kind === "narrator") narratorVolume = volume;
-      else characterVolume = volume;
       updateSoundVolumeControl(control, label, volume);
     });
     control.input.addEventListener("change", () => {
-      const volume = kind === "event" ? eventSoundVolume : kind === "ambience" ? ambienceSoundVolume : kind === "narrator" ? narratorVolume : characterVolume;
-      const key = kind === "event" ? "chatVoiceEventSoundVolume" : kind === "ambience" ? "chatVoiceAmbienceSoundVolume" : kind === "narrator" ? "chatVoiceNarratorVolume" : "chatVoiceCharacterVolume";
+      const volume = kind === "event" ? eventSoundVolume : ambienceSoundVolume;
+      const key = kind === "event" ? "chatVoiceEventSoundVolume" : "chatVoiceAmbienceSoundVolume";
       savingSoundVolumes++;
       void updateVoiceSettings((current) => ({ ...current, [key]: volume })).catch((error) => {
         setStatus(error instanceof Error ? error.message : "Could not save sound volume.", "error");
@@ -6763,6 +6829,9 @@ function setup(ctx) {
   narratorField.slot.appendChild(makeIndividualSpeedControl("@narrator", "Narrator", true));
   userVoiceField.slot.appendChild(makeIndividualSpeedControl(USER_SPEAKER_ID, "User", true));
   lumiaOocVoiceField.slot.appendChild(makeIndividualSpeedControl(LUMIA_OOC_SPEAKER_ID, "Lumia / OOC", true));
+  narratorField.slot.appendChild(makeIndividualVolumeControl("@narrator", "Narrator", true));
+  userVoiceField.slot.appendChild(makeIndividualVolumeControl(USER_SPEAKER_ID, "User", true));
+  lumiaOocVoiceField.slot.appendChild(makeIndividualVolumeControl(LUMIA_OOC_SPEAKER_ID, "Lumia / OOC", true));
   const lumiaOocHint = document.createElement("div");
   lumiaOocHint.className = "chat-voice-hint";
   lumiaOocHint.textContent = "Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.";
@@ -7710,6 +7779,10 @@ function setup(ctx) {
         preferences.globalSpeechSpeed = globalSpeechSpeed;
         preferences.speechSpeedOffsets = { ...speechSpeedOffsets };
       }
+      if (volumeSettingsDirty) {
+        preferences.globalSpeechVolume = globalSpeechVolume;
+        preferences.speechVolumes = { ...speechVolumes };
+      }
       if (!ownsStartup()) return;
       if (savingSoundVolumes) {
         preferences.eventSoundVolume = eventSoundVolume;
@@ -8283,6 +8356,7 @@ function setup(ctx) {
             text: speakerId ? normalizeSpeechBoundaryDashes(segment.ttsText ?? segment.text) : segment.ttsText ?? segment.text,
             voice,
             speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speakerId ?? "@narrator")] ?? 0),
+            volume: combinedSpeechVolume(preferences.globalSpeechVolume, preferences.speechVolumes[speechSpeedKey(playbackChat.id, speakerId ?? "@narrator")] ?? (speakerId ? preferences.characterVolume : preferences.narratorVolume)),
             ...speakerId ? { originalSpeech: segment.text } : {},
             ...segment.ttsTag ? { tagId: segment.ttsTag.id } : {}
           };
@@ -8463,7 +8537,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           for (const segmentIndex of group.segmentIndexes) {
             for (const index of segmentPlanIndexes[segmentIndex] ?? []) {
               const speedId = match.castSpeakerId ?? (match.ghostId ? `ghost:${match.ghostId}` : group.speakerId);
-              plan[index] = { ...plan[index], voice: match.voiceId, speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speedId)] ?? 0) };
+              plan[index] = { ...plan[index], voice: match.voiceId, speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speedId)] ?? 0), volume: combinedSpeechVolume(preferences.globalSpeechVolume, preferences.speechVolumes[speechSpeedKey(playbackChat.id, speedId)] ?? preferences.characterVolume) };
             }
           }
           appendSpeakerDebugLog(`Uncast voice ${group.id}: gender=${match.gender}, ghost=${match.ghostId ?? "none"}, cast=${match.castSpeakerId ?? "none"}, voice=${JSON.stringify(match.voiceId)}.`);
@@ -8733,7 +8807,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             if (synthesisController.signal.aborted) return { ok: false, error: new DOMException("Playback stopped.", "AbortError") };
             const decodedBuffer = result.segment.decodedBuffer;
             const voiceKey = plan[index].voice.trim().toLowerCase() || "__connection-default__";
-            const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles) * (plan[index].originalSpeech === void 0 ? preferences.narratorVolume : preferences.characterVolume);
+            const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles) * (plan[index].volume ?? 1);
             return {
               ok: true,
               segment: { ...result.segment, decodedBuffer, normalizationGain }
@@ -9398,6 +9472,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       if (controller.signal.aborted || previewController !== controller) return;
       previewUrl = URL.createObjectURL(new Blob([segment.data], { type: segment.mime }));
       const audio = new Audio(previewUrl);
+      audio.volume = combinedSpeechVolume(globalSpeechVolume, speakerId && activeChat ? individualSpeechVolume(activeChat.id, speakerId) : 1);
       previewAudio = audio;
       audio.onended = () => {
         if (previewAudio === audio) {
@@ -10270,7 +10345,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       picker.dataset.speakerSpeedId = character.id;
       picker.setAttribute("aria-label", `Favorite voice for ${character.name}`);
       heading.append(title, meta);
-      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name));
+      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name), makeIndividualVolumeControl(character.id, character.name));
       characterList.appendChild(card);
       const input = ctx.components.mountTextInput(slot, {
         value: character.voice,
@@ -10376,7 +10451,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       picker.className = "chat-voice-favorite-select";
       picker.dataset.speakerSpeedId = `ghost:${ghost.id}`;
       picker.setAttribute("aria-label", `Favorite voice for ${name.textContent}`);
-      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || "Temporary character"));
+      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || "Temporary character"), makeIndividualVolumeControl(`ghost:${ghost.id}`, name.textContent || "Temporary character"));
       characterList.appendChild(card);
       const input = ctx.components.mountTextInput(slot, {
         value: ghost.voiceId,
@@ -10452,6 +10527,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     }
     activeChat = next;
     refreshRoleSpeedControls();
+    refreshRoleVolumeControls();
     context.textContent = next ? `Active chat: ${next.name}` : "Open a chat to configure its voices.";
     const selectedConnectionId = lumiverseConnectionId;
     connectionPicker.update({
@@ -10521,8 +10597,13 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         characterVolume = preferences.characterVolume;
         updateSoundVolumeControl(eventSoundVolumeControl, "Event volume", eventSoundVolume);
         updateSoundVolumeControl(ambienceSoundVolumeControl, "Ambience volume", ambienceSoundVolume);
-        updateSoundVolumeControl(narratorVolumeControl, "Narrator volume", narratorVolume);
-        updateSoundVolumeControl(characterVolumeControl, "Character voices volume", characterVolume);
+      }
+      if (!volumeSettingsDirty) {
+        globalSpeechVolume = preferences.globalSpeechVolume;
+        speechVolumes = preferences.speechVolumes;
+        updateSoundVolumeControl(globalSpeechVolumeControl, "Global speech volume", globalSpeechVolume);
+        refreshRoleVolumeControls();
+        if (activeChat && !editingCharacterVoiceId) renderCharacters(activeChat.characters);
       }
       llmConnections = loadedLlmConnections;
       if (!favoritesSaving && !editingFavoriteVoiceId) {
