@@ -16,7 +16,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { hasUnrequestedSoundSource, isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
+import { addExplicitAmbienceStops, alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -5747,7 +5747,8 @@ export function setup(ctx: SpindleFrontendContext) {
         lastReachedSoundBoundary = boundary
         if (!eventCues.length) { stopContinuousAmbience(true); return [] }
         const chosen: SynthesizedVoiceSegment[] = []
-        const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
+        const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames)
+        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length)
         const instructions = ambienceInstructionsAtBoundary(mapped, boundary)
         const wanted = new Map(instructions.map(instruction => [instruction.assetId, instruction]))
         for (const [id, current] of activeAmbience) {
@@ -5867,10 +5868,11 @@ export function setup(ctx: SpindleFrontendContext) {
       })
       timelineEnd = audioContext.currentTime
       if (preferences.eventSounds || preferences.ambienceSounds) {
-        const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
+        const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames)
+        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length)
         const aligned = mapped.length
-        appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`)
-        eventCues.forEach((cue, index) => {
+        appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${effectiveCues.length}, inferred explicit stops=${effectiveCues.length - eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`)
+        effectiveCues.forEach((cue, index) => {
           const mappedIndex = mapped.findIndex(item => item.cue === cue)
           const boundary = mappedIndex < 0 ? null : mapped[mappedIndex].boundary
           const key = boundary === null ? '' : `${cue.offset}:${cue.position}:${cue.assetId ?? ''}`

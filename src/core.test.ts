@@ -9,7 +9,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { hasUnrequestedSoundSource, isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, missingSoundAlreadyCovered, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
+import { addExplicitAmbienceStops, alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, missingSoundAlreadyCovered, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
@@ -803,6 +803,27 @@ test('scene ambience layers sounds, preserves duplicates and stops only the requ
   const rendered = renderPlaybackTimeline(tracks, 4 / rate, rate)[0]
   assert.ok(Math.abs(rendered[0] - 0.1) < 0.00001)
   assert.ok(Math.abs(rendered[2] - 0.3) < 0.00001)
+})
+
+test('explicit narrated stops target only the matching active ambience, including automatic assets', () => {
+  const message = 'Water runs in the sink. The clock ticks. Then she turns the tap off. The kitchen goes quiet.'
+  const tap = { kind: 'ambience' as const, action: 'play' as const, assetId: 'tap', anchor: 'Water runs in the sink', offset: 0, position: 'before' as const }
+  const clock = { kind: 'ambience' as const, action: 'play' as const, assetId: 'clock', anchor: 'The clock ticks', offset: message.indexOf('The clock ticks'), position: 'before' as const }
+  const names = new Map([['tap', 'Kitchen Faucet with Water running into the Sink'], ['clock', 'Hall clock ticking']])
+  const cues = addExplicitAmbienceStops(message, [tap, clock], names)
+  assert.equal(cues.length, 3)
+  assert.deepEqual(cues[2], { kind: 'ambience', action: 'stop', assetId: 'tap', anchor: 'Then she turns the tap off.', offset: message.indexOf('Then she turns the tap off.'), position: 'after' })
+  const spans = alignSoundSourceSegments(message, ['Water runs in the sink.', 'The clock ticks.', 'Then she turns the tap off.', 'The kitchen goes quiet.'])
+  const mapped = mapSoundCueBoundaries(cues, spans, message.length)
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 3).map(item => item.assetId), ['clock'])
+  assert.equal(addExplicitAmbienceStops('Water runs. She does not turn the tap off.', [{ ...tap, anchor: 'Water runs', offset: 0 }], names).length, 1)
+  assert.equal(addExplicitAmbienceStops('Water runs. “Turn the tap off.”', [{ ...tap, anchor: 'Water runs', offset: 0 }], names).length, 1)
+  assert.equal(addExplicitAmbienceStops('Water runs. Then she turns the tap off.', [tap, { ...tap, assetId: 'tap2' }], new Map([...names, ['tap2', 'Another faucet']])).length, 2)
+  const rainMessage = 'Rain falls outside. The rain stops. The clock ticks.'
+  const rain = { ...tap, assetId: 'rain', anchor: 'Rain falls outside', offset: 0 }
+  const rainCues = addExplicitAmbienceStops(rainMessage, [rain], new Map([['rain', 'Gentle rainfall']]))
+  assert.equal(rainCues[1]?.assetId, 'rain')
+  assert.equal(rainCues[1]?.action, 'stop')
 })
 
 test('scene sound parser rejects unscoped stops and unsupported scene-change anchors', () => {

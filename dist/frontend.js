@@ -2700,7 +2700,7 @@ function splitNarrationForSoundEvents(segments, options) {
   const wordForms = (text) => (text.toLocaleLowerCase().match(/[\p{L}]{4,}/gu) ?? []).map((word) => word.endsWith("s") && word.length > 4 ? word.slice(0, -1) : word).filter((word) => !ignored.has(word));
   const eventTerms = new Set((options?.eventSounds ?? []).filter((sound) => sound.kind === "event").flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
   const soundTerms = new Set((options?.eventSounds ?? []).flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
-  const likelyEvent = (text) => wordForms(text).some((word) => eventTerms.has(word)) || /\b(?:open(?:s|ed|ing)?|clos(?:e|es|ed|ing)|slam(?:s|med|ming)?|knock(?:s|ed|ing)?|footsteps?|steps?|rings?|rang|rang out|crash(?:es|ed|ing)?|shatter(?:s|ed|ing)?)\b/iu.test(text);
+  const likelyEvent = (text) => wordForms(text).some((word) => eventTerms.has(word)) || /\b(?:open(?:s|ed|ing)?|clos(?:e|es|ed|ing)|slam(?:s|med|ming)?|knock(?:s|ed|ing)?|footsteps?|steps?|rings?|rang|rang out|crash(?:es|ed|ing)?|shatter(?:s|ed|ing)?|stop(?:s|ped)?|turn(?:s|ed)?[^.!?]{0,80}\boff|switch(?:es|ed)?[^.!?]{0,80}\boff)\b/iu.test(text);
   const confirmedBoundary = (left, right) => (options?.cues ?? []).some((cue) => cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor));
   for (const [group, segment] of segments.entries()) {
     if (segment.originalSpeech !== void 0 || segment.tagId || /[\[\]<>]/u.test(segment.text)) {
@@ -2815,6 +2815,56 @@ function localOpeningAmbience(message, favorites) {
   return { kind: "ambience", action: "play", assetId: sound.id, anchor, offset, position: "before" };
 }
 var MAX_SCENE_AMBIENCE = 5;
+function isNarratedSceneAnchor(message, offset) {
+  let quote = null;
+  for (let index = 0; index < offset; index++) {
+    const char = message[index];
+    if (char === "\n" && message[index + 1] === "\n") quote = null;
+    else if (char === "\u201C" && !quote) quote = "curly";
+    else if (char === "\u201D" && quote === "curly") quote = null;
+    else if (char === '"' && message[index - 1] !== "\\" && (!quote || quote === "straight")) quote = quote ? null : "straight";
+  }
+  return quote === null;
+}
+function addExplicitAmbienceStops(message, cues, names) {
+  const aliases = [
+    ["tap", "faucet"],
+    ["rain", "rainfall", "rainstorm"],
+    ["wind", "windstorm"],
+    ["music", "piano", "song", "radio"],
+    ["fan", "ventilator"],
+    ["engine", "motor"],
+    ["fire", "fireplace", "campfire"],
+    ["clock", "ticking"],
+    ["water", "stream", "creek", "brook"]
+  ];
+  const words = (value) => new Set(value.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  const additions = [];
+  for (const match of message.matchAll(/[^.!?\n]+[.!?]?/gu)) {
+    const anchor = match[0].trim();
+    const offset = match.index + match[0].indexOf(anchor);
+    if (!anchor || anchor.length > 200 || message.indexOf(anchor) !== message.lastIndexOf(anchor) || !isNarratedSceneAnchor(message, offset) || /[?"“”]/u.test(anchor) || /\b(?:not|never|didn['’]t|doesn['’]t|don['’]t|would|could|might|if|unless|before|remember(?:ed|s)?|imagin(?:ed|es))\b/iu.test(anchor)) continue;
+    const offAction = /\b(?:turn(?:s|ed)?|switch(?:es|ed)?|shut(?:s)?)\b[^.!?]{0,80}\boff\b/iu.test(anchor) || /\b(?:stop(?:s|ped)?|ceas(?:es|ed)|falls? silent|fell silent|go(?:es)? quiet|went quiet|dies? down|died down)\b/iu.test(anchor);
+    if (!offAction) continue;
+    const anchorWords = words(anchor);
+    const sourceTerms = new Set([...anchorWords].filter((word) => word.length >= 4 && !(/* @__PURE__ */ new Set(["then", "turns", "turned", "switches", "switched", "stops", "stopped", "silent", "quiet", "down", "without", "herself", "himself", "their", "shuts"])).has(word)));
+    for (const group of aliases) if (group.some((term) => anchorWords.has(term))) for (const term of group) sourceTerms.add(term);
+    const active = /* @__PURE__ */ new Map();
+    for (const cue of [...cues, ...additions].sort((a, b) => a.offset - b.offset)) {
+      if (cue.offset >= offset || cue.kind !== "ambience") continue;
+      if (cue.action === "scene") active.clear();
+      else if (cue.assetId && cue.action === "play") active.set(cue.assetId, cue);
+      else if (cue.assetId && cue.action === "stop") active.delete(cue.assetId);
+    }
+    const matching = [...active.keys()].filter((id) => {
+      const assetWords = words(names.get(id) ?? "");
+      return [...sourceTerms].some((term) => assetWords.has(term));
+    });
+    if (matching.length !== 1 || cues.some((cue) => cue.kind === "ambience" && cue.action === "stop" && cue.assetId === matching[0] && cue.offset >= offset && cue.offset < offset + anchor.length)) continue;
+    additions.push({ kind: "ambience", action: "stop", assetId: matching[0], anchor, offset, position: "after" });
+  }
+  return [...cues, ...additions].sort((a, b) => a.offset - b.offset);
+}
 function ambienceInstructionsAtBoundary(mapped, boundary) {
   const latest = /* @__PURE__ */ new Map();
   for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
@@ -8798,7 +8848,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             return [];
           }
           const chosen = [];
-          const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
+          const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames);
+          const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length);
           const instructions = ambienceInstructionsAtBoundary(mapped, boundary);
           const wanted = new Map(instructions.map((instruction) => [instruction.assetId, instruction]));
           for (const [id, current] of activeAmbience) {
@@ -8927,10 +8978,11 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         });
         timelineEnd = audioContext.currentTime;
         if (preferences.eventSounds || preferences.ambienceSounds) {
-          const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
+          const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames);
+          const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length);
           const aligned = mapped.length;
-          appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`);
-          eventCues.forEach((cue, index) => {
+          appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${effectiveCues.length}, inferred explicit stops=${effectiveCues.length - eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`);
+          effectiveCues.forEach((cue, index) => {
             const mappedIndex = mapped.findIndex((item) => item.cue === cue);
             const boundary = mappedIndex < 0 ? null : mapped[mappedIndex].boundary;
             const key = boundary === null ? "" : `${cue.offset}:${cue.position}:${cue.assetId ?? ""}`;
