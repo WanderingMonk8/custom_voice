@@ -137,6 +137,26 @@ var SoundLoadQueue = class {
   }
 };
 
+// src/debug-report.ts
+function downloadDebugReport(text, doc, urlApi = URL, defer = (callback) => {
+  setTimeout(callback, 6e4);
+}) {
+  if (!text.trim()) return false;
+  const url = urlApi.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  const link = doc.createElement("a");
+  try {
+    link.href = url;
+    link.download = "chat-voice-debug-report.txt";
+    link.hidden = true;
+    doc.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    defer(() => urlApi.revokeObjectURL(url));
+  }
+  return true;
+}
+
 // src/progressive-wav.ts
 function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRate, previousEnd, readyAt) {
   if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame || frames <= 0 || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null;
@@ -5163,7 +5183,18 @@ function setup(ctx) {
   copyReportButton.addEventListener("click", () => {
     void copyDebugReport();
   });
-  debugActions.append(copyReportButton);
+  const downloadReportButton = document.createElement("button");
+  downloadReportButton.type = "button";
+  downloadReportButton.className = "chat-voice-copy-report-button";
+  downloadReportButton.textContent = "Download Report";
+  downloadReportButton.addEventListener("click", () => {
+    try {
+      setStatus(downloadDebugReport(speakerDebugOutput.value, hostDocument) ? "Debug report download started." : "The debug log is empty.");
+    } catch (error) {
+      setStatus(error instanceof Error ? `Could not download debug report: ${error.message}` : "Could not download debug report.", "error");
+    }
+  });
+  debugActions.append(copyReportButton, downloadReportButton);
   let reductionComponents = { ...FULL_REDUCTION_COMPONENTS };
   const advancedHint = document.createElement("div");
   advancedHint.className = "chat-voice-hint";

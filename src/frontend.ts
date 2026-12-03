@@ -5,6 +5,7 @@ import type {
 import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CHUNK_BYTES, isSupportedSoundDuration, type FavoriteSound, type NewFavoriteSound } from './sound-library'
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
+import { downloadDebugReport } from './debug-report'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
@@ -2235,7 +2236,18 @@ export function setup(ctx: SpindleFrontendContext) {
   copyReportButton.className = 'chat-voice-copy-report-button'
   copyReportButton.textContent = 'Copy Report'
   copyReportButton.addEventListener('click', () => { void copyDebugReport() })
-  debugActions.append(copyReportButton)
+  const downloadReportButton = document.createElement('button')
+  downloadReportButton.type = 'button'
+  downloadReportButton.className = 'chat-voice-copy-report-button'
+  downloadReportButton.textContent = 'Download Report'
+  downloadReportButton.addEventListener('click', () => {
+    try {
+      setStatus(downloadDebugReport(speakerDebugOutput.value, hostDocument) ? 'Debug report download started.' : 'The debug log is empty.')
+    } catch (error) {
+      setStatus(error instanceof Error ? `Could not download debug report: ${error.message}` : 'Could not download debug report.', 'error')
+    }
+  })
+  debugActions.append(copyReportButton, downloadReportButton)
   // Reduction components stay conditional in the backend (global voice settings honor
   // chatVoiceReductionComponents); no toggle UI is exposed to end users.
   let reductionComponents: ReductionComponentMap = { ...FULL_REDUCTION_COMPONENTS }

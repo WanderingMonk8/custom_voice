@@ -15,6 +15,7 @@ import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklo
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { downloadDebugReport } from './debug-report'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
 class FakeSoundStorage implements SoundUserStorage {
@@ -5909,6 +5910,27 @@ test('autoplay delay defaults to zero and clamps invalid and excessive values', 
   assert.equal(readAutoplayDelaySeconds(-3), 0)
   assert.equal(readAutoplayDelaySeconds(2.6), 3)
   assert.equal(readAutoplayDelaySeconds(5000), 3600)
+})
+
+test('debug report download includes the full log and cleans up the temporary URL', async () => {
+  let blob: Blob | undefined
+  let revoked = ''
+  let clicked = false
+  let removed = false
+  let cleanup: (() => void) | undefined
+  const link = { href: '', download: '', hidden: false, click: () => { clicked = true }, remove: () => { removed = true } }
+  const doc = { createElement: () => link, body: { appendChild: () => undefined } } as unknown as Document
+  const urls = { createObjectURL: (value: Blob | MediaSource) => { blob = value as Blob; return 'blob:report' }, revokeObjectURL: (value: string) => { revoked = value } }
+  assert.equal(downloadDebugReport('  ', doc, urls), false)
+  const report = `First line\n${'x'.repeat(100_000)}\nLast line`
+  assert.equal(downloadDebugReport(report, doc, urls, callback => { cleanup = callback }), true)
+  assert.equal(await blob!.text(), report)
+  assert.equal(link.download, 'chat-voice-debug-report.txt')
+  assert.equal(clicked, true)
+  assert.equal(removed, true)
+  assert.equal(revoked, '')
+  cleanup!()
+  assert.equal(revoked, 'blob:report')
 })
 
 test('autoplay deadline waits and can be cancelled without blocking the queue', async () => {
