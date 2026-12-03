@@ -2,8 +2,20 @@
 var UUID_HEX = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(2, "0"));
 
 // src/freesound.ts
-function hasUnrequestedChimes(query, name) {
-  return /\b(?:chimes?|bells?)\b/iu.test(name) && !/\b(?:chimes?|bells?)\b/iu.test(query);
+var AUTOMATIC_SOUND_SOURCE_FAMILIES = [
+  /\b(?:chimes?|bells?)\b/iu,
+  /\b(?:music|musical|piano|guitar|violin|orchestra|melody|song|songs)\b/iu,
+  /\b(?:voices?|talking|speech|conversation|chatting|crowds?)\b/iu,
+  /\b(?:traffic|cars?|vehicles?|motorcycles?|trucks?)\b/iu,
+  /\b(?:dogs?|pupp(?:y|ies)|barking)\b/iu,
+  /\b(?:cats?|kittens?|meowing)\b/iu,
+  /\b(?:birds?|birdsong|sparrows?)\b/iu,
+  /\b(?:crickets?|cicadas?)\b/iu,
+  /\b(?:footsteps?|footfalls?)\b/iu,
+  /\b(?:thunder|thunderstorm)\b/iu
+];
+function hasUnrequestedSoundSource(query, name) {
+  return AUTOMATIC_SOUND_SOURCE_FAMILIES.some((source) => source.test(name) && !source.test(query));
 }
 function rankAutomaticFreesoundResults(query, kind, results) {
   const words = (value) => (value.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length > 2 && !["the", "and", "sound", "sounds", "effect", "effects", "audio", "ambience", "ambient", "background", "recording"].includes(word)).map((word) => word.replace(/(?:ing|ed|es|s)$/u, "").replace(/e$/u, ""));
@@ -11,7 +23,7 @@ function rankAutomaticFreesoundResults(query, kind, results) {
   if (!requested.length) return [];
   return results.filter((item) => {
     if (!isFreesoundImportLicense(item.license) || !safeFreesoundPreviewUrl(item.previewUrl, item.id) || !Number.isFinite(item.duration) || item.duration <= 0 || item.duration > (kind === "event" ? 30 : 180)) return false;
-    if (hasUnrequestedChimes(query, item.name)) return false;
+    if (hasUnrequestedSoundSource(query, item.name)) return false;
     const available = new Set(words(`${item.name} ${(item.tags ?? []).join(" ")}`));
     return requested.every((word) => available.has(word));
   });
@@ -7638,7 +7650,7 @@ function setup(ctx) {
                   logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`);
                   return;
                 }
-                let favorite = cached.find((item) => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedChimes(suggestion.query, item.name));
+                let favorite = cached.find((item) => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedSoundSource(suggestion.query, item.name));
                 logAutomaticSound(`${label}: cache ${favorite ? "hit" : "miss"}.`);
                 if (!favorite) {
                   stage = "search";

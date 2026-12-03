@@ -10,7 +10,7 @@ import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedu
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
-import { hasUnrequestedChimes, isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
+import { hasUnrequestedSoundSource, isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
@@ -4637,7 +4637,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 const cached = await automaticCache
                 const assets = [...(soundLibrarySnapshot ?? []), ...cached]
                 if (missingSoundAlreadyCovered(suggestion, eventCues, assets, eventSourceText)) { logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`); return }
-                let favorite = cached.find(item => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedChimes(suggestion.query, item.name))
+                let favorite = cached.find(item => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedSoundSource(suggestion.query, item.name))
                 logAutomaticSound(`${label}: cache ${favorite ? 'hit' : 'miss'}.`)
                 if (!favorite) {
                   stage = 'search'

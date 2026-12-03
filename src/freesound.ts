@@ -9,9 +9,22 @@ export interface FreesoundSearchResult {
   tags?: string[]
 }
 
-/** A titled chime or bell recording is not generic wind ambience. */
-export function hasUnrequestedChimes(query: string, name: string): boolean {
-  return /\b(?:chimes?|bells?)\b/iu.test(name) && !/\b(?:chimes?|bells?)\b/iu.test(query)
+const AUTOMATIC_SOUND_SOURCE_FAMILIES = [
+    /\b(?:chimes?|bells?)\b/iu,
+    /\b(?:music|musical|piano|guitar|violin|orchestra|melody|song|songs)\b/iu,
+    /\b(?:voices?|talking|speech|conversation|chatting|crowds?)\b/iu,
+    /\b(?:traffic|cars?|vehicles?|motorcycles?|trucks?)\b/iu,
+    /\b(?:dogs?|pupp(?:y|ies)|barking)\b/iu,
+    /\b(?:cats?|kittens?|meowing)\b/iu,
+    /\b(?:birds?|birdsong|sparrows?)\b/iu,
+    /\b(?:crickets?|cicadas?)\b/iu,
+    /\b(?:footsteps?|footfalls?)\b/iu,
+    /\b(?:thunder|thunderstorm)\b/iu,
+]
+
+/** Check explicit source families in titles, not subjective descriptors or tags. */
+export function hasUnrequestedSoundSource(query: string, name: string): boolean {
+  return AUTOMATIC_SOUND_SOURCE_FAMILIES.some(source => source.test(name) && !source.test(query))
 }
 
 /** Require every meaningful search term to be supported by result metadata. */
@@ -24,8 +37,7 @@ export function rankAutomaticFreesoundResults(query: string, kind: 'event' | 'am
   return results.filter(item => {
     if (!isFreesoundImportLicense(item.license) || !safeFreesoundPreviewUrl(item.previewUrl, item.id)
       || !Number.isFinite(item.duration) || item.duration <= 0 || item.duration > (kind === 'event' ? 30 : 180)) return false
-    // A wind-chime recording is not generic wind, even when its tags match.
-    if (hasUnrequestedChimes(query, item.name)) return false
+    if (hasUnrequestedSoundSource(query, item.name)) return false
     const available = new Set(words(`${item.name} ${(item.tags ?? []).join(' ')}`))
     return requested.every(word => available.has(word))
   })

@@ -8,7 +8,7 @@ import { AutomaticSoundCache } from './sound-auto-cache'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
-import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
+import { hasUnrequestedSoundSource, isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, missingSoundAlreadyCovered, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
@@ -327,6 +327,19 @@ test('automatic Freesound results require relevant terms, allowed license, durat
   const chimes = { ...result, name: 'Wind Chimes in a Breeze', tags: ['wind', 'breeze', 'chimes'] }
   assert.deepEqual(rankAutomaticFreesoundResults('wind breeze', 'ambience', [chimes]), [])
   assert.deepEqual(rankAutomaticFreesoundResults('wind chimes', 'ambience', [chimes]), [chimes])
+})
+
+test('automatic lookup rejects explicitly unrequested sources but keeps matching sources and descriptors', () => {
+  for (const [query, name] of [
+    ['wind breeze', 'Wind and church bells'], ['rain', 'Rain with traffic'],
+    ['creek water', 'Stream with birds'], ['quiet room', 'Room with talking'],
+    ['forest', 'Forest with barking dogs'], ['ambient', 'Ambient piano music'],
+  ]) assert.equal(hasUnrequestedSoundSource(query, name), true, `${query}: ${name}`)
+  for (const [query, name] of [
+    ['wind chimes', 'Wind and church bells'], ['rain traffic', 'Rain with traffic'],
+    ['birds', 'Stream with sparrows'], ['crickets chirping', 'Cricket chirping loop'],
+    ['creek', 'Peaceful slow creek'], ['door', 'Heavy wooden door'],
+  ]) assert.equal(hasUnrequestedSoundSource(query, name), false, `${query}: ${name}`)
 })
 
 test('automatic cache persists independently of favorites and deduplicates by sound and category', async () => {
