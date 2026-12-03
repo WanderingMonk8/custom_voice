@@ -1671,7 +1671,7 @@ function castDescriptionRoles(description: string): string[] {
   return roles
 }
 
-export interface UncastVoiceAssignment { groupId: string; voiceId: string; gender: string; ghostId?: string; label?: string; aliases?: string[]; matchReason?: string; castSpeakerId?: string }
+export interface UncastVoiceAssignment { groupId: string; voiceId: string; gender: string; ghostId?: string; label?: string; aliases?: string[]; matchReason?: string; castSpeakerId?: string; replaceVoiceId?: string }
 
 /** A chat character that already owns a configured voice. */
 export interface CastSpeaker { id: string; name: string; voiceId: string; description?: string }
@@ -1733,6 +1733,7 @@ export function resolveUncastVoiceDecisions(
   ghosts: GhostVoice[] = [], reserved: readonly string[] = [], messageId = '', message = '', previousMessageIds: readonly string[] = [],
   random: () => number = Math.random,
   cast: readonly CastSpeaker[] = [],
+  voiceMetadata: readonly FavoriteVoice[] = voices,
 ): UncastVoiceAssignment[] {
   // Voices held by live ghosts stay reserved for their owners; Jev's shortlist
   // must not reassign one to a new character (the reservation recheck would
@@ -2004,11 +2005,13 @@ export function resolveUncastVoiceDecisions(
     // The pool Jev's shortlist and the assignment sex both use.
     gender = uniformStrong ?? gender
     const existingGhost = ghost
+    let replacedVoiceId: string | undefined
     if (existingGhost) {
-      const carriedVoice = voices.find(voice => voice.id === existingGhost.voiceId)
+      const carriedVoice = voiceMetadata.find(voice => voice.id === existingGhost.voiceId)
       // A stored voice from an earlier generation must not override the now-known
       // sex of the speaker if metadata identifies it as the wrong sex.
       if (carriedVoice && !voiceGenderCompatible(carriedVoice, gender)) {
+        replacedVoiceId = existingGhost.voiceId
         ghost = undefined
         linkedGhosts.delete(root)
         linkReasons.delete(root)
@@ -2085,7 +2088,9 @@ export function resolveUncastVoiceDecisions(
       if (candidates.length > 1 && matches.every(match => match.choice === 'no_match')) continue
       const shortlist = shortlistRankedVoices(candidates, entry => entry.score)
       const chosen = shortlist[Math.min(shortlist.length - 1, Math.floor(random() * shortlist.length))].voice
-      ghost = { id: `pending:${root}`, speakerId: members[0].speakerId, voiceId: chosen.id, context: members.flatMap(group => group.context).join(' ').slice(0, 2_000), occurrenceKeys: [], lastSeenMessageId: messageId }
+      ghost = replacedVoiceId && existingGhost
+        ? { ...existingGhost, voiceId: chosen.id }
+        : { id: `pending:${root}`, speakerId: members[0].speakerId, voiceId: chosen.id, context: members.flatMap(group => group.context).join(' ').slice(0, 2_000), occurrenceKeys: [], lastSeenMessageId: messageId }
       // Only an unnamed, unlabelled root becomes the reusable baseline; a
       // labelled or named newcomer is a distinct person by construction.
       if (members.every(group => group.speakerId === UNCAST_SPEAKER_ID && !groupShowsNamedIdentity(group))) {
@@ -2101,7 +2106,7 @@ export function resolveUncastVoiceDecisions(
         group.speakerId === UNCAST_SPEAKER_ID && revealedUncastName(group, answers, message) ? [revealedUncastName(group, answers, message)] : [],
         groupLabels.has(group.id) ? [groupLabels.get(group.id)!] : [],
       )
-      assignments.push({ groupId: group.id, voiceId: ghost.voiceId, gender, ghostId: ghost.id, matchReason: `${linkReasons.get(root) ?? 'unknown'}${group.id !== root ? `; linked to group ${root}` : ''}`, ...(label ? { label } : {}), ...(aliases.length ? { aliases } : {}) })
+      assignments.push({ groupId: group.id, voiceId: ghost.voiceId, gender, ghostId: ghost.id, ...(replacedVoiceId ? { replaceVoiceId: replacedVoiceId } : {}), matchReason: `${linkReasons.get(root) ?? 'unknown'}${group.id !== root ? `; linked to group ${root}` : ''}`, ...(label ? { label } : {}), ...(aliases.length ? { aliases } : {}) })
     }
   }
   return assignments
@@ -2113,6 +2118,14 @@ export interface SavedAudioRecord {
   audioId: string
   swipeId: number
   savedAt: number
+  soundCredits?: SoundCredit[]
+}
+
+export interface SoundCredit {
+  title: string
+  creator: string
+  soundId: number
+  license: string
 }
 
 export interface VoiceRef {
@@ -2577,6 +2590,38 @@ export function normalizeSpeechBoundaryDashes(text: string): string {
  * This runs after tag placement so one tagged paragraph cannot be duplicated
  * into every chunk by a later placement update.
  */
+/** A title followed by a name is not a sentence or a safe clip boundary. */
+export function isSpokenTitlePeriod(text: string, period: number): boolean {
+  if (text[period] !== '.') return false
+  if (!/(?:^|[^\p{L}])(?:mr|mrs|ms|mx|dr|prof|rev|fr|capt|col|gen|lt|maj|sgt|sen|rep|gov|pres|hon|st)\.$/iu.test(text.slice(0, period + 1))) return false
+  return /^\s+\p{Lu}/u.test(text.slice(period + 1))
+}
+
+/** Expand unambiguous common titles only in the text sent for synthesis. */
+export function expandSpokenTitles(text: string): string {
+  const names: Record<string, string> = { mr: 'Mister', mrs: 'Missus', ms: 'Miz', dr: 'Doctor', prof: 'Professor', rev: 'Reverend' }
+  return text.split(/(\[[^\]\r\n]*\]|<[^>\r\n]*>)/gu).map(part => {
+    if (part.startsWith('[') || part.startsWith('<')) return part
+    return part.replace(/\b(mr|mrs|ms|dr|prof|rev)\.(\s+)(\p{L})/giu, (match, title: string, space: string, initial: string) => {
+      if (!/^\p{Lu}$/u.test(initial)) return match
+      return `${names[title.toLowerCase()]}${space}${initial}`
+    })
+  }).join('')
+}
+
+function splitTtsSentences(text: string): string[] {
+  const result: string[] = []
+  let start = 0
+  for (const match of text.matchAll(/[.!?…]\s+/gu)) {
+    const index = match.index
+    if (isSpokenTitlePeriod(text, index)) continue
+    result.push(text.slice(start, index + 1))
+    start = index + match[0].length
+  }
+  result.push(text.slice(start))
+  return result.filter(Boolean)
+}
+
 export function splitLargeVoicePlanSegments(
   segments: VoicePlanSegment[],
   maximumChars = DEFAULT_MAX_TTS_SEGMENT_CHARS,
@@ -2596,10 +2641,11 @@ export function splitLargeVoicePlanSegments(
         if (character === '[') bracketDepth += 1
         else if (character === ']' && bracketDepth > 0) bracketDepth -= 1
         if (bracketDepth > 0 || !/\s/u.test(character)) continue
-        wordBreaks.push(index)
         let previousIndex = index - 1
         while (previousIndex >= 0 && /["”’')\]]/u.test(window[previousIndex])) previousIndex -= 1
         const previous = window[previousIndex] ?? ''
+        if (isSpokenTitlePeriod(remaining, previousIndex)) continue
+        wordBreaks.push(index)
         if (/[.!?…]/u.test(previous)) sentenceBreaks.push(index)
         else if (/[,;:—–]/u.test(previous)) clauseBreaks.push(index)
       }
@@ -2686,7 +2732,12 @@ export function readSavedAudioHistory(value: unknown): SavedAudioRecord[] {
     if (!chatId || !messageId || !audioId || !Number.isFinite(swipeId) || !Number.isFinite(savedAt)) continue
     if (seenAudioIds.has(audioId)) continue
     seenAudioIds.add(audioId)
-    records.push({ chatId, messageId, audioId, swipeId, savedAt })
+    const soundCredits: SoundCredit[] = []
+    if (Array.isArray(item.soundCredits)) for (const credit of item.soundCredits.slice(0, 100)) {
+      if (!isRecord(credit) || typeof credit.title !== 'string' || !credit.title.trim() || typeof credit.creator !== 'string' || !credit.creator.trim() || !Number.isSafeInteger(credit.soundId) || (credit.soundId as number) < 1 || typeof credit.license !== 'string' || !/^https?:\/\/creativecommons\.org\/(?:licenses\/by\/(?:3\.0|4\.0)|publicdomain\/zero\/1\.0)\/?$/iu.test(credit.license)) continue
+      soundCredits.push({ title: credit.title.slice(0, 160), creator: credit.creator.slice(0, 120), soundId: credit.soundId as number, license: credit.license })
+    }
+    records.push({ chatId, messageId, audioId, swipeId, savedAt, ...(soundCredits.length ? { soundCredits } : {}) })
   }
   return records
 }
@@ -3291,6 +3342,23 @@ export function speakerIdMatchingCardTitle(
   return matchingSpeakerIds.size === 1 ? [...matchingSpeakerIds][0] : null
 }
 
+/** Preserve a unique named card prior when additional roster entries are NPCs. */
+export function singleCharacterCardPrior(
+  messageCard: { id: string; name: string } | undefined,
+  cardCount: number,
+  speakers: CharacterLike[],
+  scenarioCardIds: ReadonlySet<string>,
+  isUserMessage: boolean,
+): string | null {
+  if (isUserMessage || !messageCard || scenarioCardIds.has(messageCard.id) || isScenarioCardTitle(messageCard.name)) return null
+  const configured = speakers.filter(speaker => speaker.id !== USER_SPEAKER_ID && !speaker.id.startsWith('unconfigured:'))
+  if (configured.length !== 1 && cardCount !== 1) return null
+  const matched = speakerIdMatchingCardTitle(messageCard.name, configured)
+  // With extra cast entries, only the actual card identity gets this prior.
+  if (configured.length > 1 && matched !== messageCard.id) return null
+  return matched
+}
+
 export function preferredCardSpeakerId(
   message: { name?: string; extra?: Record<string, unknown> },
   speakers: CharacterLike[],
@@ -3515,6 +3583,8 @@ function normalizeTrackerTagName(value: string): string | null {
 /**
  * Parse the global exclusion setting. Each comma-separated entry is one of:
  * - a tag name (`tracker`), treated as a symmetric pair;
+ * - a tag-name prefix ending in `:` (`state:`), matching each complete
+ *   namespaced tag such as `<state:inv>...</state:inv>`;
  * - a single full tag (`<tracker>`), treated as a symmetric pair;
  * - a full pair (`<o_ledger></o_l>`), which may open and close with different
  *   names;
@@ -3647,6 +3717,19 @@ function stripTagBlock(value: string, openTag: string, closeTag: string): string
   ))
 }
 
+/** Expand a namespace prefix to complete tag names; never pair different names. */
+function stripTagFamilyBlocks(value: string, prefix: string): string {
+  const pattern = new RegExp(`\\\\?<\\s*(${escapedPattern(prefix)}[a-z0-9:._-]+)(?=\\s|/?>)[^>]*>`, 'giu')
+  const names = new Set<string>()
+  for (const match of value.matchAll(pattern)) {
+    if (match[1]) names.add(match[1].toLowerCase())
+  }
+  let result = value
+  for (const name of names) result = stripTagBlock(result, name, name)
+  // A self-closing family tag has no body, so remove just the marker.
+  return result.replace(new RegExp(`\\\\?<\\s*${escapedPattern(prefix)}[a-z0-9:._-]+(?=\\s|/?>)[^>]*?/\\s*>`, 'giu'), ' ')
+}
+
 /** Remove everything between two literal markers, such as HTML comments. */
 function stripMarkerBlock(value: string, openMarker: string, closeMarker: string): string {
   if (openMarker.toLowerCase() === closeMarker.toLowerCase()) {
@@ -3697,7 +3780,9 @@ export function stripSkippedTrackerBlocks(content: string, tagPairs: string): st
     if (pair.marker) result = stripMarkerBlock(result, pair.open, pair.close)
   }
   for (const pair of pairs) {
-    if (!pair.marker) result = stripTagBlock(result, pair.open, pair.close)
+    if (!pair.marker) result = pair.open === pair.close && pair.open.endsWith(':')
+      ? stripTagFamilyBlocks(result, pair.open)
+      : stripTagBlock(result, pair.open, pair.close)
   }
   result = result.replace(/<!--[\s\S]*?-->/g, ' ')
   const prefixes = [...decodePlaybackEntities(enclosedRules.remaining).matchAll(/(?:^|,)\s*prefix:([^,\s]+)\s*(?=,|$)/giu)]
@@ -6773,6 +6858,7 @@ function ttsTagPositionOptions(text: string): TtsTagPositionOption[] {
   const boundaries: number[] = []
   for (const match of text.matchAll(/[.!?…]+["'”’)]*\s+/gu)) {
     if (match.index === undefined) continue
+    if (isSpokenTitlePeriod(text, match.index)) continue
     const charIndex = match.index + match[0].length
     if (charIndex > 0 && charIndex < text.length && !boundaries.includes(charIndex)) {
       boundaries.push(charIndex)
@@ -6824,6 +6910,8 @@ function ttsModulationPositionOptions(text: string): TtsTagPositionOption[] {
   const candidates: number[] = []
   const add = (charIndex: number) => {
     if (charIndex <= 0 || charIndex >= text.length) return
+    const previous = text.slice(0, charIndex).trimEnd().length - 1
+    if (isSpokenTitlePeriod(text, previous)) return
     if (ttsWordCount(stripTtsTags(text.slice(0, charIndex))) < TTS_MODULATION_MIN_BEFORE_WORDS) return
     if (ttsWordCount(stripTtsTags(text.slice(charIndex))) < TTS_MODULATION_MIN_REMAINDER_WORDS) return
     if (!candidates.includes(charIndex)) candidates.push(charIndex)
@@ -7294,7 +7382,7 @@ function renderLeadingCues(
   if (!body) return prefix
   if (!repeatPerSentence) return prefix ? `${prefix} ${body}` : body
   const rendered: string[] = []
-  for (const sentence of body.split(/(?<=[.!?…])\s+/u).filter(Boolean)) {
+  for (const sentence of splitTtsSentences(body)) {
     const words = stripTtsTags(sentence).replace(/\s+/gu, ' ').trim()
     if (!words && rendered.length > 0) {
       rendered[rendered.length - 1] += ` ${sentence}`
@@ -7401,7 +7489,7 @@ export function applyCustomTtsEmotionCuesWithModulation(
   let activePrefix = leadingPrefix
   const cleanBody = body.replace(/[ \t]+/gu, ' ').trim()
 
-  for (const sentence of cleanBody.split(/(?<=[.!?…])\s+/u).filter(Boolean)) {
+  for (const sentence of splitTtsSentences(cleanBody)) {
     const markerIndex = sentence.indexOf(TTS_MODULATION_MARKER)
     const sentenceWords = stripTtsTags(
       sentence.split(TTS_MODULATION_MARKER).join(' '),

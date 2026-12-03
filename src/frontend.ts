@@ -2,7 +2,19 @@ import type {
   SpindleFrontendContext,
   SpindleTextInputHandle,
 } from 'lumiverse-spindle-types'
-import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CHUNK_BYTES, isSupportedSoundDuration, type FavoriteSound, type NewFavoriteSound } from './sound-library'
+import { SoundPreviewCache } from './sound-preview-cache'
+import { SoundLoadQueue } from './sound-load-queue'
+import { downloadDebugReport } from './debug-report'
+import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
+import { selectSoundLibraryTab } from './sound-library-tabs'
+import { clearAutomaticSoundCache } from './sound-cache-clear'
+import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
+import { hasUnrequestedSoundSource, isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
+import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
+import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
+import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
+import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import {
   activeGhostVoices,
   adaptiveGenerationConcurrency,
@@ -35,6 +47,7 @@ import {
   resolveGlobalTtsConnection,
   encodeConcatenatedWav,
   expiredSavedAudioRecords,
+  expandSpokenTitles,
   hashMessageContent,
   mergeVoicePlan,
   filterNarrationSegments,
@@ -61,6 +74,7 @@ import {
   speakerAliasIdLookup,
   speakersForMessageRole,
   splitLargeVoicePlanSegments,
+  stripTtsTags,
   planNeedsVoiceSerialization,
   shouldPersistMessageAudio,
   UNCAST_SPEAKER_ID,
@@ -334,6 +348,27 @@ interface CommunityResultsPayload {
   error?: string
 }
 
+interface SoundLibraryPayload {
+  type: 'chat_voice_sound_library'
+  requestId: string
+  favorites?: FavoriteSound[]
+  favorite?: FavoriteSound
+  audio?: string
+  hasKey?: boolean
+  cues?: SoundSceneCue[]
+  missing?: MissingSoundSuggestion[]
+  results?: FreesoundSearchResult[]
+  soundTimings?: { libraryMs: number; generationMs: number; decisionMs: number; libraryCount?: number; candidateCount?: number; directoryMs?: number; recordsMs?: number; entries?: number }
+  automaticCueIds?: string[]
+  plannerProgress?: { stage: string; elapsedMs: number }
+  hasMore?: boolean
+  chunked?: boolean
+  uploadId?: string
+  downloadId?: string
+  offset?: number
+  error?: string
+}
+
 interface CommunitySnapshotPayload {
   type: 'chat_voice_community_snapshot_result'
   requestId: string
@@ -392,6 +427,15 @@ interface SavedMessageAudioResult {
 }
 
 interface PlaybackPreferences {
+  eventSounds: boolean
+  ambienceSounds: boolean
+  suggestMissingSounds: boolean
+  autoSoundLookup: boolean
+  soundStartupWaitSeconds: number
+  eventSoundVolume: number
+  ambienceSoundVolume: number
+  narratorVolume: number
+  characterVolume: number
   speed: number
   volume: number
   connectionId: string
@@ -473,6 +517,15 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     headers: { Accept: 'application/json' },
   })
   if (!response.ok) return {
+    eventSounds: false,
+    ambienceSounds: false,
+    suggestMissingSounds: false,
+    autoSoundLookup: false,
+    soundStartupWaitSeconds: 0,
+    eventSoundVolume: DEFAULT_EVENT_VOLUME,
+    ambienceSoundVolume: DEFAULT_AMBIENCE_VOLUME,
+    narratorVolume: 1,
+    characterVolume: 1,
     speed: 1,
     volume: 1,
     connectionId: '',
@@ -516,6 +569,15 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     : 'off'
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === 'llm' ? 'llm' : 'jev'
   return {
+    eventSounds: row.value?.chatVoiceEventSounds === true,
+    ambienceSounds: row.value?.chatVoiceAmbienceSounds === true,
+    suggestMissingSounds: row.value?.chatVoiceSuggestMissingSounds === true,
+    autoSoundLookup: row.value?.chatVoiceAutoSoundLookup === true,
+    soundStartupWaitSeconds: Math.min(10, Math.max(0, Number.isFinite(Number(row.value?.chatVoiceSoundStartupWaitSeconds)) ? Number(row.value?.chatVoiceSoundStartupWaitSeconds) : 0)),
+    eventSoundVolume: readSoundVolume(row.value?.chatVoiceEventSoundVolume, DEFAULT_EVENT_VOLUME),
+    ambienceSoundVolume: readSoundVolume(row.value?.chatVoiceAmbienceSoundVolume, DEFAULT_AMBIENCE_VOLUME),
+    narratorVolume: readSoundVolume(row.value?.chatVoiceNarratorVolume, 1),
+    characterVolume: readSoundVolume(row.value?.chatVoiceCharacterVolume, 1),
     speed: Math.min(4, Math.max(0.25, speed)),
     volume: Math.min(1, Math.max(0, volume)),
     connectionId: globalTtsConnectionPreference(row.value ?? {}),
@@ -893,15 +955,25 @@ async function synthesizeVoiceSegment(
   rateLimitBudget: RateLimitBudget,
   voiceGate: ConnectionVoiceGate | null,
   onRateLimit: (delayMs: number, cumulativeWaitMs: number) => void,
+  onAttemptTiming?: (timing: { attempt: number; recoveryMs: number; voiceGateMs: number; pacingMs: number; responseMs: number; bodyMs: number; status: number }) => void,
 ): Promise<SynthesizedVoiceSegment> {
+  let attempt = 0
   while (true) {
+    attempt++
+    const recoveryStarted = Date.now()
     const releaseRecovery = await acquireRateLimitRecoverySlot(rateLimitBudget, signal)
+    const recoveryMs = Date.now() - recoveryStarted
     let releaseVoice: (() => void) | null = null
     let response: Response
     let audioData: ArrayBuffer | null = null
     try {
+      const voiceGateStarted = Date.now()
       releaseVoice = voiceGate ? await voiceGate.acquire(voice, signal) : null
+      const voiceGateMs = Date.now() - voiceGateStarted
+      const pacingStarted = Date.now()
       await waitForSynthesisSlot(pacer, signal)
+      const pacingMs = Date.now() - pacingStarted
+      const requestStarted = Date.now()
       response = await fetch('/api/v1/tts/synthesize', {
         method: 'POST',
         credentials: 'same-origin',
@@ -909,12 +981,15 @@ async function synthesizeVoiceSegment(
         headers: { 'Content-Type': 'application/json', Accept: 'audio/*' },
         body: JSON.stringify({
           connectionId,
-          text,
+          text: expandSpokenTitles(text),
           voice: voice || undefined,
           parameters: { speed },
         }),
       })
+      const responseMs = Date.now() - requestStarted
+      const bodyStarted = Date.now()
       if (response.ok) audioData = await response.arrayBuffer()
+      onAttemptTiming?.({ attempt, recoveryMs, voiceGateMs, pacingMs, responseMs, bodyMs: Date.now() - bodyStarted, status: response.status })
     } finally {
       releaseVoice?.()
       releaseRecovery()
@@ -1166,6 +1241,15 @@ export function setup(ctx: SpindleFrontendContext) {
     .chat-voice-advanced-summary::after { content:'›'; color:var(--lumiverse-text-muted); transform:rotate(90deg); }
     .chat-voice-advanced-section[open] .chat-voice-advanced-summary::after { transform:rotate(-90deg); }
     .chat-voice-advanced { display:flex; flex-direction:column; gap:12px; padding-top:16px; }
+    .chat-voice-primary-section { border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius, 8px); overflow:hidden; }
+    .chat-voice-primary-summary { position:relative; display:flex; align-items:center; justify-content:center; min-height:48px; padding:0 36px; text-align:center;
+      color:var(--lumiverse-text-primary, var(--lumiverse-text)); background:var(--lumiverse-fill-subtle); font-size:15px; font-weight:700;
+      cursor:pointer; list-style:none; user-select:none; }
+    .chat-voice-primary-summary::-webkit-details-marker { display:none; }
+    .chat-voice-primary-summary::after { content:'›'; position:absolute; right:14px; color:var(--lumiverse-text-muted); font-size:20px; transform:rotate(90deg); }
+    .chat-voice-primary-section[open] > .chat-voice-primary-summary::after { transform:rotate(-90deg); }
+    .chat-voice-primary-summary:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:-2px; }
+    .chat-voice-primary-body { display:flex; flex-direction:column; gap:12px; padding:14px; min-width:0; }
     .chat-voice-number-input {
       box-sizing:border-box; width:100%; min-height:36px; padding:7px 10px;
       border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius);
@@ -1181,6 +1265,7 @@ export function setup(ctx: SpindleFrontendContext) {
     .chat-voice-copy-report-button:disabled { cursor:not-allowed; opacity:.5; }
     .chat-voice-voices-tabs { display:flex; gap:4px; }
     .chat-voice-voices-tabs[hidden], .chat-voice-favorites[hidden], .chat-voice-community[hidden] { display:none; }
+    .chat-voice-advanced[hidden] { display:none; }
     .chat-voice-voices-tab { flex:1; min-height:36px; padding:7px 10px; border:1px solid var(--lumiverse-border);
       border-radius:var(--lumiverse-radius); background:var(--lumiverse-fill-subtle); color:var(--lumiverse-text);
       font:inherit; font-size:12px; font-weight:600; cursor:pointer; }
@@ -1738,20 +1823,250 @@ export function setup(ctx: SpindleFrontendContext) {
   favoriteError.setAttribute('role', 'alert')
   favoriteError.hidden = true
   favoritesSection.append(favoriteForm, favoriteError, favoriteFilter, favoriteList)
+  const soundsSection = document.createElement('details')
+  soundsSection.className = 'chat-voice-primary-section'
+  const soundsSummary = document.createElement('summary')
+  soundsSummary.className = 'chat-voice-primary-summary'
+  soundsSummary.textContent = 'Sounds'
+  const soundsBody = document.createElement('div')
+  soundsBody.className = 'chat-voice-primary-body'
+  const soundsHint = document.createElement('div')
+  soundsHint.className = 'chat-voice-hint'
+  soundsHint.textContent = 'Manage your per-user sound library. Audio must be at most 48 MiB and 3 minutes; larger files may take longer to load.'
+  const soundTabs = document.createElement('div')
+  soundTabs.className = 'chat-voice-voices-tabs'
+  soundTabs.setAttribute('role', 'tablist')
+  soundTabs.setAttribute('aria-label', 'Sound effects settings')
+  const soundEffectsPanel = document.createElement('div')
+  const soundLibraryPanel = document.createElement('div')
+  const soundAdvancedPanel = document.createElement('div')
+  for (const panel of [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel]) {
+    panel.className = 'chat-voice-advanced'
+    panel.setAttribute('role', 'tabpanel')
+  }
+  const effectsNote = document.createElement('div')
+  effectsNote.className = 'chat-voice-hint'
+  effectsNote.textContent = 'Events play between clips; ambience continues underneath speech and buffering. When enabled, the current message and favorite sound metadata are sent to your selected LLM connection, with a separate opening-scene request. Competing cues may be sent to the default Decision connection. Late or ambiguous effects may be skipped.'
+  const eventSoundsLabel = document.createElement('label')
+  eventSoundsLabel.className = 'chat-voice-toggle'
+  const eventSoundsToggle = document.createElement('input')
+  eventSoundsToggle.type = 'checkbox'
+  const eventSoundsText = document.createElement('span')
+  eventSoundsText.textContent = 'Enable event sounds'
+  eventSoundsLabel.append(eventSoundsToggle, eventSoundsText)
+  const ambienceSoundsLabel = document.createElement('label')
+  ambienceSoundsLabel.className = 'chat-voice-toggle'
+  const ambienceSoundsToggle = document.createElement('input')
+  ambienceSoundsToggle.type = 'checkbox'
+  const ambienceSoundsText = document.createElement('span')
+  ambienceSoundsText.textContent = 'Enable ambience'
+  ambienceSoundsLabel.append(ambienceSoundsToggle, ambienceSoundsText)
+  const soundStartupWaitLabel = document.createElement('label'); soundStartupWaitLabel.className = 'chat-voice-advanced'
+  const soundStartupWaitText = document.createElement('span'); soundStartupWaitText.textContent = 'Wait for opening sound plan (seconds)'
+  const soundStartupWaitInput = document.createElement('input'); soundStartupWaitInput.type = 'number'; soundStartupWaitInput.min = '0'; soundStartupWaitInput.max = '10'; soundStartupWaitInput.step = '1'; soundStartupWaitInput.value = '0'; soundStartupWaitInput.setAttribute('aria-label', 'Wait for opening sound plan in seconds')
+  const soundStartupWaitHint = document.createElement('div'); soundStartupWaitHint.className = 'chat-voice-hint'; soundStartupWaitHint.textContent = 'Optional extra wait after the voice buffer is ready. Default 0; maximum 10 seconds. Playback starts sooner if the sound plan is ready.'
+  soundStartupWaitLabel.append(soundStartupWaitText, soundStartupWaitInput, soundStartupWaitHint)
+  const missingSoundsLabel = document.createElement('label'); missingSoundsLabel.className = 'chat-voice-toggle'
+  const missingSoundsToggle = document.createElement('input'); missingSoundsToggle.type = 'checkbox'
+  const missingSoundsText = document.createElement('span'); missingSoundsText.textContent = 'Suggest missing sounds'
+  missingSoundsLabel.append(missingSoundsToggle, missingSoundsText)
+  const autoSoundLookupLabel = document.createElement('label'); autoSoundLookupLabel.className = 'chat-voice-toggle'
+  const autoSoundLookupToggle = document.createElement('input'); autoSoundLookupToggle.type = 'checkbox'
+  const autoSoundLookupText = document.createElement('span'); autoSoundLookupText.textContent = 'Automatically find missing sounds on Freesound'
+  autoSoundLookupLabel.append(autoSoundLookupToggle, autoSoundLookupText)
+  const autoSoundLookupHint = document.createElement('div'); autoSoundLookupHint.className = 'chat-voice-hint'
+  autoSoundLookupHint.textContent = 'Sends short sound search terms to Freesound and downloads matching previews. Sounds are cached separately from favorites. Requires a Freesound API key.'
+  const missingSoundsHint = document.createElement('div'); missingSoundsHint.className = 'chat-voice-hint'
+  missingSoundsHint.textContent = 'When sound effects are enabled, the scene planner may suggest search terms for sounds missing from favorites. Suggestions appear in Library → Freesound; Freesound is contacted only when you search.'
+  function makeSoundVolume(label: string, initial: number): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
+    const container = document.createElement('label')
+    container.className = 'chat-voice-advanced'
+    const value = document.createElement('span')
+    value.textContent = `${label}: ${Math.round(initial * 100)}%`
+    const input = document.createElement('input')
+    input.type = 'range'; input.min = '0'; input.max = '100'; input.step = '1'; input.value = String(Math.round(initial * 100))
+    input.setAttribute('aria-label', label)
+    container.append(value, input)
+    return { container, input, value }
+  }
+  const eventSoundVolumeControl = makeSoundVolume('Event volume', DEFAULT_EVENT_VOLUME)
+  const ambienceSoundVolumeControl = makeSoundVolume('Ambience volume', DEFAULT_AMBIENCE_VOLUME)
+  const narratorVolumeControl = makeSoundVolume('Narrator volume', 1)
+  const characterVolumeControl = makeSoundVolume('Character voices volume', 1)
+  const volumeHint = document.createElement('div')
+  volumeHint.className = 'chat-voice-hint'
+  volumeHint.textContent = 'Volume applies to previews and newly generated audio. Saved recordings are unchanged until regenerated.'
+  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote)
+  const soundTabButtons: HTMLButtonElement[] = []
+  const soundPanels = [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel]
+  for (const [index, label] of ['Effects', 'Library', 'Advanced'].entries()) {
+    const button = document.createElement('button')
+    button.type = 'button'; button.className = 'chat-voice-voices-tab'; button.textContent = label
+    button.id = `chat-voice-sound-tab-${index}`; button.setAttribute('role', 'tab')
+    soundPanels[index].id = `chat-voice-sound-panel-${index}`
+    button.setAttribute('aria-controls', soundPanels[index].id)
+    soundPanels[index].setAttribute('aria-labelledby', button.id)
+    button.addEventListener('click', () => {
+      for (let n = 0; n < soundPanels.length; n++) {
+        soundPanels[n].hidden = n !== index
+        soundTabButtons[n].setAttribute('aria-selected', String(n === index))
+        soundTabButtons[n].tabIndex = n === index ? 0 : -1
+      }
+    })
+    soundTabButtons.push(button); soundTabs.append(button)
+  }
+  soundTabButtons[0].setAttribute('aria-selected', 'true')
+  soundTabButtons[1].setAttribute('aria-selected', 'false'); soundTabButtons[1].tabIndex = -1
+  soundTabButtons[2].setAttribute('aria-selected', 'false'); soundTabButtons[2].tabIndex = -1
+  soundLibraryPanel.hidden = true; soundAdvancedPanel.hidden = true
+  const freesoundHint = document.createElement('div')
+  freesoundHint.className = 'chat-voice-hint'
+  freesoundHint.textContent = 'Your API key is stored encrypted per user and is never shown again after saving. Freesound’s free API is for non-commercial use; individual sounds have their own licenses.'
+  const freesoundLink = document.createElement('a')
+  freesoundLink.href = 'https://freesound.org/apiv2/apply/'; freesoundLink.target = '_blank'; freesoundLink.rel = 'noopener noreferrer'; freesoundLink.textContent = 'Get a Freesound API key'
+  const freesoundKey = document.createElement('input')
+  freesoundKey.type = 'password'; freesoundKey.placeholder = 'Freesound API key'; freesoundKey.autocomplete = 'off'; freesoundKey.maxLength = 512
+  freesoundKey.setAttribute('aria-label', 'Freesound API key')
+  const freesoundShow = document.createElement('button')
+  freesoundShow.type = 'button'; freesoundShow.className = 'chat-voice-add-button'; freesoundShow.textContent = 'Show key'
+  freesoundShow.addEventListener('click', () => { const show = freesoundKey.type === 'password'; freesoundKey.type = show ? 'text' : 'password'; freesoundShow.textContent = show ? 'Hide key' : 'Show key' })
+  const freesoundSave = document.createElement('button')
+  freesoundSave.type = 'button'; freesoundSave.className = 'chat-voice-add-button'; freesoundSave.textContent = 'Save key'
+  const freesoundRemove = document.createElement('button')
+  freesoundRemove.type = 'button'; freesoundRemove.className = 'chat-voice-add-button'; freesoundRemove.textContent = 'Remove key'
+  const freesoundStatus = document.createElement('div')
+  freesoundStatus.className = 'chat-voice-hint'; freesoundStatus.textContent = 'Key status not loaded.'
+  soundAdvancedPanel.append(freesoundHint, freesoundLink, freesoundKey, freesoundShow, freesoundSave, freesoundRemove, freesoundStatus)
+  const soundFile = document.createElement('input')
+  soundFile.type = 'file'
+  soundFile.accept = 'audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/webm,.mp3,.wav,.ogg,.m4a,.webm'
+  soundFile.setAttribute('aria-label', 'Audio file to add')
+  const soundName = document.createElement('input')
+  soundName.placeholder = 'Sound name'
+  soundName.maxLength = 120
+  soundName.setAttribute('aria-label', 'Sound name')
+  const soundTags = document.createElement('input')
+  soundTags.placeholder = 'Trigger words, comma separated'
+  soundTags.setAttribute('aria-label', 'Sound trigger words')
+  const soundKind = document.createElement('select')
+  soundKind.setAttribute('aria-label', 'Sound type')
+  for (const [value, label] of [['event', 'Event sound'], ['ambience', 'Ambience']]) {
+    const option = document.createElement('option'); option.value = value; option.textContent = label; soundKind.appendChild(option)
+  }
+  const soundAdd = document.createElement('button')
+  soundAdd.type = 'button'; soundAdd.className = 'chat-voice-add-button'; soundAdd.textContent = 'Add sound'
+  const soundList = document.createElement('div')
+  soundList.className = 'chat-voice-favorite-list'
+  soundList.setAttribute('aria-label', 'Favorite sound effects')
+  const soundSearch = document.createElement('input')
+  soundSearch.placeholder = 'Search favorite sounds'; soundSearch.setAttribute('aria-label', 'Search favorite sounds')
+  const soundFilter = document.createElement('select')
+  soundFilter.setAttribute('aria-label', 'Filter favorite sounds')
+  for (const [value, label] of [['all', 'All sounds'], ['ambience', 'Ambience'], ['event', 'Events']]) {
+    const option = document.createElement('option'); option.value = value; option.textContent = label; soundFilter.append(option)
+  }
+  const freesoundSearchHint = document.createElement('div')
+  freesoundSearchHint.className = 'chat-voice-hint'
+  freesoundSearchHint.textContent = 'Search terms are sent to Freesound. Previews and imports connect your browser to Freesound’s audio server. CC0 and CC BY previews can be imported; credits are saved with recordings. Other licenses are not supported.'
+  const freesoundQuery = document.createElement('input')
+  freesoundQuery.placeholder = 'Search Freesound'; freesoundQuery.maxLength = 120; freesoundQuery.setAttribute('aria-label', 'Search Freesound')
+  const missingSoundSuggestions = document.createElement('div'); missingSoundSuggestions.className = 'chat-voice-hint'; missingSoundSuggestions.textContent = 'No missing-sound suggestions for the current playback.'
+  let suggestionPlayback: object | null = null
+  const freesoundSearchButton = document.createElement('button')
+  freesoundSearchButton.type = 'button'; freesoundSearchButton.className = 'chat-voice-add-button'; freesoundSearchButton.textContent = 'Search Freesound'
+  const licenseFilter = document.createElement('select'); licenseFilter.setAttribute('aria-label', 'Filter licenses on this results page')
+  for (const [value, label] of [['all', 'All licenses'], ['supported', 'Importable licenses on this page'], ['cc0', 'CC0 on this page'], ['by', 'CC BY on this page']]) {
+    const option = document.createElement('option'); option.value = value; option.textContent = label; licenseFilter.append(option)
+  }
+  const freesoundResults = document.createElement('div')
+  freesoundResults.className = 'chat-voice-favorite-list'; freesoundResults.setAttribute('aria-live', 'polite')
+  const freesoundMore = document.createElement('button'); freesoundMore.type = 'button'; freesoundMore.className = 'chat-voice-add-button'; freesoundMore.textContent = 'Next results'; freesoundMore.hidden = true
+  const libraryTabs = document.createElement('div')
+  libraryTabs.className = 'chat-voice-voices-tabs'; libraryTabs.setAttribute('role', 'tablist'); libraryTabs.setAttribute('aria-label', 'Sound library sources')
+  const ownSoundsPanel = document.createElement('div')
+  const freesoundPanel = document.createElement('div')
+  const automaticCacheHeading = document.createElement('div'); automaticCacheHeading.className = 'chat-voice-hint'; automaticCacheHeading.textContent = 'Automatically cached sounds'
+  const automaticCacheRefresh = document.createElement('button'); automaticCacheRefresh.type = 'button'; automaticCacheRefresh.className = 'chat-voice-add-button'; automaticCacheRefresh.textContent = 'Show cached sounds'
+  const automaticCacheClear = document.createElement('button'); automaticCacheClear.type = 'button'; automaticCacheClear.className = 'chat-voice-add-button'; automaticCacheClear.textContent = 'Clear automatic cache'
+  const automaticCacheList = document.createElement('div'); automaticCacheList.className = 'chat-voice-favorite-list'
+  const libraryPanels = [ownSoundsPanel, freesoundPanel]
+  const libraryTabButtons: HTMLButtonElement[] = []
+  const selectLibraryTab = (index: number, focus = false) => selectSoundLibraryTab(libraryPanels, libraryTabButtons, index, focus)
+  for (const [index, label] of ['My sounds', 'Freesound'].entries()) {
+    const panel = libraryPanels[index]
+    panel.className = 'chat-voice-advanced'; panel.id = `chat-voice-library-source-panel-${index}`; panel.setAttribute('role', 'tabpanel')
+    const button = document.createElement('button')
+    button.type = 'button'; button.className = 'chat-voice-voices-tab'; button.textContent = label
+    button.id = `chat-voice-library-source-tab-${index}`; button.setAttribute('role', 'tab'); button.setAttribute('aria-controls', panel.id)
+    panel.setAttribute('aria-labelledby', button.id)
+    button.addEventListener('click', () => selectLibraryTab(index))
+    button.addEventListener('keydown', event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+      event.preventDefault()
+      selectLibraryTab(event.key === 'Home' ? 0 : event.key === 'End' ? libraryPanels.length - 1 : (index + 1) % libraryPanels.length, true)
+    })
+    libraryTabButtons.push(button); libraryTabs.append(button)
+  }
+  selectLibraryTab(0)
+  ownSoundsPanel.append(soundsHint, soundFile, soundName, soundTags, soundKind, soundAdd, soundSearch, soundFilter, soundList)
+  freesoundPanel.append(freesoundSearchHint, missingSoundSuggestions, freesoundQuery, licenseFilter, freesoundSearchButton, freesoundResults, freesoundMore, automaticCacheHeading, automaticCacheRefresh, automaticCacheClear, automaticCacheList)
+  soundLibraryPanel.append(libraryTabs, ownSoundsPanel, freesoundPanel)
+  const creditsButton = document.createElement('button')
+  creditsButton.type = 'button'; creditsButton.className = 'chat-voice-add-button'; creditsButton.textContent = 'Show saved recording credits'
+  const creditsList = document.createElement('div')
+  creditsList.setAttribute('aria-live', 'polite')
+  ownSoundsPanel.append(creditsButton, creditsList)
+  creditsButton.addEventListener('click', () => { void (async () => {
+    creditsButton.disabled = true
+    try {
+      const response = await fetch('/api/v1/settings/voiceSettings', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      if (!response.ok) throw new Error('Could not load recording credits.')
+      const settings = await response.json() as { value?: Record<string, unknown> }
+      const records = readSavedAudioHistory(settings.value?.chatVoiceSavedAudioHistory).filter(record => record.soundCredits?.length).reverse()
+      creditsList.replaceChildren()
+      if (!records.length) creditsList.textContent = 'No saved recording credits.'
+      for (const record of records) {
+        const group = document.createElement('div'); group.className = 'chat-voice-favorite-row'
+        const label = document.createElement('div'); label.textContent = `Recording ${new Date(record.savedAt).toLocaleString()} · message ${record.messageId} · swipe ${record.swipeId + 1}`
+        const text = record.soundCredits!.map(credit => `“${credit.title}” by ${credit.creator} · https://freesound.org/s/${credit.soundId}/ · ${credit.license} · Modified: trimmed, volume adjusted and mixed with other audio.`).join('\n')
+        const details = document.createElement('div'); details.className = 'chat-voice-hint'; details.textContent = text
+        const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'chat-voice-add-button'; copy.textContent = 'Copy credits'
+        copy.addEventListener('click', () => { void navigator.clipboard.writeText(text).then(() => setStatus('Credits copied.', 'saved')).catch(() => setStatus('Could not copy credits.', 'error')) })
+        group.append(label, details, copy); creditsList.append(group)
+      }
+    } catch (error) { creditsList.textContent = error instanceof Error ? error.message : 'Could not load recording credits.' }
+    finally { creditsButton.disabled = false }
+  })() })
+  soundsBody.append(soundTabs, soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel)
+  soundsSection.append(soundsSummary, soundsBody)
   const status = document.createElement('div')
   status.className = 'chat-voice-status'
   status.setAttribute('role', 'status')
   status.setAttribute('aria-live', 'polite')
   const advancedSection = document.createElement('details')
-  advancedSection.className = 'chat-voice-advanced-section'
+  advancedSection.className = 'chat-voice-primary-section'
   const advancedSummary = document.createElement('summary')
-  advancedSummary.className = 'chat-voice-advanced-summary'
-  advancedSummary.textContent = 'Advanced settings'
+  advancedSummary.className = 'chat-voice-primary-summary'
+  advancedSummary.textContent = 'Advanced'
   const advancedBody = document.createElement('div')
-  advancedBody.className = 'chat-voice-advanced'
+  advancedBody.className = 'chat-voice-primary-body'
   advancedSection.append(advancedSummary, advancedBody)
 
-  panel.append(
+  function createPrimarySection(title: string): { section: HTMLDetailsElement; body: HTMLDivElement } {
+    const section = document.createElement('details')
+    section.className = 'chat-voice-primary-section'
+    const summary = document.createElement('summary')
+    summary.className = 'chat-voice-primary-summary'
+    summary.textContent = title
+    const body = document.createElement('div')
+    body.className = 'chat-voice-primary-body'
+    section.append(summary, body)
+    return { section, body }
+  }
+  const mainSection = createPrimarySection('Main')
+  const castSection = createPrimarySection('Cast')
+  const catalogSection = createPrimarySection('Catalog')
+  mainSection.body.append(
     context,
     connectionField.field,
     scanField.field,
@@ -1761,18 +2076,28 @@ export function setup(ctx: SpindleFrontendContext) {
     ttsTagPlacementField.field,
     tagLlmConnectionField.field,
     tagLlmModelField.field,
+  )
+  castSection.body.append(
     narratorField.field,
     userVoiceField.field,
     routingHint,
     addNpcField.field,
     characterTitle,
     characterList,
+  )
+  catalogSection.body.append(
     favoritesTitle,
     voicesTabStrip,
     favoritesSection,
     communitySection,
-    status,
+  )
+  panel.append(
+    mainSection.section,
+    castSection.section,
+    catalogSection.section,
+    soundsSection,
     advancedSection,
+    status,
   )
   tab.root.appendChild(panel)
 
@@ -1912,7 +2237,18 @@ export function setup(ctx: SpindleFrontendContext) {
   copyReportButton.className = 'chat-voice-copy-report-button'
   copyReportButton.textContent = 'Copy Report'
   copyReportButton.addEventListener('click', () => { void copyDebugReport() })
-  debugActions.append(copyReportButton)
+  const downloadReportButton = document.createElement('button')
+  downloadReportButton.type = 'button'
+  downloadReportButton.className = 'chat-voice-copy-report-button'
+  downloadReportButton.textContent = 'Download Report'
+  downloadReportButton.addEventListener('click', () => {
+    try {
+      setStatus(downloadDebugReport(speakerDebugOutput.value, hostDocument) ? 'Debug report download started.' : 'The debug log is empty.')
+    } catch (error) {
+      setStatus(error instanceof Error ? `Could not download debug report: ${error.message}` : 'Could not download debug report.', 'error')
+    }
+  })
+  debugActions.append(copyReportButton, downloadReportButton)
   // Reduction components stay conditional in the backend (global voice settings honor
   // chatVoiceReductionComponents); no toggle UI is exposed to end users.
   let reductionComponents: ReductionComponentMap = { ...FULL_REDUCTION_COMPONENTS }
@@ -2120,6 +2456,19 @@ export function setup(ctx: SpindleFrontendContext) {
     reject: (error: Error) => void
     timer: ReturnType<typeof setTimeout>
   }>()
+  const pendingSoundLibrary = new Map<string, { resolve: (value: SoundLibraryPayload) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; onProgress?: (progress: NonNullable<SoundLibraryPayload['plannerProgress']>) => void }>()
+  let soundLibrarySequence = 0
+  let soundPreviewContext: AudioContext | null = null
+  let soundPreviewSource: AudioBufferSourceNode | null = null
+  let externalSoundPreview: HTMLAudioElement | null = null
+  let externalSoundPreviewObjectUrl: string | null = null
+  let soundPreviewId: string | null = null
+  let soundPreviewProgress = ''
+  const soundPreviewButtons = new Map<string, HTMLButtonElement>()
+  const externalSoundPreviewButtons = new Map<string, HTMLButtonElement>()
+  let soundPreviewGeneration = 0
+  let soundLibraryDisposed = false
+  const soundPreviewCache = new SoundPreviewCache()
   const pendingStateRequests = new Map<string, {
     chatId: string | null
     resolve: (chat: ActiveChatState | null) => void
@@ -2168,6 +2517,518 @@ export function setup(ctx: SpindleFrontendContext) {
     status.textContent = message
     status.dataset.state = state
   }
+
+  let savingEventSounds = false
+  let savingAmbienceSounds = false
+  let savingMissingSounds = false
+  let savingAutoSoundLookup = false
+  let savingSoundStartupWait = false
+  let savingSoundVolumes = 0
+  let eventSoundVolume = DEFAULT_EVENT_VOLUME
+  let ambienceSoundVolume = DEFAULT_AMBIENCE_VOLUME
+  let narratorVolume = 1
+  let characterVolume = 1
+  function updateSoundVolumeControl(control: { input: HTMLInputElement; value: HTMLElement }, label: string, volume: number): void {
+    control.input.value = String(Math.round(volume * 100))
+    control.value.textContent = `${label}: ${Math.round(volume * 100)}%`
+  }
+  for (const [control, kind, label] of [
+    [eventSoundVolumeControl, 'event', 'Event volume'],
+    [ambienceSoundVolumeControl, 'ambience', 'Ambience volume'],
+    [narratorVolumeControl, 'narrator', 'Narrator volume'],
+    [characterVolumeControl, 'character', 'Character voices volume'],
+  ] as const) {
+    control.input.addEventListener('input', () => {
+      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : kind === 'ambience' ? DEFAULT_AMBIENCE_VOLUME : 1)
+      if (kind === 'event') eventSoundVolume = volume
+      else if (kind === 'ambience') ambienceSoundVolume = volume
+      else if (kind === 'narrator') narratorVolume = volume
+      else characterVolume = volume
+      updateSoundVolumeControl(control, label, volume)
+    })
+    control.input.addEventListener('change', () => {
+      const volume = kind === 'event' ? eventSoundVolume : kind === 'ambience' ? ambienceSoundVolume : kind === 'narrator' ? narratorVolume : characterVolume
+      const key = kind === 'event' ? 'chatVoiceEventSoundVolume' : kind === 'ambience' ? 'chatVoiceAmbienceSoundVolume' : kind === 'narrator' ? 'chatVoiceNarratorVolume' : 'chatVoiceCharacterVolume'
+      savingSoundVolumes++
+      void updateVoiceSettings(current => ({ ...current, [key]: volume }))
+        .catch(error => { setStatus(error instanceof Error ? error.message : 'Could not save sound volume.', 'error') })
+        .finally(() => { savingSoundVolumes-- })
+    })
+  }
+  eventSoundsToggle.addEventListener('change', () => {
+    const enabled = eventSoundsToggle.checked
+    savingEventSounds = true
+    eventSoundsToggle.disabled = true
+    void updateVoiceSettings(current => ({ ...current, chatVoiceEventSounds: enabled }))
+      .catch(error => { eventSoundsToggle.checked = !enabled; setStatus(error instanceof Error ? error.message : 'Could not save sound settings.', 'error') })
+      .finally(() => { savingEventSounds = false; eventSoundsToggle.disabled = false })
+  })
+  ambienceSoundsToggle.addEventListener('change', () => {
+    const enabled = ambienceSoundsToggle.checked
+    savingAmbienceSounds = true
+    ambienceSoundsToggle.disabled = true
+    void updateVoiceSettings(current => ({ ...current, chatVoiceAmbienceSounds: enabled }))
+      .catch(error => { ambienceSoundsToggle.checked = !enabled; setStatus(error instanceof Error ? error.message : 'Could not save ambience settings.', 'error') })
+      .finally(() => { savingAmbienceSounds = false; ambienceSoundsToggle.disabled = false })
+  })
+  missingSoundsToggle.addEventListener('change', () => {
+    const enabled = missingSoundsToggle.checked
+    savingMissingSounds = true; missingSoundsToggle.disabled = true
+    void updateVoiceSettings(current => ({ ...current, chatVoiceSuggestMissingSounds: enabled }))
+      .catch(error => { missingSoundsToggle.checked = !enabled; setStatus(error instanceof Error ? error.message : 'Could not save suggestion settings.', 'error') })
+      .finally(() => { savingMissingSounds = false; missingSoundsToggle.disabled = false })
+  })
+  autoSoundLookupToggle.addEventListener('change', () => {
+    const enabled = autoSoundLookupToggle.checked
+    savingAutoSoundLookup = true; autoSoundLookupToggle.disabled = true
+    void updateVoiceSettings(current => ({ ...current, chatVoiceAutoSoundLookup: enabled }))
+      .catch(error => { autoSoundLookupToggle.checked = !enabled; setStatus(error instanceof Error ? error.message : 'Could not save automatic sound lookup.', 'error') })
+      .finally(() => { savingAutoSoundLookup = false; autoSoundLookupToggle.disabled = false })
+  })
+  soundStartupWaitInput.addEventListener('change', () => {
+    const seconds = Math.min(10, Math.max(0, Math.round(Number(soundStartupWaitInput.value) || 0)))
+    soundStartupWaitInput.value = String(seconds)
+    savingSoundStartupWait = true; soundStartupWaitInput.disabled = true
+    void updateVoiceSettings(current => ({ ...current, chatVoiceSoundStartupWaitSeconds: seconds }))
+      .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save sound startup wait.', 'error'))
+      .finally(() => { savingSoundStartupWait = false; soundStartupWaitInput.disabled = false })
+  })
+
+  function soundLibraryRequest(type: string, fields: Record<string, unknown> = {}, onProgress?: (progress: NonNullable<SoundLibraryPayload['plannerProgress']>) => void): Promise<SoundLibraryPayload> {
+    const requestId = `sound-${Date.now().toString(36)}-${++soundLibrarySequence}`
+    return new Promise((resolve, reject) => {
+      const timeoutMs = soundRequestTimeoutMs(type)
+      const timer = setTimeout(() => { pendingSoundLibrary.delete(requestId); reject(new Error(`${type === 'chat_voice_sound_scene_plan' ? 'Sound planner frontend request' : 'Sound library request'} timed out after ${timeoutMs}ms.`)) }, timeoutMs)
+      pendingSoundLibrary.set(requestId, { resolve, reject, timer, onProgress })
+      ctx.sendToBackend({ type, requestId, ...fields })
+    })
+  }
+
+  async function uploadFavoriteSound(favorite: NewFavoriteSound, bytes: Uint8Array, automatic = false): Promise<FavoriteSound | undefined> {
+    if (bytes.length <= 2 * 1024 * 1024) {
+      let binary = ''
+      for (let index = 0; index < bytes.length; index += 8192) binary += String.fromCharCode(...bytes.subarray(index, index + 8192))
+      return (await soundLibraryRequest('chat_voice_sound_library_add', { favorite, audio: btoa(binary), automatic })).favorite
+    }
+    const begin = await soundLibraryRequest('chat_voice_sound_upload_begin', { size: bytes.length })
+    if (!begin.uploadId) throw new Error('Could not start sound upload.')
+    const uploadId = begin.uploadId
+    try {
+      for (let offset = 0; offset < bytes.length; offset += SOUND_TRANSFER_CHUNK_BYTES) {
+        const part = bytes.subarray(offset, offset + SOUND_TRANSFER_CHUNK_BYTES)
+        let binary = ''
+        for (let index = 0; index < part.length; index += 8192) binary += String.fromCharCode(...part.subarray(index, index + 8192))
+        await soundLibraryRequest('chat_voice_sound_upload_chunk', { uploadId, offset, audio: btoa(binary) })
+      }
+      return (await soundLibraryRequest('chat_voice_sound_upload_finish', { uploadId, favorite, automatic })).favorite
+    } catch (error) {
+      void soundLibraryRequest('chat_voice_sound_upload_cancel', { uploadId }).catch(() => undefined)
+      throw error
+    }
+  }
+
+  async function downloadFreesoundPreview(url: string): Promise<Uint8Array<ArrayBuffer>> {
+    const cached = soundPreviewCache.get(url)
+    if (cached) return cached
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30_000)
+    try {
+      const response = await fetch(url, { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal })
+      if (!response.ok || !response.body) throw new Error('Freesound preview download is unavailable.')
+      const size = Number(response.headers.get('content-length'))
+      if (Number.isFinite(size) && size > MAX_FAVORITE_SOUND_BYTES) throw new Error('The preview exceeds 48 MiB.')
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      try {
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          total += value.byteLength
+          if (total > MAX_FAVORITE_SOUND_BYTES) throw new Error('The preview exceeds 48 MiB.')
+          chunks.push(value)
+        }
+      } catch (error) { await reader.cancel().catch(() => undefined); throw error }
+      if (!total) throw new Error('The Freesound preview was empty.')
+      const bytes = new Uint8Array(total)
+      let offset = 0
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length }
+      return bytes
+    } finally { clearTimeout(timer) }
+  }
+
+  let freesoundPage = 1
+  let freesoundSearchQuery = ''
+  let freesoundPageResults: FreesoundSearchResult[] = []
+  async function searchFreesound(next: boolean): Promise<void> {
+    const query = next ? freesoundSearchQuery : freesoundQuery.value.trim()
+    if (!query) { setStatus('Enter a Freesound search first.', 'error'); return }
+    if (!next) { freesoundPage = 1; freesoundSearchQuery = query }
+    freesoundSearchButton.disabled = true
+    freesoundMore.disabled = true
+    stopSoundPreview()
+    externalSoundPreviewButtons.clear()
+    freesoundResults.replaceChildren()
+    const loading = document.createElement('div'); loading.className = 'chat-voice-hint'; loading.textContent = 'Searching Freesound…'; freesoundResults.append(loading)
+    try {
+      const response = await soundLibraryRequest('chat_voice_freesound_search', { query, page: freesoundPage })
+      if (soundLibraryDisposed) return
+      freesoundResults.replaceChildren()
+      freesoundPageResults = Array.isArray(response.results) ? response.results : []
+      freesoundMore.hidden = !response.hasMore
+      renderFreesoundPage()
+    } catch (error) {
+      if (!soundLibraryDisposed) { loading.textContent = error instanceof Error ? error.message : 'Could not search Freesound.'; freesoundResults.replaceChildren(loading); freesoundMore.hidden = true }
+    } finally { freesoundSearchButton.disabled = false; freesoundMore.disabled = false }
+  }
+  function renderFreesoundPage(): void {
+      freesoundResults.replaceChildren()
+      const results = freesoundPageResults.filter(item => licenseFilter.value === 'all' || (licenseFilter.value === 'supported' ? isFreesoundImportLicense(item.license) : licenseFilter.value === 'cc0' ? isFreesoundCc0(item.license) : isFreesoundImportLicense(item.license) && !isFreesoundCc0(item.license)))
+      if (!results.length) { const empty = document.createElement('div'); empty.className = 'chat-voice-hint'; empty.textContent = 'No matching results on this page.'; freesoundResults.append(empty) }
+      for (const item of results) {
+        if (!Number.isSafeInteger(item.id) || item.id < 1) continue
+        const row = document.createElement('div'); row.className = 'chat-voice-favorite-row'
+        const link = document.createElement('a')
+        link.href = `https://freesound.org/s/${item.id}/`; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = item.name
+        const info = document.createElement('div'); info.className = 'chat-voice-hint'
+        info.textContent = `By ${item.username} · ${item.duration.toFixed(1)} seconds · ${item.license}`
+        row.append(link, info)
+        const previewUrl = safeFreesoundPreviewUrl(item.previewUrl, item.id)
+        if (previewUrl) {
+          const id = `freesound:${item.id}`
+          const preview = document.createElement('button'); preview.type = 'button'; preview.className = 'chat-voice-preview-button'
+          externalSoundPreviewButtons.set(id, preview); updateSoundPreviewButton(id)
+          preview.addEventListener('click', () => {
+            if (soundPreviewId === id) { stopSoundPreview(); return }
+            stopSoundPreview(); stopVoicePreview()
+            const generation = soundPreviewGeneration
+            soundPreviewId = id; soundPreviewProgress = 'Loading'; updateSoundPreviewButton(id)
+            const cached = soundPreviewCache.get(previewUrl)
+            externalSoundPreviewObjectUrl = cached ? URL.createObjectURL(new Blob([cached], { type: 'audio/mpeg' })) : null
+            const audio = new Audio(externalSoundPreviewObjectUrl ?? previewUrl)
+            externalSoundPreview = audio
+            audio.onplaying = () => { if (generation === soundPreviewGeneration) { soundPreviewProgress = ''; updateSoundPreviewButton(id) } }
+            audio.onended = () => { if (generation === soundPreviewGeneration) stopSoundPreview() }
+            audio.onerror = () => { if (generation === soundPreviewGeneration) { stopSoundPreview(); setStatus('Could not play the Freesound preview.', 'error') } }
+            void audio.play().catch(() => { if (generation === soundPreviewGeneration) { stopSoundPreview(); setStatus('Could not play the Freesound preview.', 'error') } })
+          })
+          row.append(preview)
+          if (isFreesoundImportLicense(item.license)) {
+            const category = document.createElement('select')
+            category.setAttribute('aria-label', `Sound type for ${item.name}`)
+            for (const [value, label] of [['event', 'Event sound'], ['ambience', 'Ambience']]) {
+              const option = document.createElement('option'); option.value = value; option.textContent = label; category.append(option)
+            }
+            const add = document.createElement('button')
+            add.type = 'button'; add.className = 'chat-voice-add-button'; add.textContent = 'Import preview'
+            if (item.duration > MAX_FAVORITE_SOUND_SECONDS) { add.disabled = true; add.title = 'Import is limited to 3 minutes.'; const reason = document.createElement('div'); reason.className = 'chat-voice-hint'; reason.textContent = 'Import unavailable: this sound is longer than 3 minutes.'; row.append(reason) }
+            add.addEventListener('click', () => { void (async () => {
+              add.disabled = true; add.textContent = 'Importing…'
+              try {
+                const url = safeFreesoundPreviewUrl(item.previewUrl, item.id)
+                if (!url || !isFreesoundImportLicense(item.license)) throw new Error('This preview is not available for import.')
+                if (item.duration > MAX_FAVORITE_SOUND_SECONDS) throw new Error('Sound must be at most 3 minutes long.')
+                const bytes = await downloadFreesoundPreview(url)
+                const Context = window.AudioContext ?? (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+                if (!Context) throw new Error('This browser cannot validate audio files.')
+                const context = new Context()
+                try {
+                  const decoded = await context.decodeAudioData(bytes.buffer.slice(0))
+                  if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels > 2) throw new Error('Preview must be mono or stereo and at most 3 minutes.')
+                } finally { await context.close().catch(() => undefined) }
+                if (!soundLibraryDisposed) soundPreviewCache.put(url, bytes)
+                await uploadFavoriteSound({ name: item.name.trim().slice(0, 120), description: '', tags: item.tags ?? [], kind: category.value === 'ambience' ? 'ambience' : 'event', mime: 'audio/mpeg', provenance: { provider: 'freesound', soundId: item.id, title: item.name, creator: item.username, license: item.license, sourceUrl: `https://freesound.org/s/${item.id}/` } }, bytes)
+                await refreshSoundLibrary()
+                setStatus('Freesound preview imported to favorites.', 'saved')
+              } catch (error) {
+                setStatus(error instanceof Error && error.name === 'AbortError' ? 'Freesound preview download timed out.' : error instanceof TypeError ? 'Could not download the preview; your browser or server may block cross-origin requests.' : error instanceof Error ? error.message : 'Could not import the Freesound preview.', 'error')
+              } finally { add.disabled = false; add.textContent = 'Import preview' }
+            })() })
+            row.append(category, add)
+          } else {
+            const reason = document.createElement('div'); reason.className = 'chat-voice-hint'; reason.textContent = 'Import unavailable: this license is not supported.'; row.append(reason)
+          }
+        } else {
+          const reason = document.createElement('div'); reason.className = 'chat-voice-hint'; reason.textContent = 'Preview and import are unavailable for this result.'; row.append(reason)
+        }
+        freesoundResults.append(row)
+      }
+  }
+  freesoundSearchButton.addEventListener('click', () => { void searchFreesound(false) })
+  freesoundMore.addEventListener('click', () => { freesoundPage++; void searchFreesound(true) })
+  licenseFilter.addEventListener('change', renderFreesoundPage)
+
+  async function readSoundAudio(id: string, isCancelled: () => boolean = () => false, onProgress: (received: number, total: number) => void = () => undefined, automatic = false, progressiveContext?: AudioContext, onFirstFrames?: (buffer: AudioBuffer, favorite: FavoriteSound) => void, onNextFrames?: (channels: Float32Array[], startFrame: number, sampleRate: number) => void): Promise<{ favorite: FavoriteSound; bytes: Uint8Array<ArrayBuffer>; decodedBuffer?: AudioBuffer; progressiveGain?: number }> {
+    const result = await soundLibraryRequest('chat_voice_sound_library_read', { id, automatic })
+    try {
+    if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
+    if (!result.favorite || result.favorite.id !== id || !Number.isSafeInteger(result.favorite.bytes) || result.favorite.bytes < 1 || result.favorite.bytes > MAX_FAVORITE_SOUND_BYTES) throw new Error('Invalid sound record.')
+    const bytes = new Uint8Array(result.favorite.bytes)
+    let decodedBuffer: AudioBuffer | undefined
+    let progressive: ProgressiveWavDecoder | undefined
+    let progressiveLevel: SoundLevelAccumulator | undefined
+    if (progressiveContext && result.favorite.kind === 'ambience' && result.favorite.mime === 'audio/wav' && result.chunked) {
+      progressiveLevel = new SoundLevelAccumulator()
+      progressive = new ProgressiveWavDecoder(bytes.length, format => {
+        const frames = format.dataBytes / format.blockAlign
+        if (frames * format.channels * 4 > 128 * 1024 * 1024) throw new Error('Progressive WAV exceeds memory limit.')
+        decodedBuffer = progressiveContext.createBuffer(format.channels, frames, format.sampleRate)
+      }, (channels, startFrame) => {
+        if (!decodedBuffer) throw new Error('Progressive WAV format unavailable.')
+        progressiveLevel!.add(channels)
+        for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame)
+        if (startFrame === 0 && onFirstFrames && channels[0].length < decodedBuffer.length && channels[0].length / decodedBuffer.sampleRate >= 0.3) {
+          const first = progressiveContext.createBuffer(channels.length, channels[0].length, decodedBuffer.sampleRate)
+          for (let channel = 0; channel < channels.length; channel++) first.copyToChannel(new Float32Array(channels[channel]), channel)
+          onFirstFrames(first, result.favorite!)
+        }
+        if (startFrame > 0 && onNextFrames) onNextFrames(channels, startFrame, decodedBuffer.sampleRate)
+      })
+    }
+    const decodePrefix = (length: number) => {
+      if (!progressive) return
+      try { progressive.push(bytes.subarray(0, length)) }
+      catch { progressive = undefined; decodedBuffer = undefined; progressiveLevel = undefined }
+    }
+    onProgress(0, bytes.length)
+    const decode = (audio: string, offset: number) => {
+      const binary = atob(audio)
+      if (!binary.length || offset + binary.length > bytes.length) throw new Error('Invalid sound download chunk.')
+      for (let i = 0; i < binary.length; i++) bytes[offset + i] = binary.charCodeAt(i)
+      return binary.length
+    }
+    if (!result.chunked) {
+      if (!result.audio || decode(result.audio, 0) !== bytes.length) throw new Error('Incomplete sound download.')
+      onProgress(bytes.length, bytes.length)
+    } else {
+      if (!result.downloadId) throw new Error('Sound download could not be started.')
+      for (let offset = 0; offset < bytes.length;) {
+        if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
+        const chunk = await soundLibraryRequest('chat_voice_sound_library_read_chunk', { downloadId: result.downloadId, offset })
+        if (isCancelled()) throw new DOMException('Sound download stopped.', 'AbortError')
+        if (!chunk.audio || chunk.offset !== offset || chunk.favorite?.id !== id || chunk.favorite.bytes !== bytes.length) throw new Error('Invalid sound download response.')
+        const length = decode(chunk.audio, offset)
+        if (length !== Math.min(SOUND_TRANSFER_CHUNK_BYTES, bytes.length - offset)) throw new Error('Incomplete sound download chunk.')
+        offset += length
+        decodePrefix(offset)
+        onProgress(offset, bytes.length)
+      }
+    }
+    if (progressive) {
+      try { progressive.finish() }
+      catch { decodedBuffer = undefined; progressiveLevel = undefined }
+    }
+    return { favorite: result.favorite, bytes, decodedBuffer, progressiveGain: progressiveLevel?.gain('ambience') }
+    } finally {
+      if (result.downloadId) void soundLibraryRequest('chat_voice_sound_download_release', { downloadId: result.downloadId }).catch(() => undefined)
+    }
+  }
+
+  async function refreshAutomaticCache(): Promise<void> {
+    const entries = (await soundLibraryRequest('chat_voice_sound_library_list', { automatic: true })).favorites ?? []
+    automaticCacheList.replaceChildren()
+    if (!entries.length) { automaticCacheList.textContent = 'No automatically cached sounds.'; return }
+    for (const entry of entries) {
+      const row = document.createElement('div'); row.className = 'chat-voice-favorite-row'
+      const label = document.createElement('div'); label.textContent = `${entry.name} (${entry.kind})`
+      const credit = document.createElement('div'); credit.className = 'chat-voice-hint'; credit.textContent = `Freesound · ${entry.provenance?.creator ?? ''} · ${entry.provenance?.license ?? ''}`
+      const save = document.createElement('button'); save.type = 'button'; save.className = 'chat-voice-preview-button'; save.textContent = 'Add to favorites'
+      save.addEventListener('click', () => { void (async () => {
+        try {
+          save.disabled = true
+          const sound = await readSoundAudio(entry.id, undefined, undefined, true)
+          await uploadFavoriteSound({ name: sound.favorite.name, description: '', tags: sound.favorite.tags, kind: sound.favorite.kind, mime: sound.favorite.mime, provenance: sound.favorite.provenance }, sound.bytes)
+          await refreshSoundLibrary(); setStatus('Cached sound added to favorites.', 'saved')
+        } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save sound.', 'error') } finally { save.disabled = false }
+      })() })
+      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'chat-voice-delete-button'; remove.textContent = '×'; remove.setAttribute('aria-label', `Remove cached ${entry.name}`)
+      remove.addEventListener('click', () => { void (async () => {
+        const { confirmed } = await ctx.ui.showConfirm({ title: 'Remove cached sound?', message: `Remove “${entry.name}” from the automatic cache? It may be found again later.`, confirmLabel: 'Remove', cancelLabel: 'Cancel', variant: 'warning' })
+        if (!confirmed) return
+        try { await soundLibraryRequest('chat_voice_sound_library_remove', { id: entry.id, automatic: true }); await refreshAutomaticCache() }
+        catch (error) { setStatus(error instanceof Error ? error.message : 'Could not remove cached sound.', 'error') }
+      })() })
+      row.append(label, credit, save, remove); automaticCacheList.append(row)
+    }
+  }
+  automaticCacheRefresh.addEventListener('click', () => { void refreshAutomaticCache().catch(error => setStatus(error instanceof Error ? error.message : 'Could not load cached sounds.', 'error')) })
+  automaticCacheClear.addEventListener('click', () => { void (async () => {
+    automaticCacheClear.disabled = true
+    try {
+      const entries = (await soundLibraryRequest('chat_voice_sound_library_list', { automatic: true })).favorites ?? []
+      if (!entries.length) { await refreshAutomaticCache(); setStatus('Automatic sound cache is already empty.'); return }
+      const { confirmed } = await ctx.ui.showConfirm({ title: 'Clear automatic sound cache?', message: `Remove ${entries.length} automatically cached sound${entries.length === 1 ? '' : 's'}? Favorites and saved recordings will not be affected. New sounds cached during this operation will remain.`, confirmLabel: 'Clear cache', cancelLabel: 'Cancel', variant: 'warning' })
+      if (!confirmed) return
+      const result = await clearAutomaticSoundCache(entries.map(entry => entry.id), id => soundLibraryRequest('chat_voice_sound_library_remove', { id, automatic: true }))
+      await refreshAutomaticCache()
+      setStatus(result.failed ? `Removed ${result.removed} cached sounds; ${result.failed} could not be removed.` : `Removed ${result.removed} cached sound${result.removed === 1 ? '' : 's'}.`, result.failed ? 'error' : 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not clear automatic sound cache.', 'error') }
+    finally { automaticCacheClear.disabled = false }
+  })() })
+
+  async function updateFreesoundKey(action: 'status' | 'save' | 'remove'): Promise<void> {
+    freesoundSave.disabled = true; freesoundRemove.disabled = true
+    try {
+      const result = await soundLibraryRequest('chat_voice_freesound_key', { action, ...(action === 'save' ? { key: freesoundKey.value } : {}) })
+      if (soundLibraryDisposed) return
+      freesoundKey.value = ''
+      freesoundStatus.textContent = result.hasKey ? 'Freesound API key saved.' : 'No Freesound API key saved.'
+    } catch (error) {
+      freesoundStatus.textContent = error instanceof Error ? error.message : 'Could not update Freesound key.'
+    } finally { freesoundSave.disabled = false; freesoundRemove.disabled = false }
+  }
+  freesoundSave.addEventListener('click', () => { void updateFreesoundKey('save') })
+  freesoundRemove.addEventListener('click', () => { void updateFreesoundKey('remove') })
+
+  function updateSoundPreviewButton(id: string): void {
+    const button = soundPreviewButtons.get(id) ?? externalSoundPreviewButtons.get(id)
+    if (!button) return
+    const active = id === soundPreviewId
+    button.innerHTML = active ? STOP_ACTION_ICON : PLAY_TTS_ACTION_ICON
+    const label = active ? (soundPreviewProgress ? `Stop preview (${soundPreviewProgress})` : 'Stop preview') : 'Preview sound'
+    button.setAttribute('aria-label', label)
+    button.title = label
+    button.setAttribute('aria-pressed', String(active))
+    if (active && soundPreviewProgress) button.append(document.createTextNode(` ${soundPreviewProgress}`))
+  }
+
+  function stopSoundPreview(): void {
+    const previous = soundPreviewId
+    soundPreviewId = null
+    soundPreviewProgress = ''
+    soundPreviewGeneration += 1
+    try { soundPreviewSource?.stop() } catch { /* already stopped */ }
+    soundPreviewSource = null
+    if (externalSoundPreview) { externalSoundPreview.pause(); externalSoundPreview.removeAttribute('src'); externalSoundPreview.load(); externalSoundPreview = null }
+    if (externalSoundPreviewObjectUrl) { URL.revokeObjectURL(externalSoundPreviewObjectUrl); externalSoundPreviewObjectUrl = null }
+    if (soundPreviewContext) void soundPreviewContext.close().catch(() => undefined)
+    soundPreviewContext = null
+    if (previous) updateSoundPreviewButton(previous)
+  }
+
+  let favoriteSounds: FavoriteSound[] = []
+  async function refreshSoundLibrary(): Promise<void> {
+    const response = await soundLibraryRequest('chat_voice_sound_library_list')
+    if (soundLibraryDisposed) return
+    favoriteSounds = response.favorites ?? []
+    renderSoundLibrary()
+  }
+
+  function renderSoundLibrary(): void {
+    soundList.replaceChildren()
+    soundPreviewButtons.clear()
+    const query = soundSearch.value.trim().toLocaleLowerCase()
+    const visible = favoriteSounds.filter(favorite => (soundFilter.value === 'all' || soundFilter.value === favorite.kind)
+      && (!query || [favorite.name, favorite.description, ...favorite.tags].some(text => text.toLocaleLowerCase().includes(query))))
+    if (!visible.length) {
+      const empty = document.createElement('div'); empty.className = 'chat-voice-hint'; empty.textContent = favoriteSounds.length ? 'No matching favorite sounds.' : 'No favorite sounds yet.'; soundList.appendChild(empty)
+      return
+    }
+    for (const favorite of visible) {
+      const row = document.createElement('div'); row.className = 'chat-voice-favorite-row'
+      const name = document.createElement('input'); name.value = favorite.name; name.maxLength = 120; name.setAttribute('aria-label', 'Favorite sound name')
+      const tags = document.createElement('input'); tags.value = favorite.tags.join(', '); tags.setAttribute('aria-label', `Trigger words for ${favorite.name}`)
+      const kind = document.createElement('select'); kind.setAttribute('aria-label', `Sound type for ${favorite.name}`)
+      for (const [value, label] of [['event', 'Event sound'], ['ambience', 'Ambience']]) {
+        const option = document.createElement('option'); option.value = value; option.textContent = label; kind.appendChild(option)
+      }
+      kind.value = favorite.kind
+      const preview = document.createElement('button'); preview.type = 'button'; preview.className = 'chat-voice-preview-button'
+      soundPreviewButtons.set(favorite.id, preview); updateSoundPreviewButton(favorite.id)
+      preview.addEventListener('click', () => { void (async () => {
+        if (soundPreviewId === favorite.id) { stopSoundPreview(); setStatus('Sound preview stopped.'); return }
+        stopSoundPreview(); stopVoicePreview()
+        const generation = soundPreviewGeneration
+        soundPreviewId = favorite.id
+        soundPreviewProgress = 'Loading'
+        updateSoundPreviewButton(favorite.id)
+        try {
+          const Context = window.AudioContext ?? (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+          if (!Context) throw new Error('Audio preview is unavailable in this browser.')
+          const context = new Context()
+          soundPreviewContext = context
+          await context.resume()
+          const result = await readSoundAudio(favorite.id, () => soundLibraryDisposed || generation !== soundPreviewGeneration, (received, total) => {
+            if (generation !== soundPreviewGeneration) return
+            soundPreviewProgress = `${Math.floor(received * 100 / total)}%`
+            updateSoundPreviewButton(favorite.id)
+          })
+          if (soundLibraryDisposed || generation !== soundPreviewGeneration) return
+          soundPreviewProgress = 'Decoding'; updateSoundPreviewButton(favorite.id)
+          const decoded = await context.decodeAudioData(result.bytes.buffer)
+          if (soundLibraryDisposed || generation !== soundPreviewGeneration) return
+          if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels > 2) throw new Error('Sound preview requires mono or stereo audio of at most 3 minutes.')
+          const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index))
+          const source = context.createBufferSource()
+          const gain = context.createGain()
+          gain.gain.value = soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === 'ambience' ? ambienceSoundVolume : eventSoundVolume)
+          source.buffer = decoded; source.connect(gain); gain.connect(context.destination)
+          soundPreviewSource = source
+          source.onended = () => { if (generation === soundPreviewGeneration) stopSoundPreview() }
+          soundPreviewProgress = ''; updateSoundPreviewButton(favorite.id)
+          source.start()
+        } catch (error) { if (generation === soundPreviewGeneration) { stopSoundPreview(); setStatus(error instanceof Error ? error.message : 'Could not preview sound.', 'error') } }
+      })() })
+      const save = document.createElement('button'); save.type = 'button'; save.className = 'chat-voice-preview-button'; save.textContent = 'Save'
+      save.addEventListener('click', () => { void (async () => {
+        try {
+          save.disabled = true
+          await soundLibraryRequest('chat_voice_sound_library_edit', { id: favorite.id, favorite: { name: name.value, description: favorite.description, tags: tags.value.split(',').map(tag => tag.trim()).filter(Boolean), kind: kind.value } })
+          await refreshSoundLibrary(); setStatus('Favorite sound saved.', 'saved')
+        } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save sound.', 'error') } finally { save.disabled = false }
+      })() })
+      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'chat-voice-delete-button'; remove.textContent = '×'; remove.setAttribute('aria-label', `Delete ${favorite.name}`)
+      remove.addEventListener('click', () => { void (async () => {
+        const { confirmed } = await ctx.ui.showConfirm({ title: 'Delete favorite sound?', message: `Remove “${favorite.name}” and its stored audio?`, confirmLabel: 'Delete', cancelLabel: 'Cancel', variant: 'warning' })
+        if (!confirmed) return
+        try { await soundLibraryRequest('chat_voice_sound_library_remove', { id: favorite.id }); await refreshSoundLibrary(); setStatus('Favorite sound deleted.', 'saved') }
+        catch (error) { setStatus(error instanceof Error ? error.message : 'Could not delete sound.', 'error') }
+      })() })
+      row.append(name, tags, kind, preview, save, remove)
+      if (favorite.provenance?.provider === 'freesound' && Number.isSafeInteger(favorite.provenance.soundId) && favorite.provenance.soundId > 0) {
+        const credit = document.createElement('div'); credit.className = 'chat-voice-hint'
+        credit.textContent = `Freesound · ${favorite.provenance.creator} · ${favorite.provenance.license} `
+        const source = document.createElement('a'); source.href = `https://freesound.org/s/${favorite.provenance.soundId}/`; source.target = '_blank'; source.rel = 'noopener noreferrer'; source.textContent = 'Source'
+        credit.append(source); row.append(credit)
+      }
+      soundList.appendChild(row)
+    }
+  }
+  soundSearch.addEventListener('input', renderSoundLibrary)
+  soundFilter.addEventListener('change', renderSoundLibrary)
+
+  soundsSection.addEventListener('toggle', () => {
+    if (soundsSection.open) {
+      void refreshSoundLibrary().catch(error => setStatus(error instanceof Error ? error.message : 'Could not load sounds.', 'error'))
+      void updateFreesoundKey('status')
+    }
+  })
+  soundFile.addEventListener('change', () => {
+    if (!soundName.value && soundFile.files?.[0]) soundName.value = soundFile.files[0].name.replace(/\.[^.]+$/u, '').slice(0, 120)
+  })
+  soundAdd.addEventListener('click', () => { void (async () => {
+    const file = soundFile.files?.[0]
+    if (!file) { setStatus('Choose an audio file first.', 'error'); return }
+    if (file.size > MAX_FAVORITE_SOUND_BYTES) { setStatus('Sound files must be at most 48 MiB.', 'error'); return }
+    const types: Record<string, string> = { mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', webm: 'audio/webm' }
+    const mime = types[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
+    soundAdd.disabled = true
+    try {
+      const data = await file.arrayBuffer()
+      const Context = window.AudioContext ?? (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!Context) throw new Error('This browser cannot validate audio files.')
+      const audioContext = new Context()
+      try {
+        const audio = await audioContext.decodeAudioData(data.slice(0))
+        if (!isSupportedSoundDuration(audio.duration)) throw new Error('Sound must be longer than 0 seconds and at most 3 minutes long.')
+      } finally { await audioContext.close().catch(() => undefined) }
+      const bytes = new Uint8Array(data)
+      const favorite = { name: soundName.value, tags: soundTags.value.split(',').map(tag => tag.trim()).filter(Boolean), kind: soundKind.value, mime }
+      await uploadFavoriteSound(favorite as NewFavoriteSound, bytes)
+      soundFile.value = ''; soundName.value = ''; soundTags.value = ''
+      await refreshSoundLibrary(); setStatus('Favorite sound added.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not add sound.', 'error') } finally { soundAdd.disabled = false }
+  })() })
 
   function nativeTtsButtonLabel(button: HTMLButtonElement): string {
     return [
@@ -2364,14 +3225,14 @@ export function setup(ctx: SpindleFrontendContext) {
 
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: '',
-    placeholder: 'tracker, prefix:http:, prefix:https:\nenclosed: ![ | ]',
+    placeholder: 'tracker, state:, prefix:http:\nenclosed: ![ | ]',
     rows: 3,
     ariaLabel: 'Tags, prefixes, or enclosed text to skip globally',
     onChange: () => scheduleSkippedTrackerTagsSave(),
   })
   const skippedTagsHint = document.createElement('div')
   skippedTagsHint.className = 'chat-voice-hint'
-  skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas, for example: tracker, prefix:http:, prefix:https:. A prefix skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
+  skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
   skippedTagsField.slot.append(skippedTagsHint)
 
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
@@ -3258,6 +4119,7 @@ export function setup(ctx: SpindleFrontendContext) {
     playback: NonNullable<typeof activePlayback>,
     segment: SynthesizedVoiceSegment,
     volume: number,
+    onStart?: () => void,
   ): Promise<AudioBuffer> {
     if (playback.controller.signal.aborted) throw new DOMException('Playback stopped.', 'AbortError')
     const buffer = segment.decodedBuffer
@@ -3282,6 +4144,7 @@ export function setup(ctx: SpindleFrontendContext) {
         resolve()
       }
       source.start()
+      onStart?.()
     })
     return buffer
   }
@@ -3365,6 +4228,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   async function playMessage(messageId: string, nativeRegenerationAction = false, automatic = false, expectedSwipe?: AutoplaySwipeSnapshot): Promise<void> {
+    stopSoundPreview()
     if (activePlayback?.messageId === messageId) {
       if (automatic) return
       playbackStartup.cancel()
@@ -3433,6 +4297,12 @@ export function setup(ctx: SpindleFrontendContext) {
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
     if (!ownsStartup()) return
+    if (savingSoundVolumes) {
+      preferences.eventSoundVolume = eventSoundVolume
+      preferences.ambienceSoundVolume = ambienceSoundVolume
+      preferences.narratorVolume = narratorVolume
+      preferences.characterVolume = characterVolume
+    }
     if (llmSettingsSaveTimer || savingLlmSettings) {
       preferences.speakerParsingMode = speakerParsingMode
       preferences.ttsTagStyle = ttsTagStyle
@@ -3466,6 +4336,23 @@ export function setup(ctx: SpindleFrontendContext) {
       setStatus('Choose a TTS connection before playing.', 'error')
       return
     }
+    // Start the independent scene plan before auto-casting and audio-context setup.
+    // Resolve failures into a value so an abandoned startup never leaks a rejection.
+    const eventSourceText = preparePlaybackContent(message.content, preferences.skippedTrackerTags)
+    const soundPlanStarted = Date.now()
+    const soundPlanProgress: Array<{ stage: string; elapsedMs: number }> = []
+    const earlySoundPlan = (preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 30000 && eventSourceText.trim()
+      ? soundLibraryRequest('chat_voice_sound_scene_plan', { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, suggestMissing: preferences.suggestMissingSounds || preferences.autoSoundLookup }, progress => { soundPlanProgress.push(progress) })
+        .then(result => ({ result, error: null, completedAt: Date.now() }), error => ({ result: null, error, completedAt: Date.now() }))
+      : null
+    const openingSoundPlan = earlySoundPlan
+      ? soundLibraryRequest('chat_voice_sound_scene_plan', { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, opening: true })
+        .then(result => ({ result, error: null, completedAt: Date.now() }), error => ({ result: null, error, completedAt: Date.now() }))
+      : null
+    const earlyAmbiencePlan = earlySoundPlan && preferences.ambienceSounds
+      ? soundLibraryRequest('chat_voice_sound_scene_plan', { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, ambienceEarly: true, includeAutomatic: preferences.autoSoundLookup })
+        .then(result => ({ result, error: null, completedAt: Date.now() }), error => ({ result: null, error, completedAt: Date.now() }))
+      : null
     // Fall back explicitly to the connection profile's voice instead of
     // omitting the field. A provider that applies voice through mutable
     // connection state can otherwise replay whichever voice was last used by
@@ -3546,6 +4433,258 @@ export function setup(ctx: SpindleFrontendContext) {
     playbackStartup.finish(startupToken)
     updatePlaybackButtons()
     const playbackSetupFinishedAt = Date.now()
+    suggestionPlayback = playback
+    missingSoundSuggestions.textContent = 'No missing-sound suggestions for the current playback.'
+
+    // Only the explicit event-sounds opt-in authorizes sharing this message and
+    // sound metadata with the selected LLM and default Decision connections.
+    let eventCues: SoundSceneCue[] = []
+    let openingCues: SoundSceneCue[] = []
+    let localOpeningCue: SoundSceneCue | null = null
+    let resolveLocalOpening!: (ready: boolean) => void
+    const localOpeningReady = new Promise<boolean>(resolve => { resolveLocalOpening = resolve })
+    let fullCues: SoundSceneCue[] | null = null
+    let mergedPlan: SoundSceneCue[] | null = null
+    let eventSpans: Array<{ start: number; end: number } | null> = []
+    const cueArrivalBoundary = new Map<SoundSceneCue, number>()
+    const eventAssets = new Map<string, SynthesizedVoiceSegment>()
+    const partialAmbience = new Set<string>()
+    const progressiveBacklog = new ProgressiveWavBacklog()
+    let onSoundAssetReady: (id: string) => void = () => {}
+    let finishPartialAmbience: (id: string, asset: SynthesizedVoiceSegment) => void = () => {}
+    let appendPartialAmbience: (id: string, channels: Float32Array[], startFrame: number, sampleRate: number) => boolean = () => false
+    const soundAssetKinds = new Map<string, 'event' | 'ambience'>()
+    const soundAssetNames = new Map<string, string>()
+    let soundLibrarySnapshot: FavoriteSound[] | null = null
+    const soundCreditAssets = new Map<string, NonNullable<SavedAudioRecord['soundCredits']>[number]>()
+    const usedSoundCredits = new Map<number, NonNullable<SavedAudioRecord['soundCredits']>[number]>()
+    const soundLoadQueue = new SoundLoadQueue(2)
+    const automaticSoundIds = new Set<string>()
+    const automaticDiagnostics: string[] = []
+    let automaticDiagnosticsReady = false
+    const logAutomaticSound = (line: string) => {
+      const text = `Automatic sound: ${line}`
+      if (!automaticDiagnosticsReady) automaticDiagnostics.push(text)
+      else if (suggestionPlayback === playback) appendSpeakerDebugLog(text)
+    }
+    logAutomaticSound(`enabled=${preferences.autoSoundLookup}, events=${preferences.eventSounds}, ambience=${preferences.ambienceSounds}, planner=${earlySoundPlan ? 'requested' : 'not requested'}.`)
+    const automaticCache = preferences.autoSoundLookup
+      ? soundLibraryRequest('chat_voice_sound_library_list', { automatic: true }).then(result => { const entries = result.favorites ?? []; logAutomaticSound(`cache loaded: entries=${entries.length}.`); return entries }).catch(() => { logAutomaticSound('cache read failed; continuing with an empty cache.'); return [] as FavoriteSound[] })
+      : Promise.resolve([] as FavoriteSound[])
+    let soundWorkClosed = false
+    const soundLoadStatus = new Map<string, string>()
+    let eventPlanState = 'not-requested'
+    let openingPlanState = openingSoundPlan ? 'pending' : 'not-requested'
+    let eventAssetFailures = 0
+    let lastReachedSoundBoundary = -1
+    let planReceivedAfterBoundary = -1
+    const selectedEventCues = new Set<SoundSceneCue>()
+    const mixedAmbienceKeys = new Set<string>()
+    const selectedEvents = new Map<number, SynthesizedVoiceSegment[]>()
+    const mixedVoices = new Map<number, SynthesizedVoiceSegment>()
+    const capturedTimeline: PlaybackTimelineTrack[] = []
+    let timelineOrigin: number | null = null
+    let timelineEnd = 0
+    let timelineUsed = false
+    let stopContinuousAmbience: (fade?: boolean) => void = () => {}
+    const pendingAmbienceFades = new Set<Promise<void>>()
+    const selectedAudio = { events: selectedEvents, voices: mixedVoices, timeline: capturedTimeline, get origin() { return timelineOrigin }, get end() { return timelineEnd }, get continuous() { return timelineUsed } }
+    let eventSelectionStarted = false
+    let resolveEventSelection!: (selection: typeof selectedAudio | null) => void
+    const eventSelection = new Promise<typeof selectedAudio | null>(resolve => { resolveEventSelection = resolve })
+    if (!preferences.eventSounds && !preferences.ambienceSounds) resolveEventSelection(selectedAudio)
+    const prepareEventAsset = (id: string, priority = false): Promise<void> => {
+      if (!soundLoadStatus.has(id)) soundLoadStatus.set(id, 'queued')
+      return soundLoadQueue.enqueue(id, async () => {
+        if (soundWorkClosed || playback.controller.signal.aborted) return
+        const loadStart = Date.now()
+        soundLoadStatus.set(id, 'requesting')
+        try {
+          const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => { soundLoadStatus.set(id, `transferring ${received}/${total} bytes`) }, automaticSoundIds.has(id), audioContext, (buffer, favorite) => {
+            if (soundWorkClosed || playback.controller.signal.aborted) return
+            const channels = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))
+            const provenance = favorite.provenance
+            if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
+            soundAssetKinds.set(id, 'ambience')
+            soundAssetNames.set(id, favorite.name)
+            partialAmbience.add(id)
+            eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume })
+            onSoundAssetReady(id)
+          }, (channels, startFrame, sampleRate) => {
+            if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels, startFrame, sampleRate)) {
+              progressiveBacklog.add(id, { channels, startFrame, sampleRate })
+            }
+          })
+          if (soundWorkClosed || playback.controller.signal.aborted) return
+          if (!['event', 'ambience'].includes(asset.favorite.kind)) throw new Error('Unavailable sound.')
+          soundAssetNames.set(id, asset.favorite.name)
+          const transferMs = Date.now() - loadStart
+          soundLoadStatus.set(id, 'decoding')
+          const decodeStart = Date.now()
+          const decoded = asset.decodedBuffer ?? await audioContext.decodeAudioData(asset.bytes.buffer)
+          if (soundWorkClosed || playback.controller.signal.aborted) return
+          const decodeMs = Date.now() - decodeStart
+          if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels < 1 || decoded.numberOfChannels > 2) throw new Error('Unsupported sound.')
+          const frames = Math.min(decoded.length, Math.floor(decoded.sampleRate * (asset.favorite.kind === 'event' ? 5 : MAX_FAVORITE_SOUND_SECONDS)))
+          if (!frames) throw new Error('Empty event sound.')
+          const cropped = frames === decoded.length ? decoded : audioContext.createBuffer(decoded.numberOfChannels, frames, decoded.sampleRate)
+          if (cropped !== decoded) for (let channel = 0; channel < decoded.numberOfChannels; channel++) cropped.copyToChannel(decoded.getChannelData(channel).subarray(0, frames), channel)
+          const channels = Array.from({ length: cropped.numberOfChannels }, (_, channel) => cropped.getChannelData(channel))
+          soundAssetKinds.set(id, asset.favorite.kind)
+          const provenance = asset.favorite.provenance
+          if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
+          const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
+          const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume }
+          eventAssets.set(id, complete)
+          partialAmbience.delete(id)
+          progressiveBacklog.take(id)
+          finishPartialAmbience(id, complete)
+          onSoundAssetReady(id)
+          soundLoadStatus.set(id, 'ready')
+          appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`)
+        } catch { partialAmbience.delete(id); progressiveBacklog.take(id); eventAssets.delete(id); if (!soundWorkClosed && !playback.controller.signal.aborted) { eventAssetFailures++; soundLoadStatus.set(id, 'failed') } }
+      }, priority)
+    }
+    if ((preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 30000 && eventSourceText.trim()) {
+      eventPlanState = 'pending'
+      // A bounded local shortlist only prefetches assets; the model still selects cues.
+      const soundListStarted = Date.now()
+      void soundLibraryRequest('chat_voice_sound_library_list').then(result => {
+        appendSpeakerDebugLog(`Sound timing: local library list=${Date.now() - soundListStarted}ms.`)
+        soundLibrarySnapshot = result.favorites ?? []
+        for (const sound of result.favorites ?? []) soundAssetNames.set(sound.id, sound.name)
+        const kinds: Array<'event' | 'ambience'> = []
+        if (preferences.eventSounds) kinds.push('event')
+        if (preferences.ambienceSounds) kinds.push('ambience')
+        const local = preferences.ambienceSounds ? localOpeningAmbience(eventSourceText, result.favorites ?? []) : null
+        if (local?.assetId && !soundWorkClosed && !playback.controller.signal.aborted) {
+          appendSpeakerDebugLog('Sound timing: local opening ambience identified; prioritizing asset.')
+          const acceptLocal = () => {
+            if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(local.assetId!) || fullCues !== null || openingPlanState === 'completed') return
+            localOpeningCue = local
+            openingCues = [local]
+            cueArrivalBoundary.set(local, lastReachedSoundBoundary)
+            eventCues = [local]
+            appendSpeakerDebugLog('Sound timing: local opening ambience ready; playback need not wait for the model.')
+            resolveLocalOpening(true)
+          }
+          onSoundAssetReady = id => { if (id === local.assetId) acceptLocal() }
+          void prepareEventAsset(local.assetId, true).then(() => { acceptLocal(); resolveLocalOpening(false) })
+        } else resolveLocalOpening(false)
+        if (!soundWorkClosed && !playback.controller.signal.aborted) for (const sound of shortlistSoundAssets(eventSourceText, result.favorites ?? [], 8, kinds)) void prepareEventAsset(sound.id)
+      }).catch(() => { eventAssetFailures++; resolveLocalOpening(false) })
+      missingSoundSuggestions.textContent = preferences.suggestMissingSounds ? 'Looking for missing sounds in this scene…' : 'No missing-sound suggestions for the current playback.'
+      if (openingSoundPlan) void openingSoundPlan.then(async response => {
+        if (soundWorkClosed || playback.controller.signal.aborted) return
+        if (response.error || !response.result) { openingPlanState = 'failed'; appendSpeakerDebugLog(`Opening sound plan failed after ${response.completedAt - soundPlanStarted}ms.`); return }
+        openingPlanState = 'completed'
+        appendSpeakerDebugLog(`Sound timing: opening planner round-trip=${response.completedAt - soundPlanStarted}ms${response.result.soundTimings ? `, generation=${response.result.soundTimings.generationMs}ms, candidates=${response.result.soundTimings.candidateCount ?? '?'}` : ''}.`)
+        if (fullCues !== null) { appendSpeakerDebugLog('Opening sound plan ignored: full plan already arrived.'); return }
+        localOpeningCue = null
+        const incoming = (response.result.cues ?? []).filter(cue => cue.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds)
+        openingCues = mergeOpeningSoundCues(openingCues, incoming, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+        for (const cue of openingCues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
+        eventCues = [...openingCues]
+        await Promise.all([...new Set(openingCues.flatMap(cue => cue.action === 'play' && cue.assetId ? [cue.assetId] : []))].map(id => prepareEventAsset(id, true)))
+      }).catch(() => { openingPlanState = 'failed'; appendSpeakerDebugLog('Opening sound plan processing failed.') })
+      if (earlyAmbiencePlan) void earlyAmbiencePlan.then(async response => {
+        if (soundWorkClosed || playback.controller.signal.aborted) return
+        if (response.error || !response.result) { appendSpeakerDebugLog(`Early ambience plan failed after ${response.completedAt - soundPlanStarted}ms.`); return }
+        const result = response.result
+        const cues = (result.cues ?? []).filter(cue => cue.kind === 'ambience' && cue.action === 'play')
+        for (const id of result.automaticCueIds ?? []) automaticSoundIds.add(id)
+        for (const cue of cues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
+        openingCues = mergeOpeningSoundCues(openingCues, cues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+        eventCues = fullCues === null ? openingCues : mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+        mergedPlan = fullCues === null ? null : eventCues
+        const timing = result.soundTimings
+        appendSpeakerDebugLog(`Early ambience plan: round-trip=${response.completedAt - soundPlanStarted}ms, generation=${timing?.generationMs ?? '?'}ms, cues=${cues.length}, cache cues=${result.automaticCueIds?.length ?? 0}.`)
+        for (const cue of cues) appendSpeakerDebugLog(`Early ambience proposal: sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? '') ?? cue.assetId ?? '<none>')}, anchor-offset=${cue.offset}, merge=${eventCues.includes(cue) ? 'retained' : 'duplicate'}.`)
+        await Promise.all([...new Set(cues.flatMap(cue => cue.assetId ? [cue.assetId] : []))].map(id => prepareEventAsset(id, true)))
+      }).catch(() => appendSpeakerDebugLog('Early ambience plan processing failed.'))
+      void earlySoundPlan!.then(async response => {
+          if (response.error || !response.result) throw response.error ?? new Error('Sound planning failed.')
+          const result = response.result
+          if (soundWorkClosed || playback.controller.signal.aborted) return
+          appendSpeakerDebugLog(`Sound timing: planner round-trip=${response.completedAt - soundPlanStarted}ms, deadline=${soundRequestTimeoutMs('chat_voice_sound_scene_plan')}ms${result.soundTimings ? `, library=${result.soundTimings.libraryMs}ms (directory=${result.soundTimings.directoryMs ?? '?'}ms, records=${result.soundTimings.recordsMs ?? '?'}ms, entries=${result.soundTimings.entries ?? '?'}), generation=${result.soundTimings.generationMs}ms, decision=${result.soundTimings.decisionMs}ms, candidates=${result.soundTimings.candidateCount ?? '?'} of ${result.soundTimings.libraryCount ?? '?'}` : ''}.`)
+          if (preferences.suggestMissingSounds && suggestionPlayback === playback && ctx.getActiveChat().chatId === playbackChat.id) {
+            const suggestions = (result.missing ?? []).filter(item => item.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds)
+            missingSoundSuggestions.replaceChildren()
+            if (!suggestions.length) missingSoundSuggestions.textContent = 'No missing sounds suggested for this scene.'
+            for (const suggestion of suggestions) {
+              const button = document.createElement('button'); button.type = 'button'; button.className = 'chat-voice-add-button'; button.textContent = `${suggestion.kind}: ${suggestion.query}`
+              button.title = 'Put these terms in the search box; search only when you choose to.'
+              button.addEventListener('click', () => { freesoundQuery.value = suggestion.query; freesoundQuery.focus() })
+              missingSoundSuggestions.append(button)
+            }
+          }
+          fullCues = (result.cues ?? []).filter(cue => (cue.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds))
+          if (localOpeningCue) { openingCues = openingCues.filter(cue => cue !== localOpeningCue); localOpeningCue = null }
+          for (const cue of fullCues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
+          eventCues = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+          for (const cue of fullCues) appendSpeakerDebugLog(`Sound planner proposal: kind=${cue.kind}, action=${cue.action}, sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? '') ?? cue.assetId ?? '<none>')}, anchor-offset=${cue.offset}, merge=${eventCues.includes(cue) ? 'retained' : 'duplicate of opening cue'}.`)
+          mergedPlan = eventSpans.length ? eventCues : null
+          planReceivedAfterBoundary = lastReachedSoundBoundary
+          eventPlanState = 'completed'
+          if (preferences.autoSoundLookup) {
+            const eligible = (result.missing ?? []).filter(item => item.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds)
+            const missing = eligible.slice(0, 2)
+            logAutomaticSound(`validated suggestions=${result.missing?.length ?? 0}, enabled-category suggestions=${eligible.length}, lookups scheduled=${missing.length} (limit=2).`)
+            void Promise.all(missing.map(async (suggestion, index) => {
+              const label = `lookup ${index + 1} (${suggestion.kind})`
+              let stage = 'cache'
+              try {
+                const cached = await automaticCache
+                const assets = [...(soundLibrarySnapshot ?? []), ...cached]
+                if (missingSoundAlreadyCovered(suggestion, eventCues, assets, eventSourceText)) { logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`); return }
+                let favorite = cached.find(item => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedSoundSource(suggestion.query, item.name))
+                logAutomaticSound(`${label}: cache ${favorite ? 'hit' : 'miss'}.`)
+                if (!favorite) {
+                  stage = 'search'
+                  logAutomaticSound(`${label}: Freesound search started.`)
+                  const search = await soundLibraryRequest('chat_voice_freesound_search', { query: suggestion.query })
+                  const results = search.results ?? []
+                  const licensed = results.filter(item => isFreesoundImportLicense(item.license))
+                  const previewable = licensed.filter(item => !!safeFreesoundPreviewUrl(item.previewUrl, item.id))
+                  const durationEligible = previewable.filter(item => item.duration > 0 && item.duration <= (suggestion.kind === 'event' ? 30 : 180))
+                  const ranked = rankAutomaticFreesoundResults(suggestion.query, suggestion.kind, results)
+                  logAutomaticSound(`${label}: results=${results.length}, supported-license=${licensed.length}, safe-preview=${previewable.length}, duration-eligible=${durationEligible.length}, metadata-matches=${ranked.length}.`)
+                  const candidate = ranked[0]
+                  if (!candidate?.previewUrl) { logAutomaticSound(`${label}: no suitable result; skipped.`); return }
+                  stage = 'download'
+                  logAutomaticSound(`${label}: downloading preview.`)
+                  const bytes = await downloadFreesoundPreview(candidate.previewUrl)
+                  logAutomaticSound(`${label}: preview downloaded (${bytes.length} bytes).`)
+                  stage = 'cache write'
+                  favorite = await uploadFavoriteSound({ name: candidate.name.slice(0, 120), description: `query:${suggestion.query.toLocaleLowerCase()}`, tags: (candidate.tags ?? []).slice(0, 20).filter(tag => tag.length <= 40), kind: suggestion.kind, mime: 'audio/mpeg', provenance: { provider: 'freesound', soundId: candidate.id, creator: candidate.username, title: candidate.name, license: candidate.license, sourceUrl: candidate.url } }, bytes, true)
+                  logAutomaticSound(`${label}: ${favorite ? 'saved to cache' : 'cache write returned no record'}.`)
+                }
+                if (!favorite || soundWorkClosed || playback.controller.signal.aborted || !fullCues) { logAutomaticSound(`${label}: not added to playback (playback finished, stopped, or no cache record).`); return }
+                if (missingSoundAlreadyCovered(suggestion, eventCues, [...(soundLibrarySnapshot ?? []), ...cached], eventSourceText)) { logAutomaticSound(`${label}: matching cue arrived during lookup; duplicate skipped.`); return }
+                automaticSoundIds.add(favorite.id)
+                stage = 'asset preparation'
+                await prepareEventAsset(favorite.id, true)
+                if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(favorite.id) || !fullCues) { logAutomaticSound(`${label}: asset not ready or playback ended; skipped.`); return }
+                if (missingSoundAlreadyCovered(suggestion, eventCues, [...(soundLibrarySnapshot ?? []), ...cached], eventSourceText)) { logAutomaticSound(`${label}: matching cue arrived during preparation; duplicate skipped.`); return }
+                const offset = eventSourceText.indexOf(suggestion.anchor)
+                if (offset < 0) { logAutomaticSound(`${label}: anchor unavailable; skipped.`); return }
+                const cue: SoundSceneCue = { kind: suggestion.kind, action: 'play', assetId: favorite.id, anchor: suggestion.anchor, offset, position: suggestion.kind === 'event' ? 'after' : 'before' }
+                cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
+                fullCues.push(cue)
+                eventCues = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+                mergedPlan = eventSpans.length ? eventCues : null
+                logAutomaticSound(`${label}: cue ${eventCues.includes(cue) ? 'retained' : 'deduplicated'} at playback boundary ${lastReachedSoundBoundary}; final cue outcome appears below.`)
+              } catch (error) { logAutomaticSound(`${label}: ${stage} failed (${automaticSoundErrorCategory(error)}); playback continues.`) }
+            }))
+          }
+          await Promise.all([...new Set(fullCues.flatMap(cue => cue.action === 'play' && cue.assetId ? [cue.assetId] : []))].map(id => prepareEventAsset(id, true)))
+        }).catch(error => {
+          eventPlanState = 'failed'
+          const details = error instanceof Error ? error.message : 'Unknown sound planner failure.'
+          appendSpeakerDebugLog(`Sound planner failed: ${details} elapsed=${Date.now() - soundPlanStarted}ms; stages=${JSON.stringify(soundPlanProgress)}.`)
+          if (suggestionPlayback === playback && preferences.suggestMissingSounds) missingSoundSuggestions.textContent = 'Could not generate missing-sound suggestions.'
+        })
+    }
 
     try {
       if (playback.controller.signal.aborted) throw new DOMException('Playback stopped.', 'AbortError')
@@ -3605,6 +4744,9 @@ export function setup(ctx: SpindleFrontendContext) {
         preferences.speakerParsingMode,
         review,
       )
+      automaticDiagnosticsReady = true
+      for (const line of automaticDiagnostics) appendSpeakerDebugLog(line)
+      automaticDiagnostics.length = 0
       for (const line of autoCastDiagnostics) appendSpeakerDebugLog(`Automatic casting: ${line}`)
       const segments = filterNarrationSegments(reviewedSegments, preferences.skipNarration)
       if (preferences.skipNarration) appendSpeakerDebugLog(`Narration audio skipped: ${reviewedSegments.length - segments.length} segment(s).`)
@@ -3975,6 +5117,15 @@ export function setup(ctx: SpindleFrontendContext) {
         )
         plan.splice(0, plan.length, ...splitPlan)
       }
+      if (preferences.eventSounds) {
+        const recentStarts = sharedSynthesisPacer.recentStarts.filter(start => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length
+        const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts)
+        const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget })
+        if (narrationPlan.length !== plan.length) {
+          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`)
+          plan.splice(0, plan.length, ...narrationPlan)
+        }
+      }
       if (plan.length === 0) throw new Error('This message has no playable narration or dialogue.')
       if (preferences.speakerAssignmentDebug) {
         appendSpeakerDebugLog('\nSynthesis plan')
@@ -4027,11 +5178,14 @@ export function setup(ctx: SpindleFrontendContext) {
           : 'off (every clip carries an explicit voice)'}.`,
       )
       const prepare = async (index: number): Promise<PreparedSegment> => {
+        const startedAt = Date.now()
+        let dispatchedAt: number | null = null
         try {
           appendSpeakerDebugLog(
             `Synthesis request [${index + 1}] started with voice=${JSON.stringify(plan[index].voice || '<connection default>')}.`,
           )
           const segment = await runSynthesisTask(() => {
+            dispatchedAt = Date.now()
             const text = plan[index].text
             const voice = plan[index].voice
             appendSpeakerDebugLog(
@@ -4061,12 +5215,14 @@ export function setup(ctx: SpindleFrontendContext) {
                 )
               }
             },
+              timing => appendSpeakerDebugLog(`Synthesis attempt [${index + 1}.${timing.attempt}]: recovery=${timing.recoveryMs}ms, voice-gate=${timing.voiceGateMs}ms, pacing=${timing.pacingMs}ms, response=${timing.responseMs}ms, body=${timing.bodyMs}ms, status=${timing.status}.`),
           )
         }, activePlayback === playback && !playback.playbackStopped)
           appendSpeakerDebugLog(
             `Synthesis request [${index + 1}] completed with voice=${JSON.stringify(plan[index].voice || '<connection default>')} `
               + `(${segment.data.byteLength} bytes, ${segment.mime}, fingerprint=${segment.fingerprint ?? '<none>'}).`,
           )
+          appendSpeakerDebugLog(`Synthesis timing [${index + 1}]: total=${Date.now() - startedAt}ms, queue=${dispatchedAt === null ? 'not-dispatched' : `${dispatchedAt - startedAt}ms`}, after-dispatch=${dispatchedAt === null ? 'unknown' : `${Date.now() - dispatchedAt}ms`} (includes pacing, network, provider and retries).`)
           return { ok: true, segment }
         } catch (error) {
           appendSpeakerDebugLog(
@@ -4089,6 +5245,14 @@ export function setup(ctx: SpindleFrontendContext) {
       }
       let synthesisCursor = 0
       let localSynthesisTasks = 0
+      const cancelUnscheduledSynthesis = () => {
+        const error = new DOMException('Playback stopped.', 'AbortError')
+        while (synthesisCursor < plan.length) {
+          preparedResolvers[synthesisCursor++]({ ok: false, error })
+        }
+      }
+      synthesisController.signal.addEventListener('abort', cancelUnscheduledSynthesis, { once: true })
+      if (synthesisController.signal.aborted) cancelUnscheduledSynthesis()
       const initialAdaptiveState = adaptiveGenerationConcurrency(
         adaptiveConcurrency,
         preferences.concurrentGenerations,
@@ -4117,7 +5281,7 @@ export function setup(ctx: SpindleFrontendContext) {
           + `bufferTarget=${preferences.playbackBufferSegments}, configuredMax=${preferences.concurrentGenerations}.`,
       )
       const scheduleSynthesis = () => {
-        while (localSynthesisTasks < adaptiveConcurrency && synthesisCursor < plan.length) {
+        while (!synthesisController.signal.aborted && localSynthesisTasks < adaptiveConcurrency && synthesisCursor < plan.length) {
           const index = synthesisCursor++
           localSynthesisTasks += 1
           void prepare(index).then(result => {
@@ -4125,7 +5289,7 @@ export function setup(ctx: SpindleFrontendContext) {
             preparedResolvers[index](result)
           }).finally(() => {
             localSynthesisTasks -= 1
-            if (!rateLimitedForRemainder) {
+            if (!synthesisController.signal.aborted && !rateLimitedForRemainder) {
               const nextState = adaptiveGenerationConcurrency(
                 adaptiveConcurrency,
                 preferences.concurrentGenerations,
@@ -4167,6 +5331,7 @@ export function setup(ctx: SpindleFrontendContext) {
       }
       scheduleSynthesis()
       void Promise.all(prepared).finally(() => {
+        synthesisController.signal.removeEventListener('abort', cancelUnscheduledSynthesis)
         adaptiveSynthesisLimits.delete(adaptiveLimitToken)
         drainSynthesisQueue()
       })
@@ -4223,6 +5388,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const decodedBuffer = result.segment.decodedBuffer!
           const voiceKey = plan[index].voice.trim().toLowerCase() || '__connection-default__'
           const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
+            * (plan[index].originalSpeech === undefined ? preferences.narratorVolume : preferences.characterVolume)
           return {
             ok: true,
             segment: { ...result.segment, decodedBuffer, normalizationGain },
@@ -4243,7 +5409,7 @@ export function setup(ctx: SpindleFrontendContext) {
         void Promise.all(processed).then(async (results) => {
           const failed = results.find((result): result is { ok: false; error: unknown } => !result.ok)
           if (failed) throw failed.error
-          const captured = results.filter(
+          const voiceCaptured = results.filter(
             (result): result is { ok: true; segment: SynthesizedVoiceSegment } => result.ok,
           ).map(result => ({
             data: result.segment.data.slice(0),
@@ -4251,6 +5417,17 @@ export function setup(ctx: SpindleFrontendContext) {
             decodedBuffer: result.segment.decodedBuffer,
             normalizationGain: result.segment.normalizationGain,
           }))
+          const selected = await eventSelection
+          if (!selected) throw new DOMException('Playback ended before the sound plan was frozen.', 'AbortError')
+          const voices = voiceCaptured.map((voice, index) => selected.voices.get(index) ?? voice)
+          let captured = interleaveSoundEvents<SynthesizedVoiceSegment>(voices, selected.events)
+          if (selected.continuous) {
+            if (!playback.playbackFinished || selected.origin === null) throw new DOMException('Continuous ambience recording was interrupted.', 'AbortError')
+            const origin = selected.origin
+            const tracks = selected.timeline.filter(track => track.endSeconds > track.startSeconds).map(track => ({ ...track, startSeconds: track.startSeconds - origin, endSeconds: track.endSeconds - origin }))
+            const channels = renderPlaybackTimeline(tracks, selected.end - origin, audioContext.sampleRate)
+            captured = [{ data: encodeConcatenatedWav([{ sampleRate: audioContext.sampleRate, channels }]), mime: 'audio/wav' }]
+          }
           const saved = await persistCapturedAudio(
             playbackChat.id,
             messageId,
@@ -4294,9 +5471,15 @@ export function setup(ctx: SpindleFrontendContext) {
                 audioId: savedAudioId,
                 swipeId: saved.swipe_id ?? message.swipe_id ?? 0,
                 savedAt: Date.now(),
+                soundCredits: [...usedSoundCredits.values()],
               })
             } catch (error) {
               console.warn('[Chat Voice] Saved audio retention cleanup failed.', error)
+              if (usedSoundCredits.size) {
+                const credits = [...usedSoundCredits.values()].map(credit => `“${credit.title}” by ${credit.creator} · https://freesound.org/s/${credit.soundId}/ · ${credit.license} · Modified: volume adjusted and mixed with other audio.`).join('\n')
+                console.error('[Chat Voice] Preserve these recording credits:', credits)
+                throw new Error('Audio was saved, but recording credits could not be confirmed. See the browser console for the credits before sharing.')
+              }
             }
           }
           playback.persistenceState = 'saved'
@@ -4346,9 +5529,191 @@ export function setup(ctx: SpindleFrontendContext) {
         `Buffering ${initialBufferSize} voice segment${initialBufferSize === 1 ? '' : 's'} before playback…`,
       )
       await Promise.all(processed.slice(0, initialBufferSize))
+      if (earlySoundPlan && eventPlanState === 'pending' && preferences.soundStartupWaitSeconds > 0) {
+        const waitStarted = Date.now()
+        setStatus('Waiting briefly for opening sound cues…')
+        const firstSuccessfulPlan = Promise.any([
+          ...[earlySoundPlan, openingSoundPlan, earlyAmbiencePlan].filter((item): item is NonNullable<typeof earlySoundPlan> => item !== null)
+            .map(pending => pending.then(response => { if (response.error || !response.result || !response.result.cues?.length) throw new Error('No opening sound cues available.'); return response })),
+          localOpeningReady.then(ready => { if (!ready) throw new Error('No local opening ambience.'); return null }),
+        ])
+          .catch(() => null)
+        await Promise.race([firstSuccessfulPlan, abortableDelay(preferences.soundStartupWaitSeconds * 1000, playback.controller.signal)])
+        appendSpeakerDebugLog(`Sound timing: optional startup wait=${Date.now() - waitStarted}ms (limit=${preferences.soundStartupWaitSeconds * 1000}ms).`)
+      }
+
+      eventSpans = (preferences.eventSounds || preferences.ambienceSounds) ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : []
+      eventSelectionStarted = true
+      type ActiveAmbience = { key: string; id: string; gain: GainNode; partial: boolean; nextFrame: number; sampleRate: number; sources: Array<{ source: AudioBufferSourceNode; track: PlaybackTimelineTrack }> }
+      const activeAmbience = new Map<string, ActiveAmbience>()
+      appendPartialAmbience = (id, channels, startFrame, sampleRate) => {
+        const current = [...activeAmbience.values()].find(item => item.id === id)
+        if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return false
+        const previous = current.sources[current.sources.length - 1].track
+        const schedule = progressiveWavChunkSchedule(current.nextFrame, startFrame, channels[0].length, sampleRate, previous.endSeconds, audioContext.currentTime)
+        if (!schedule) return false
+        const buffer = audioContext.createBuffer(channels.length, channels[0].length, sampleRate)
+        channels.forEach((channel, index) => buffer.copyToChannel(new Float32Array(channel), index))
+        const source = audioContext.createBufferSource()
+        source.buffer = buffer
+        source.connect(current.gain)
+        const track: PlaybackTimelineTrack = { channels: copyPlaybackChannels(channels), sampleRate, gain: previous.gain, startSeconds: schedule.start, endSeconds: schedule.end }
+        source.start(schedule.start)
+        current.sources.push({ source, track })
+        current.nextFrame = schedule.nextFrame
+        capturedTimeline.push(track)
+        if (schedule.gap) appendSpeakerDebugLog(`Sound timing: progressive ambience underrun=${Math.round(schedule.gap * 1000)}ms.`)
+        return true
+      }
+      finishPartialAmbience = (id, asset) => {
+        const current = [...activeAmbience.values()].find(item => item.id === id)
+        const buffer = asset.decodedBuffer
+        if (!current || current.id !== id || !current.partial || !buffer || playback.controller.signal.aborted) return
+        const prefix = current.sources[current.sources.length - 1].track
+        const consumed = current.nextFrame / current.sampleRate
+        const start = Math.max(audioContext.currentTime, prefix.endSeconds)
+        const offset = current.nextFrame >= buffer.length ? 0 : consumed
+        if (offset >= buffer.duration) return
+        const source = audioContext.createBufferSource()
+        source.buffer = buffer
+        source.loop = true
+        source.connect(current.gain)
+        const gap = Math.max(0, start - prefix.endSeconds)
+        const track: PlaybackTimelineTrack = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: prefix.gain, startSeconds: start, endSeconds: start, sourceOffsetSeconds: offset, loop: true }
+        capturedTimeline.push(track)
+        source.start(start, offset)
+        current.sources.push({ source, track })
+        current.partial = false
+        appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1000)}ms.`)
+      }
+      const capacitySkippedAmbience = new Set<string>()
+      const stopAmbienceLayer = (id: string, fade = false) => {
+        const current = activeAmbience.get(id)
+        if (!current) return
+        const { gain, sources, partial } = current
+        const last = sources[sources.length - 1]
+        const now = audioContext.currentTime
+        if (partial && now >= last.track.endSeconds) {
+          for (const item of sources) item.source.disconnect()
+          gain.disconnect(); activeAmbience.delete(id)
+          return
+        }
+        let fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0
+        if (partial) fadeSeconds = Math.min(fadeSeconds, Math.max(0, last.track.endSeconds - now))
+        // Avoid a fade crossing an independently captured source boundary.
+        if (sources.some(item => item.track.startSeconds > now && item.track.startSeconds < now + fadeSeconds)) fadeSeconds = 0
+        if (sources.some(item => !item.track.loop && item.track.startSeconds <= now && item.track.endSeconds > now && item.track.endSeconds < now + fadeSeconds)) fadeSeconds = 0
+        const end = now + fadeSeconds
+        let finishFade: (() => void) | undefined
+        let fadePromise: Promise<void> | undefined
+        for (const item of sources) item.track.endSeconds = item.track.loop ? Math.max(item.track.startSeconds, end) : Math.min(item.track.endSeconds, Math.max(item.track.startSeconds, end))
+        if (fadeSeconds) {
+          const audible = sources.find(item => item.track.startSeconds <= now && item.track.endSeconds > now)
+          if (audible) audible.track.fadeOutSeconds = fadeSeconds
+          gain.gain.cancelScheduledValues(now)
+          const first = sources[0].track
+          gain.gain.setValueAtTime(first.gain * preferences.volume * ambienceFadeInLevel(first.startSeconds, now, first.fadeInSeconds ?? 0), now)
+          gain.gain.linearRampToValueAtTime(0, end)
+          fadePromise = new Promise<void>(resolve => { finishFade = resolve })
+          pendingAmbienceFades.add(fadePromise)
+          const ended = fadePromise
+          last.source.onended = () => { last.source.disconnect(); gain.disconnect(); pendingAmbienceFades.delete(ended); finishFade?.() }
+        }
+        for (const item of sources) {
+          if (fadeSeconds && item !== last) item.source.onended = () => item.source.disconnect()
+          try { item.source.stop(end) } catch {
+            item.source.disconnect()
+            if (item === last && fadePromise) { pendingAmbienceFades.delete(fadePromise); finishFade?.(); gain.disconnect() }
+          }
+          if (!fadeSeconds) item.source.disconnect()
+        }
+        if (!fadeSeconds) gain.disconnect()
+        activeAmbience.delete(id)
+      }
+      stopContinuousAmbience = (fade = false) => { for (const id of [...activeAmbience.keys()]) stopAmbienceLayer(id, fade) }
+      const selectEventsAt = (boundary: number): SynthesizedVoiceSegment[] => {
+        if (fullCues !== null && mergedPlan === null) mergedPlan = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, planReceivedAfterBoundary)
+        if (mergedPlan !== null) eventCues = mergedPlan
+        lastReachedSoundBoundary = boundary
+        if (!eventCues.length) { stopContinuousAmbience(true); return [] }
+        const chosen: SynthesizedVoiceSegment[] = []
+        const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
+        const instructions = ambienceInstructionsAtBoundary(mapped, boundary)
+        const wanted = new Map(instructions.map(instruction => [instruction.assetId, instruction]))
+        for (const [id, current] of activeAmbience) {
+          if (wanted.get(id)?.key !== current.key) stopAmbienceLayer(id, true)
+        }
+        for (const instruction of instructions) {
+          if (activeAmbience.has(instruction.assetId)) continue
+          if (activeAmbience.size >= MAX_SCENE_AMBIENCE) {
+            if (!capacitySkippedAmbience.has(instruction.key)) {
+              capacitySkippedAmbience.add(instruction.key)
+              appendSpeakerDebugLog(`Sound effects: deferred additional ambience; the ${MAX_SCENE_AMBIENCE}-sound scene limit is reached.`)
+            }
+            continue
+          }
+          const asset = eventAssets.get(instruction.assetId)
+          if (ambienceStartIsRelevant(instruction.boundary, boundary) && asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === 'ambience') {
+            const buffer = asset.decodedBuffer
+            const source = audioContext.createBufferSource()
+            const gain = audioContext.createGain()
+            const start = audioContext.currentTime
+            const level = asset.normalizationGain ?? 1
+            const partial = partialAmbience.has(instruction.assetId)
+            source.buffer = buffer; source.loop = !partial
+            gain.gain.setValueAtTime(0, start)
+            gain.gain.linearRampToValueAtTime(level * preferences.volume, start + 0.25)
+            source.connect(gain); gain.connect(audioContext.destination)
+            const track: PlaybackTimelineTrack = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: level, startSeconds: start, endSeconds: partial ? start + buffer.duration : start, loop: !partial, fadeInSeconds: 0.25 }
+            timelineOrigin ??= start
+            capturedTimeline.push(track)
+            timelineUsed = true
+            source.start(start)
+            activeAmbience.set(instruction.assetId, { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial })
+            if (partial) for (const chunk of progressiveBacklog.take(instruction.assetId)) {
+              if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break
+            }
+            mixedAmbienceKeys.add(instruction.key)
+            if (boundary > instruction.boundary) appendSpeakerDebugLog(`Sound effects: late ambience ${JSON.stringify(soundAssetNames.get(instruction.assetId) ?? instruction.assetId)} started at boundary ${boundary}; cue was at boundary ${instruction.boundary}.`)
+            const credit = soundCreditAssets.get(instruction.assetId)
+            if (credit) usedSoundCredits.set(credit.soundId, credit)
+          }
+        }
+        for (const { cue } of mapped.filter(item => item.boundary === boundary && item.cue.kind === 'event')) {
+          const asset = cue.assetId ? eventAssets.get(cue.assetId) : undefined
+          if (!asset || !cue.assetId || soundAssetKinds.get(cue.assetId) !== cue.kind) continue
+          chosen.push(asset)
+          selectedEventCues.add(cue)
+          const credit = soundCreditAssets.get(cue.assetId)
+          if (credit) usedSoundCredits.set(credit.soundId, credit)
+        }
+        return chosen
+      }
+      if (preferences.eventSounds || preferences.ambienceSounds) appendSpeakerDebugLog(`Sound effects at first playback: planner=${eventPlanState}, opening-planner=${openingPlanState}, cues=${eventCues.length}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}; asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`)
+
+      let firstSoundStarted = false
+      let previousAudioEndedAt: number | null = null
+      const playbackStarted = (kind: string) => {
+        const now = Date.now()
+        if (!firstSoundStarted) { firstSoundStarted = true; appendSpeakerDebugLog(`Sound timing: first ${kind} audio scheduled ${now - playbackSetupFinishedAt}ms after playback setup.`) }
+        if (previousAudioEndedAt !== null) appendSpeakerDebugLog(`Sound timing: gap before ${kind}=${Math.max(0, now - previousAudioEndedAt)}ms (callback-to-scheduling estimate).`)
+      }
+      const playMeasured = async (segment: SynthesizedVoiceSegment, kind: string) => {
+        await playDecodedBuffer(playback, segment, preferences.volume, () => {
+          playbackStarted(kind)
+          const buffer = segment.decodedBuffer
+          if (!buffer) return
+          const start = audioContext.currentTime
+          timelineOrigin ??= start
+          capturedTimeline.push({ channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: segment.normalizationGain ?? 1, startSeconds: start, endSeconds: start + buffer.duration })
+        })
+        previousAudioEndedAt = Date.now()
+      }
 
       for (let index = 0; index < plan.length; index += 1) {
-        const current = await processed[index]
+        const events = selectEventsAt(index)
+        if (events.length) selectedEvents.set(index, events)
+        const current = await playBoundaryThenWaitForVoice(events, event => playMeasured(event, 'event'), processed[index])
         if (!current.ok) throw current.error
         playbackCursor = index + 1
         if (synthesisCursor < plan.length || localSynthesisTasks > 0) {
@@ -4377,7 +5742,40 @@ export function setup(ctx: SpindleFrontendContext) {
         )
         if (index === 0) appendSpeakerDebugLog(`Time from playback setup to first audio dispatch: ${Date.now() - playbackSetupFinishedAt}ms (includes speaker review, tag placement and buffering).`)
         setStatus(`Playing ${index + 1} of ${plan.length} voice segment${plan.length === 1 ? '' : 's'}…`)
-        await playDecodedBuffer(playback, current.segment, preferences.volume)
+        await playMeasured(current.segment, 'voice')
+      }
+      const lastEvents = selectEventsAt(plan.length)
+      if (lastEvents.length) selectedEvents.set(plan.length, lastEvents)
+      for (const event of lastEvents) await playMeasured(event, 'event')
+      stopContinuousAmbience(true)
+      if (pendingAmbienceFades.size) await new Promise<void>((resolve, reject) => {
+        const signal = playback.controller.signal
+        const abort = () => reject(new DOMException('Playback stopped.', 'AbortError'))
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted) { signal.removeEventListener('abort', abort); abort(); return }
+        void Promise.all([...pendingAmbienceFades]).then(() => { signal.removeEventListener('abort', abort); resolve() })
+      })
+      timelineEnd = audioContext.currentTime
+      if (preferences.eventSounds || preferences.ambienceSounds) {
+        const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length)
+        const aligned = mapped.length
+        appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`)
+        eventCues.forEach((cue, index) => {
+          const mappedIndex = mapped.findIndex(item => item.cue === cue)
+          const boundary = mappedIndex < 0 ? null : mapped[mappedIndex].boundary
+          const key = boundary === null ? '' : `${cue.offset}:${cue.position}:${cue.assetId ?? ''}`
+          const state = boundary === null ? 'unaligned'
+            : cue.kind === 'event' && selectedEventCues.has(cue) ? 'selected'
+            : cue.kind === 'ambience' && cue.action === 'play' && mixedAmbienceKeys.has(key) ? 'mixed'
+            : cue.action === 'stop' || cue.action === 'scene' ? (boundary <= lastReachedSoundBoundary ? `${cue.action} boundary reached` : 'boundary not reached')
+            : cue.kind === 'event' && boundary <= (cueArrivalBoundary.get(cue) ?? planReceivedAfterBoundary) ? 'plan arrived after boundary'
+            : boundary > lastReachedSoundBoundary ? 'boundary not reached'
+            : cue.kind === 'ambience' && !ambienceInstructionsAtBoundary(mapped, lastReachedSoundBoundary).some(item => item.key === key) ? 'superseded by stop, scene change, or earlier play'
+            : cue.kind === 'ambience' && eventAssets.has(cue.assetId ?? '') ? 'not mixed (capacity limit or no foreground clip)'
+            : cue.kind === 'event' && eventAssets.has(cue.assetId ?? '') ? 'not selected at boundary (asset may have arrived late)'
+            : `asset not ready (${soundLoadStatus.get(cue.assetId ?? '') ?? 'not requested'})`
+          appendSpeakerDebugLog(`Sound cue [${index + 1}]: kind=${cue.kind}, action=${cue.action}, origin=${automaticSoundIds.has(cue.assetId ?? '') ? 'automatic cache' : 'library'}, sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? '') ?? cue.assetId ?? '<none>')}, anchor-offset=${cue.offset}, anchor-length=${cue.anchor.length}, position=${cue.position}, boundary=${boundary ?? 'unaligned'}, adjustment=${mappedIndex < 0 ? 'none' : mapped[mappedIndex].adjustment ?? 'none'}, outcome=${state}.`)
+        })
       }
       adaptiveSynthesisLimits.delete(adaptiveLimitToken)
       drainSynthesisQueue()
@@ -4399,6 +5797,11 @@ export function setup(ctx: SpindleFrontendContext) {
         setStatus(error instanceof Error ? error.message : 'Custom voice playback failed.', 'error')
       }
     } finally {
+      stopContinuousAmbience()
+      soundWorkClosed = true
+      progressiveBacklog.clear()
+      soundLoadQueue.cancel()
+      resolveEventSelection(eventSelectionStarted ? selectedAudio : null)
       playback.finishAudible()
       if (activePlayback === playback) {
         activePlayback = null
@@ -4623,6 +6026,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   async function previewVoice(voiceId: string, voiceLabel: string): Promise<void> {
+    stopSoundPreview()
     const connectionId = connectionPicker.getValue() || lumiverseConnectionId
     if (!connectionId) {
       setStatus('Choose a TTS connection to preview a voice.', 'error')
@@ -5738,6 +7142,21 @@ export function setup(ctx: SpindleFrontendContext) {
         refreshDecisionStatus(),
       ])
       connections = loadedConnections
+      if (!savingEventSounds) eventSoundsToggle.checked = preferences.eventSounds
+      if (!savingAmbienceSounds) ambienceSoundsToggle.checked = preferences.ambienceSounds
+      if (!savingMissingSounds) missingSoundsToggle.checked = preferences.suggestMissingSounds
+      if (!savingAutoSoundLookup) autoSoundLookupToggle.checked = preferences.autoSoundLookup
+      if (!savingSoundStartupWait) soundStartupWaitInput.value = String(preferences.soundStartupWaitSeconds)
+      if (!savingSoundVolumes) {
+        eventSoundVolume = preferences.eventSoundVolume
+        ambienceSoundVolume = preferences.ambienceSoundVolume
+        narratorVolume = preferences.narratorVolume
+        characterVolume = preferences.characterVolume
+        updateSoundVolumeControl(eventSoundVolumeControl, 'Event volume', eventSoundVolume)
+        updateSoundVolumeControl(ambienceSoundVolumeControl, 'Ambience volume', ambienceSoundVolume)
+        updateSoundVolumeControl(narratorVolumeControl, 'Narrator volume', narratorVolume)
+        updateSoundVolumeControl(characterVolumeControl, 'Character voices volume', characterVolume)
+      }
       llmConnections = loadedLlmConnections
       if (!favoritesSaving && !editingFavoriteVoiceId) {
         favoriteVoices = preferences.favoriteVoices
@@ -6216,6 +7635,17 @@ export function setup(ctx: SpindleFrontendContext) {
       | CommunityResultsPayload
       | CommunitySnapshotPayload
       | AutoCastPayload
+      | SoundLibraryPayload
+    if (payload.type === 'chat_voice_sound_library') {
+      const pending = pendingSoundLibrary.get(payload.requestId)
+      if (!pending) return
+      if (payload.plannerProgress) { pending.onProgress?.(payload.plannerProgress); return }
+      clearTimeout(pending.timer)
+      pendingSoundLibrary.delete(payload.requestId)
+      if (payload.error) pending.reject(new Error(payload.error))
+      else pending.resolve(payload)
+      return
+    }
     if (payload.type === 'chat_voice_community_results') {
       const pending = pendingCommunityRequests.get(payload.requestId)
       if (!pending) return
@@ -6489,7 +7919,11 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     // The generation event does not carry a swipe ID. Capture the saved
     // message immediately, before the delay or another playback can queue it.
-    const snapshot = requestPlaybackMessage(event.chatId, event.messageId).then(autoplaySwipeSnapshot).catch(error => {
+    const snapshot = waitForAutoplayMessage(
+      () => requestPlaybackMessage(event.chatId, event.messageId),
+      message => !message.is_user && !!message.content.trim(),
+      requestSignal,
+    ).then(message => message ? autoplaySwipeSnapshot(message) : null).catch(error => {
       if (!requestSignal.aborted) appendSpeakerDebugLog(`Autoplay skipped: could not snapshot message ${event.messageId}: ${error instanceof Error ? error.message : String(error)}`)
       return null
     })
@@ -6528,6 +7962,11 @@ export function setup(ctx: SpindleFrontendContext) {
   refreshLocalState()
 
   return () => {
+    soundLibraryDisposed = true
+    soundPreviewCache.clear()
+    stopSoundPreview()
+    for (const pending of pendingSoundLibrary.values()) { clearTimeout(pending.timer); pending.reject(new Error('Chat Voice was closed.')) }
+    pendingSoundLibrary.clear()
     autoPlaybackDisposed = true
     autoPlaybackRequests.cancelAll()
     playbackStartup.cancel()
