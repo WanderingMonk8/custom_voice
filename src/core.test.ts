@@ -19,6 +19,7 @@ import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
 import { isTtsRateLimited } from './tts-rate-limit'
+import { favoriteGenderOptions } from './favorite-gender'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -74,6 +75,15 @@ test('recognizes wrapped provider rate limits without retrying unrelated gateway
   assert.equal(isTtsRateLimited(503, 'upstream returned too many requests'), true)
   assert.equal(isTtsRateLimited(502, '{"error":"OpenRouter server is unavailable"}'), false)
   assert.equal(isTtsRateLimited(400, 'OpenRouter returned 429'), false)
+})
+
+test('favorite gender editor offers only male and female while preserving unknown legacy state', () => {
+  for (const gender of ['male', 'female', 'unknown'] as const) {
+    const options = favoriteGenderOptions(gender)
+    assert.deepEqual(options.filter(option => !option.disabled).map(option => option.value), ['female', 'male'])
+    assert.equal(options.some(option => option.value === 'unspecified'), false)
+    assert.equal(options.some(option => option.value === '' && option.disabled), gender === 'unknown')
+  }
 })
 
 class FakeSoundStorage implements SoundUserStorage {

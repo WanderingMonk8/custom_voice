@@ -9,6 +9,7 @@ import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
 import { isTtsRateLimited } from './tts-rate-limit'
+import { favoriteGenderOptions } from './favorite-gender'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -1706,6 +1707,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const option = document.createElement('option')
     option.value = value
     option.textContent = label
+    option.disabled = value === ''
     favoriteGender.appendChild(option)
   }
   const favoriteDescription = document.createElement('input')
@@ -1822,7 +1824,7 @@ export function setup(ctx: SpindleFrontendContext) {
   const favoriteFilter = document.createElement('select')
   favoriteFilter.className = 'chat-voice-favorite-select'
   favoriteFilter.setAttribute('aria-label', 'Filter favorite voices')
-  for (const [value, label] of [['unspecified', 'Unspecified (all voices)'], ['male', 'Male'], ['female', 'Female']]) {
+  for (const [value, label] of [['unspecified', 'All voices'], ['male', 'Male'], ['female', 'Female']]) {
     const option = document.createElement('option')
     option.value = value
     option.textContent = label
@@ -6292,31 +6294,22 @@ export function setup(ctx: SpindleFrontendContext) {
         return select
       }
       const genderSelect = makeBasic('Gender', `Gender for ${voice.name || voice.id}`)
-      for (const [value, text] of [['unspecified', 'Unspecified'], ['female', 'Female'], ['male', 'Male']]) {
+      const currentGender = voiceGender(voice)
+      for (const { value, label, disabled } of favoriteGenderOptions(currentGender)) {
         const option = document.createElement('option')
         option.value = value
-        option.textContent = text
+        option.textContent = label
+        option.disabled = disabled === true
         genderSelect.appendChild(option)
       }
-      // A free-form legacy category that is not a bare gender word still
-      // wins the displayed value until the user picks a new gender.
-      if (voice.category && !['unspecified', 'male', 'female'].includes(voice.category)) {
-        const option = document.createElement('option')
-        option.value = voice.category
-        option.textContent = voice.category
-        genderSelect.appendChild(option)
-      }
-      genderSelect.value = voiceGender(voice) === 'unknown' ? (voice.category || 'unspecified') : voiceGender(voice)
+      genderSelect.value = currentGender === 'unknown' ? '' : currentGender
       genderSelect.addEventListener('change', () => {
         const next = genderSelect.value
+        if (next !== 'male' && next !== 'female') return
         genderSelect.disabled = true
         void patchVoice(item => {
           const cleared = withoutTags(item, GENDER_TAGS)
-          if (next === 'male' || next === 'female') {
-            return { ...cleared, gender: next, category: next, tags: [...new Set([...(cleared.tags ?? []), next])] }
-          }
-          const legacy = ['male', 'female', 'unspecified'].includes(item.category)
-          return { ...cleared, gender: undefined, category: legacy ? 'unspecified' : (item.category || 'unspecified') }
+          return { ...cleared, gender: next, category: next, tags: [...new Set([...(cleared.tags ?? []), next])] }
         }).then(saved => { if (!saved) genderSelect.disabled = false })
       })
       const ageSelect = makeBasic('Age', `Age for ${voice.name || voice.id}`)

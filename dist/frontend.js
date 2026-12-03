@@ -2947,6 +2947,15 @@ function isTtsRateLimited(status, body) {
   return /\b(?:openrouter|upstream|provider)\b[^\r\n]{0,300}\b(?:429|too many requests)\b/iu.test(body) || /\b(?:openrouter|upstream|provider)\b[^\r\n]{0,300}\brate limit exceeded\b/iu.test(body);
 }
 
+// src/favorite-gender.ts
+function favoriteGenderOptions(gender) {
+  return [
+    ...gender === "unknown" ? [{ value: "", label: "Choose gender", disabled: true }] : [],
+    { value: "female", label: "Female" },
+    { value: "male", label: "Male" }
+  ];
+}
+
 // src/explicit-speaker-tags.ts
 var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
@@ -4704,6 +4713,7 @@ function setup(ctx) {
     const option = document.createElement("option");
     option.value = value;
     option.textContent = label;
+    option.disabled = value === "";
     favoriteGender.appendChild(option);
   }
   const favoriteDescription = document.createElement("input");
@@ -4820,7 +4830,7 @@ function setup(ctx) {
   const favoriteFilter = document.createElement("select");
   favoriteFilter.className = "chat-voice-favorite-select";
   favoriteFilter.setAttribute("aria-label", "Filter favorite voices");
-  for (const [value, label] of [["unspecified", "Unspecified (all voices)"], ["male", "Male"], ["female", "Female"]]) {
+  for (const [value, label] of [["unspecified", "All voices"], ["male", "Male"], ["female", "Female"]]) {
     const option = document.createElement("option");
     option.value = value;
     option.textContent = label;
@@ -9324,29 +9334,22 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         return select;
       };
       const genderSelect = makeBasic("Gender", `Gender for ${voice.name || voice.id}`);
-      for (const [value, text] of [["unspecified", "Unspecified"], ["female", "Female"], ["male", "Male"]]) {
+      const currentGender = voiceGender(voice);
+      for (const { value, label, disabled } of favoriteGenderOptions(currentGender)) {
         const option = document.createElement("option");
         option.value = value;
-        option.textContent = text;
+        option.textContent = label;
+        option.disabled = disabled === true;
         genderSelect.appendChild(option);
       }
-      if (voice.category && !["unspecified", "male", "female"].includes(voice.category)) {
-        const option = document.createElement("option");
-        option.value = voice.category;
-        option.textContent = voice.category;
-        genderSelect.appendChild(option);
-      }
-      genderSelect.value = voiceGender(voice) === "unknown" ? voice.category || "unspecified" : voiceGender(voice);
+      genderSelect.value = currentGender === "unknown" ? "" : currentGender;
       genderSelect.addEventListener("change", () => {
         const next = genderSelect.value;
+        if (next !== "male" && next !== "female") return;
         genderSelect.disabled = true;
         void patchVoice((item) => {
           const cleared = withoutTags(item, GENDER_TAGS);
-          if (next === "male" || next === "female") {
-            return { ...cleared, gender: next, category: next, tags: [.../* @__PURE__ */ new Set([...cleared.tags ?? [], next])] };
-          }
-          const legacy = ["male", "female", "unspecified"].includes(item.category);
-          return { ...cleared, gender: void 0, category: legacy ? "unspecified" : item.category || "unspecified" };
+          return { ...cleared, gender: next, category: next, tags: [.../* @__PURE__ */ new Set([...cleared.tags ?? [], next])] };
         }).then((saved) => {
           if (!saved) genderSelect.disabled = false;
         });
