@@ -2656,247 +2656,6 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
   );
 }
 
-// src/explicit-speaker-tags.ts
-var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
-function explicitSpeakerTagRules(settings) {
-  const rules = [];
-  for (const entry of settings.split(",")) {
-    const match = entry.trim().match(/^<\s*([a-z][\w:.-]*)\b[^>]*>[\s\S]*:\s*([a-z][\w:.-]*)\s*$/iu);
-    if (match && !rules.some((rule) => rule.tag === match[1].toLowerCase())) rules.push({ tag: match[1].toLowerCase(), attribute: match[2].toLowerCase() });
-  }
-  return rules;
-}
-function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers) {
-  const rules = explicitSpeakerTagRules(settings);
-  if (!rules.some((rule) => rule.tag === "lumia_ooc")) rules.push({ tag: "lumia_ooc", attribute: "name" });
-  const raw = stripSkippedTrackerBlocks(content, skipped);
-  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const ranges = [];
-  for (const { tag, attribute } of rules) {
-    const pattern = new RegExp(`<${escape(tag)}\\b([^>]*)>([\\s\\S]*?)<\\s*\\/?\\s*${escape(tag)}\\s*>`, "giu");
-    for (const match of raw.matchAll(pattern)) {
-      const named = match[1].match(new RegExp(`(?:^|\\s)${escape(attribute)}\\s*=\\s*(["'])(.*?)\\1`, "iu"));
-      const name = named?.[2]?.trim();
-      if (!name && tag !== "lumia_ooc" || name && (name.length > 64 || /[<>]/u.test(name)) || !match[2].trim()) continue;
-      const bodyStart = match.index + match[0].indexOf(">") + 1;
-      const start = preparePlaybackContent(raw.slice(0, bodyStart)).length;
-      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length;
-      const matches = name ? speakers.filter((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : [];
-      ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) });
-    }
-  }
-  if (!ranges.length) return segments;
-  ranges.sort((a, b) => a.start - b.start);
-  if (ranges.some((range, index) => index > 0 && range.start < ranges[index - 1].end)) throw new Error("Overlapping explicit speaker tags cannot be safely assigned.");
-  const source = preparePlaybackContent(raw);
-  const output = [];
-  let cursor = 0;
-  const mapped = /* @__PURE__ */ new Set();
-  for (const segment of segments) {
-    const pattern = new RegExp(segment.text.split(/\s+/u).filter(Boolean).map(escape).join("\\s+"), "u");
-    const found = pattern.exec(source.slice(cursor));
-    if (!found || !found[0]) throw new Error("Could not safely align explicit speaker tags with playback text.");
-    const start = cursor + found.index;
-    const end = start + found[0].length;
-    cursor = end;
-    const overlapping = ranges.filter((range) => range.start < end && range.end > start);
-    if (!overlapping.length) {
-      output.push(segment);
-      continue;
-    }
-    const edges = [.../* @__PURE__ */ new Set([start, end, ...overlapping.flatMap((range) => [Math.max(start, range.start), Math.min(end, range.end)])])].sort((a, b) => a - b);
-    for (let i = 0; i < edges.length - 1; i++) {
-      const text = source.slice(edges[i], edges[i + 1]).trim();
-      if (!text) continue;
-      const range = overlapping.find((item) => item.start <= edges[i] && item.end >= edges[i + 1]);
-      if (range) mapped.add(range);
-      output.push({ text, speakerId: range?.id ?? segment.speakerId, debugPath: range ? ["segment-type:speech", `resolution:explicit-name-tag (${range.id})`] : segment.debugPath });
-    }
-  }
-  if (mapped.size !== ranges.length) throw new Error("An explicit speaker tag could not be aligned to playback.");
-  return output;
-}
-
-// src/progressive-wav.ts
-function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRate, previousEnd, readyAt) {
-  if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame || frames <= 0 || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null;
-  const start = Math.max(previousEnd, readyAt);
-  return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) };
-}
-var ProgressiveWavBacklog = class {
-  constructor(maxBytes = 8 * 1024 * 1024) {
-    this.maxBytes = maxBytes;
-  }
-  chunks = /* @__PURE__ */ new Map();
-  blocked = /* @__PURE__ */ new Set();
-  bytes = 0;
-  add(id, chunk) {
-    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length || chunk.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length) || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate) || chunk.sampleRate < 8e3 || chunk.sampleRate > 192e3) return false;
-    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0);
-    if (this.bytes + size > this.maxBytes) {
-      this.blocked.add(id);
-      return false;
-    }
-    const entries = this.chunks.get(id) ?? [];
-    const prior = entries[entries.length - 1];
-    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
-      this.blocked.add(id);
-      return false;
-    }
-    entries.push(chunk);
-    this.chunks.set(id, entries);
-    this.bytes += size;
-    return true;
-  }
-  take(id) {
-    const entries = this.chunks.get(id) ?? [];
-    this.chunks.delete(id);
-    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength;
-    return entries;
-  }
-  clear() {
-    this.chunks.clear();
-    this.blocked.clear();
-    this.bytes = 0;
-  }
-};
-function inspectProgressiveWav(bytes) {
-  if (bytes.length < 12) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const id = (offset2) => String.fromCharCode(...bytes.subarray(offset2, offset2 + 4));
-  if (id(0) !== "RIFF" || id(8) !== "WAVE") throw new Error("Not a RIFF WAV file.");
-  const fileBytes = view.getUint32(4, true) + 8;
-  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error("Invalid WAV length.");
-  let format = null;
-  let offset = 12;
-  while (offset + 8 <= bytes.length) {
-    const name = id(offset);
-    const size = view.getUint32(offset + 4, true);
-    const start = offset + 8;
-    const end = start + size;
-    if (end > fileBytes) throw new Error("WAV chunk exceeds file length.");
-    if (name === "data") {
-      if (!format || !size || size % format.blockAlign) throw new Error("Invalid WAV data.");
-      if (size / format.blockAlign / format.sampleRate > 180) throw new Error("WAV exceeds duration limit.");
-      return { ...format, dataOffset: start, dataBytes: size };
-    }
-    if (end + size % 2 > bytes.length) return null;
-    if (name === "fmt ") {
-      if (size < 16) throw new Error("Invalid WAV format.");
-      const encoding = view.getUint16(start, true);
-      const channels = view.getUint16(start + 2, true);
-      const sampleRate = view.getUint32(start + 4, true);
-      const blockAlign = view.getUint16(start + 12, true);
-      const bits = view.getUint16(start + 14, true);
-      if (encoding !== 1 && encoding !== 3 || channels !== 1 && channels !== 2 || sampleRate < 8e3 || sampleRate > 192e3 || ![16, 24, 32].includes(bits) || encoding === 3 && bits !== 32 || blockAlign !== channels * bits / 8) throw new Error("Unsupported WAV format.");
-      format = { channels, sampleRate, bitsPerSample: bits, floatingPoint: encoding === 3, blockAlign };
-    }
-    offset = end + size % 2;
-  }
-  if (offset + 8 > fileBytes) throw new Error("WAV data chunk is missing.");
-  return null;
-}
-function decodeProgressiveWavFrames(bytes, format) {
-  if (!bytes.length || bytes.length % format.blockAlign) throw new Error("Incomplete WAV frame.");
-  const frames = bytes.length / format.blockAlign;
-  const result = Array.from({ length: format.channels }, () => new Float32Array(frames));
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = format.bitsPerSample / 8;
-  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
-    const at = frame * format.blockAlign + channel * width;
-    let value;
-    if (format.floatingPoint) value = view.getFloat32(at, true);
-    else if (width === 2) value = view.getInt16(at, true) / 32768;
-    else if (width === 3) value = (view.getUint8(at) | view.getUint8(at + 1) << 8 | view.getInt8(at + 2) << 16) / 8388608;
-    else value = view.getInt32(at, true) / 2147483648;
-    if (!Number.isFinite(value)) throw new Error("Invalid WAV sample.");
-    result[channel][frame] = Math.max(-1, Math.min(1, value));
-  }
-  return result;
-}
-var ProgressiveWavDecoder = class {
-  constructor(totalBytes, onFormat, onFrames) {
-    this.totalBytes = totalBytes;
-    this.onFormat = onFormat;
-    this.onFrames = onFrames;
-  }
-  format = null;
-  decodedBytes = 0;
-  receivedBytes = 0;
-  push(prefix) {
-    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error("Invalid progressive WAV prefix.");
-    this.receivedBytes = prefix.length;
-    if (!this.format) {
-      const format2 = inspectProgressiveWav(prefix);
-      if (!format2) return;
-      if (format2.dataOffset + format2.dataBytes > this.totalBytes) throw new Error("Truncated WAV data.");
-      this.onFormat(format2);
-      this.format = format2;
-    }
-    const format = this.format;
-    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset));
-    const aligned = available - available % format.blockAlign;
-    if (aligned > this.decodedBytes) {
-      const start = format.dataOffset + this.decodedBytes;
-      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format);
-      this.onFrames(channels, this.decodedBytes / format.blockAlign);
-      this.decodedBytes = aligned;
-    }
-  }
-  finish() {
-    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
-      throw new Error("Incomplete progressive WAV download.");
-    }
-  }
-};
-
-// src/sound-library-tabs.ts
-function selectSoundLibraryTab(panels, buttons, index, focus = false) {
-  if (!Number.isInteger(index) || index < 0 || index >= panels.length || panels.length !== buttons.length) return;
-  for (let n = 0; n < panels.length; n++) {
-    const selected = n === index;
-    panels[n].hidden = !selected;
-    buttons[n].setAttribute("aria-selected", String(selected));
-    buttons[n].tabIndex = selected ? 0 : -1;
-  }
-  if (focus) buttons[index].focus();
-}
-
-// src/sound-cache-clear.ts
-async function clearAutomaticSoundCache(ids, remove) {
-  let removed = 0;
-  let failed = 0;
-  for (const id of new Set(ids)) {
-    try {
-      await remove(id);
-      removed++;
-    } catch {
-      failed++;
-    }
-  }
-  return { removed, failed };
-}
-
-// src/sound-plan-diagnostics.ts
-var SOUND_PLANNER_TIMEOUT_MS = 6e4;
-var SOUND_LIBRARY_TIMEOUT_MS = 3e4;
-function soundRequestTimeoutMs(type) {
-  return type === "chat_voice_sound_scene_plan" ? SOUND_PLANNER_TIMEOUT_MS : SOUND_LIBRARY_TIMEOUT_MS;
-}
-function automaticSoundErrorCategory(error) {
-  if (!(error instanceof Error)) return "unknown failure";
-  if (error.name === "AbortError") return "aborted or download timed out";
-  if (error.name === "TypeError") return "network or browser restriction";
-  const message = error.message;
-  if (message.startsWith("Save a Freesound API key")) return "missing Freesound API key";
-  if (message.startsWith("Freesound rejected")) return "Freesound authentication or access";
-  if (message.startsWith("Freesound rate limit")) return "Freesound rate limit";
-  if (/timed out/iu.test(message)) return "timeout";
-  if (message.startsWith("The preview exceeds")) return "preview too large";
-  if (message.startsWith("Sound library is full")) return "cache full";
-  return "operation failed";
-}
-
 // src/sound-scene.ts
 function soundAlignmentText(segment) {
   if (segment.originalSpeech === void 0) return stripTtsTags(segment.text);
@@ -3141,6 +2900,263 @@ function mapSoundCueBoundaries(cues, segments, messageLength) {
     });
   }
   return mapped;
+}
+
+// src/late-tag-placement.ts
+function applyLateTagPlacement(plan, id, text, dispatched) {
+  const indexes = plan.flatMap((entry, index2) => entry.tagId === id ? [index2] : []);
+  if (indexes.length !== 1) return "missing-or-split";
+  const index = indexes[0];
+  if (dispatched.has(index)) return "dispatched";
+  const current = plan[index];
+  if (/<(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/u.test(current.text)) return "authored-scope";
+  const candidate = { ...current, text };
+  if (splitLargeVoicePlanSegments([candidate]).length !== 1) return "would-split";
+  const alignment = (entry) => soundAlignmentText(entry).replace(/\s+/gu, " ").trim();
+  if (alignment(current) !== alignment(candidate)) return "changed-text";
+  plan[index] = candidate;
+  return "applied";
+}
+
+// src/explicit-speaker-tags.ts
+var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
+function explicitSpeakerTagRules(settings) {
+  const rules = [];
+  for (const entry of settings.split(",")) {
+    const match = entry.trim().match(/^<\s*([a-z][\w:.-]*)\b[^>]*>[\s\S]*:\s*([a-z][\w:.-]*)\s*$/iu);
+    if (match && !rules.some((rule) => rule.tag === match[1].toLowerCase())) rules.push({ tag: match[1].toLowerCase(), attribute: match[2].toLowerCase() });
+  }
+  return rules;
+}
+function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers) {
+  const rules = explicitSpeakerTagRules(settings);
+  if (!rules.some((rule) => rule.tag === "lumia_ooc")) rules.push({ tag: "lumia_ooc", attribute: "name" });
+  const raw = stripSkippedTrackerBlocks(content, skipped);
+  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const ranges = [];
+  for (const { tag, attribute } of rules) {
+    const pattern = new RegExp(`<${escape(tag)}\\b([^>]*)>([\\s\\S]*?)<\\s*\\/?\\s*${escape(tag)}\\s*>`, "giu");
+    for (const match of raw.matchAll(pattern)) {
+      const named = match[1].match(new RegExp(`(?:^|\\s)${escape(attribute)}\\s*=\\s*(["'])(.*?)\\1`, "iu"));
+      const name = named?.[2]?.trim();
+      if (!name && tag !== "lumia_ooc" || name && (name.length > 64 || /[<>]/u.test(name)) || !match[2].trim()) continue;
+      const bodyStart = match.index + match[0].indexOf(">") + 1;
+      const start = preparePlaybackContent(raw.slice(0, bodyStart)).length;
+      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length;
+      const matches = name ? speakers.filter((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : [];
+      ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) });
+    }
+  }
+  if (!ranges.length) return segments;
+  ranges.sort((a, b) => a.start - b.start);
+  if (ranges.some((range, index) => index > 0 && range.start < ranges[index - 1].end)) throw new Error("Overlapping explicit speaker tags cannot be safely assigned.");
+  const source = preparePlaybackContent(raw);
+  const output = [];
+  let cursor = 0;
+  const mapped = /* @__PURE__ */ new Set();
+  for (const segment of segments) {
+    const pattern = new RegExp(segment.text.split(/\s+/u).filter(Boolean).map(escape).join("\\s+"), "u");
+    const found = pattern.exec(source.slice(cursor));
+    if (!found || !found[0]) throw new Error("Could not safely align explicit speaker tags with playback text.");
+    const start = cursor + found.index;
+    const end = start + found[0].length;
+    cursor = end;
+    const overlapping = ranges.filter((range) => range.start < end && range.end > start);
+    if (!overlapping.length) {
+      output.push(segment);
+      continue;
+    }
+    const edges = [.../* @__PURE__ */ new Set([start, end, ...overlapping.flatMap((range) => [Math.max(start, range.start), Math.min(end, range.end)])])].sort((a, b) => a - b);
+    for (let i = 0; i < edges.length - 1; i++) {
+      const text = source.slice(edges[i], edges[i + 1]).trim();
+      if (!text) continue;
+      const range = overlapping.find((item) => item.start <= edges[i] && item.end >= edges[i + 1]);
+      if (range) mapped.add(range);
+      output.push({ text, speakerId: range?.id ?? segment.speakerId, debugPath: range ? ["segment-type:speech", `resolution:explicit-name-tag (${range.id})`] : segment.debugPath });
+    }
+  }
+  if (mapped.size !== ranges.length) throw new Error("An explicit speaker tag could not be aligned to playback.");
+  return output;
+}
+
+// src/progressive-wav.ts
+function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRate, previousEnd, readyAt) {
+  if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame || frames <= 0 || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null;
+  const start = Math.max(previousEnd, readyAt);
+  return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) };
+}
+var ProgressiveWavBacklog = class {
+  constructor(maxBytes = 8 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+  }
+  chunks = /* @__PURE__ */ new Map();
+  blocked = /* @__PURE__ */ new Set();
+  bytes = 0;
+  add(id, chunk) {
+    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length || chunk.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length) || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate) || chunk.sampleRate < 8e3 || chunk.sampleRate > 192e3) return false;
+    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0);
+    if (this.bytes + size > this.maxBytes) {
+      this.blocked.add(id);
+      return false;
+    }
+    const entries = this.chunks.get(id) ?? [];
+    const prior = entries[entries.length - 1];
+    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
+      this.blocked.add(id);
+      return false;
+    }
+    entries.push(chunk);
+    this.chunks.set(id, entries);
+    this.bytes += size;
+    return true;
+  }
+  take(id) {
+    const entries = this.chunks.get(id) ?? [];
+    this.chunks.delete(id);
+    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength;
+    return entries;
+  }
+  clear() {
+    this.chunks.clear();
+    this.blocked.clear();
+    this.bytes = 0;
+  }
+};
+function inspectProgressiveWav(bytes) {
+  if (bytes.length < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const id = (offset2) => String.fromCharCode(...bytes.subarray(offset2, offset2 + 4));
+  if (id(0) !== "RIFF" || id(8) !== "WAVE") throw new Error("Not a RIFF WAV file.");
+  const fileBytes = view.getUint32(4, true) + 8;
+  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error("Invalid WAV length.");
+  let format = null;
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const name = id(offset);
+    const size = view.getUint32(offset + 4, true);
+    const start = offset + 8;
+    const end = start + size;
+    if (end > fileBytes) throw new Error("WAV chunk exceeds file length.");
+    if (name === "data") {
+      if (!format || !size || size % format.blockAlign) throw new Error("Invalid WAV data.");
+      if (size / format.blockAlign / format.sampleRate > 180) throw new Error("WAV exceeds duration limit.");
+      return { ...format, dataOffset: start, dataBytes: size };
+    }
+    if (end + size % 2 > bytes.length) return null;
+    if (name === "fmt ") {
+      if (size < 16) throw new Error("Invalid WAV format.");
+      const encoding = view.getUint16(start, true);
+      const channels = view.getUint16(start + 2, true);
+      const sampleRate = view.getUint32(start + 4, true);
+      const blockAlign = view.getUint16(start + 12, true);
+      const bits = view.getUint16(start + 14, true);
+      if (encoding !== 1 && encoding !== 3 || channels !== 1 && channels !== 2 || sampleRate < 8e3 || sampleRate > 192e3 || ![16, 24, 32].includes(bits) || encoding === 3 && bits !== 32 || blockAlign !== channels * bits / 8) throw new Error("Unsupported WAV format.");
+      format = { channels, sampleRate, bitsPerSample: bits, floatingPoint: encoding === 3, blockAlign };
+    }
+    offset = end + size % 2;
+  }
+  if (offset + 8 > fileBytes) throw new Error("WAV data chunk is missing.");
+  return null;
+}
+function decodeProgressiveWavFrames(bytes, format) {
+  if (!bytes.length || bytes.length % format.blockAlign) throw new Error("Incomplete WAV frame.");
+  const frames = bytes.length / format.blockAlign;
+  const result = Array.from({ length: format.channels }, () => new Float32Array(frames));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = format.bitsPerSample / 8;
+  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
+    const at = frame * format.blockAlign + channel * width;
+    let value;
+    if (format.floatingPoint) value = view.getFloat32(at, true);
+    else if (width === 2) value = view.getInt16(at, true) / 32768;
+    else if (width === 3) value = (view.getUint8(at) | view.getUint8(at + 1) << 8 | view.getInt8(at + 2) << 16) / 8388608;
+    else value = view.getInt32(at, true) / 2147483648;
+    if (!Number.isFinite(value)) throw new Error("Invalid WAV sample.");
+    result[channel][frame] = Math.max(-1, Math.min(1, value));
+  }
+  return result;
+}
+var ProgressiveWavDecoder = class {
+  constructor(totalBytes, onFormat, onFrames) {
+    this.totalBytes = totalBytes;
+    this.onFormat = onFormat;
+    this.onFrames = onFrames;
+  }
+  format = null;
+  decodedBytes = 0;
+  receivedBytes = 0;
+  push(prefix) {
+    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error("Invalid progressive WAV prefix.");
+    this.receivedBytes = prefix.length;
+    if (!this.format) {
+      const format2 = inspectProgressiveWav(prefix);
+      if (!format2) return;
+      if (format2.dataOffset + format2.dataBytes > this.totalBytes) throw new Error("Truncated WAV data.");
+      this.onFormat(format2);
+      this.format = format2;
+    }
+    const format = this.format;
+    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset));
+    const aligned = available - available % format.blockAlign;
+    if (aligned > this.decodedBytes) {
+      const start = format.dataOffset + this.decodedBytes;
+      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format);
+      this.onFrames(channels, this.decodedBytes / format.blockAlign);
+      this.decodedBytes = aligned;
+    }
+  }
+  finish() {
+    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
+      throw new Error("Incomplete progressive WAV download.");
+    }
+  }
+};
+
+// src/sound-library-tabs.ts
+function selectSoundLibraryTab(panels, buttons, index, focus = false) {
+  if (!Number.isInteger(index) || index < 0 || index >= panels.length || panels.length !== buttons.length) return;
+  for (let n = 0; n < panels.length; n++) {
+    const selected = n === index;
+    panels[n].hidden = !selected;
+    buttons[n].setAttribute("aria-selected", String(selected));
+    buttons[n].tabIndex = selected ? 0 : -1;
+  }
+  if (focus) buttons[index].focus();
+}
+
+// src/sound-cache-clear.ts
+async function clearAutomaticSoundCache(ids, remove) {
+  let removed = 0;
+  let failed = 0;
+  for (const id of new Set(ids)) {
+    try {
+      await remove(id);
+      removed++;
+    } catch {
+      failed++;
+    }
+  }
+  return { removed, failed };
+}
+
+// src/sound-plan-diagnostics.ts
+var SOUND_PLANNER_TIMEOUT_MS = 6e4;
+var SOUND_LIBRARY_TIMEOUT_MS = 3e4;
+function soundRequestTimeoutMs(type) {
+  return type === "chat_voice_sound_scene_plan" ? SOUND_PLANNER_TIMEOUT_MS : SOUND_LIBRARY_TIMEOUT_MS;
+}
+function automaticSoundErrorCategory(error) {
+  if (!(error instanceof Error)) return "unknown failure";
+  if (error.name === "AbortError") return "aborted or download timed out";
+  if (error.name === "TypeError") return "network or browser restriction";
+  const message = error.message;
+  if (message.startsWith("Save a Freesound API key")) return "missing Freesound API key";
+  if (message.startsWith("Freesound rejected")) return "Freesound authentication or access";
+  if (message.startsWith("Freesound rate limit")) return "Freesound rate limit";
+  if (/timed out/iu.test(message)) return "timeout";
+  if (message.startsWith("The preview exceeds")) return "preview too large";
+  if (message.startsWith("Sound library is full")) return "cache full";
+  return "operation failed";
 }
 
 // src/sound-mix.ts
@@ -8070,6 +8086,7 @@ function setup(ctx) {
         });
         const tagSources = /* @__PURE__ */ new Map();
         let synthesisPlanFrozen = false;
+        const dispatchedTagIndexes = /* @__PURE__ */ new Set();
         for (const segment of segments) {
           if (segment.ttsTag && (preferences.ttsTagStyle === "fish" || preferences.ttsTagStyle === "fish3" || segment.ttsTag.sounds.length > 0 || segment.ttsTag.pauses.length > 0) && !/\n\s*\n/u.test(segment.text.trim())) {
             tagSources.set(segment.ttsTag.id, {
@@ -8095,8 +8112,9 @@ function setup(ctx) {
               placement.text
             );
             if (synthesisPlanFrozen) {
+              const outcome = playback.controller.signal.aborted || soundWorkClosed ? "playback-stopped" : applyLateTagPlacement(plan, placement.id, normalizeSpeechBoundaryDashes(placement.text), dispatchedTagIndexes);
               appendSpeakerDebugLog(
-                `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; cached for the next playback without changing the active plan.`
+                `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; ` + (outcome === "applied" ? "applied to the undispatched speech and cached." : `not applied (${outcome}); cached for the next playback.`)
               );
               continue;
             }
@@ -8153,6 +8171,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               `TTS tag placement chunks: ${chunks.length} pending (first chunk ${chunks[0].length} speeches, later chunks of up to 4).`
             );
             let firstSettled = false;
+            const firstPlacementStarted = Date.now();
             appendSpeakerDebugLog(
               `TTS tag placement chunk 1/${chunks.length} started with ${chunks[0].length} speeches.`
             );
@@ -8165,7 +8184,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             ).then((placements) => {
               firstSettled = true;
               appendSpeakerDebugLog(
-                `TTS tag placement chunk 1/${chunks.length} resolved with ${placements.length}/${chunks[0].length} placements.`
+                `TTS tag placement chunk 1/${chunks.length} resolved with ${placements.length}/${chunks[0].length} placements in ${Date.now() - firstPlacementStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`
               );
               applyTagPlacements(placements, "llm");
               return placements;
@@ -8199,6 +8218,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                 appendSpeakerDebugLog(
                   `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`
                 );
+                const chunkStarted = Date.now();
                 try {
                   const placements = await requestTagPlacements(
                     preparePlaybackContent(message.content, preferences.skippedTrackerTags),
@@ -8208,7 +8228,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                     chunk
                   );
                   appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with ${placements.length}/${chunk.length} placements.`
+                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with ${placements.length}/${chunk.length} placements in ${Date.now() - chunkStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`
                   );
                   applyTagPlacements(placements, "llm");
                 } catch (error) {
@@ -8303,6 +8323,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             );
             const segment = await runSynthesisTask(() => {
               dispatchedAt = Date.now();
+              dispatchedTagIndexes.add(index);
               const text = plan[index].text;
               const voice = plan[index].voice;
               appendSpeakerDebugLog(

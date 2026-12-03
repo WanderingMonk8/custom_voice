@@ -6,6 +6,7 @@ import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CH
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { downloadDebugReport } from './debug-report'
+import { applyLateTagPlacement } from './late-tag-placement'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -4944,6 +4945,7 @@ export function setup(ctx: SpindleFrontendContext) {
         narrativeAfter: string
       }>()
       let synthesisPlanFrozen = false
+      const dispatchedTagIndexes = new Set<number>()
       for (const segment of segments) {
         // Multi-paragraph speeches are split into separate TTS requests. Keep
         // the deterministic placement there so one speech-level placement
@@ -4997,9 +4999,14 @@ export function setup(ctx: SpindleFrontendContext) {
             placement.text,
           )
           if (synthesisPlanFrozen) {
+            const outcome = playback.controller.signal.aborted || soundWorkClosed
+              ? 'playback-stopped'
+              : applyLateTagPlacement(plan, placement.id, normalizeSpeechBoundaryDashes(placement.text), dispatchedTagIndexes)
             appendSpeakerDebugLog(
               `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; `
-                + 'cached for the next playback without changing the active plan.',
+                + (outcome === 'applied'
+                  ? 'applied to the undispatched speech and cached.'
+                  : `not applied (${outcome}); cached for the next playback.`),
             )
             continue
           }
@@ -5118,6 +5125,7 @@ export function setup(ctx: SpindleFrontendContext) {
               + `(first chunk ${chunks[0].length} speeches, later chunks of up to 4).`,
           )
           let firstSettled = false
+          const firstPlacementStarted = Date.now()
           appendSpeakerDebugLog(
             `TTS tag placement chunk 1/${chunks.length} started with ${chunks[0].length} speeches.`,
           )
@@ -5131,7 +5139,7 @@ export function setup(ctx: SpindleFrontendContext) {
             firstSettled = true
             appendSpeakerDebugLog(
               `TTS tag placement chunk 1/${chunks.length} resolved with `
-                + `${placements.length}/${chunks[0].length} placements.`,
+                + `${placements.length}/${chunks[0].length} placements in ${Date.now() - firstPlacementStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`,
             )
             applyTagPlacements(placements, 'llm')
             return placements
@@ -5168,6 +5176,7 @@ export function setup(ctx: SpindleFrontendContext) {
               appendSpeakerDebugLog(
                 `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`,
               )
+              const chunkStarted = Date.now()
               try {
                 const placements = await requestTagPlacements(
                   preparePlaybackContent(message.content, preferences.skippedTrackerTags),
@@ -5178,7 +5187,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 )
                 appendSpeakerDebugLog(
                   `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with `
-                    + `${placements.length}/${chunk.length} placements.`,
+                    + `${placements.length}/${chunk.length} placements in ${Date.now() - chunkStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`,
                 )
                 applyTagPlacements(placements, 'llm')
               } catch (error) {
@@ -5289,6 +5298,7 @@ export function setup(ctx: SpindleFrontendContext) {
           )
           const segment = await runSynthesisTask(() => {
             dispatchedAt = Date.now()
+            dispatchedTagIndexes.add(index)
             const text = plan[index].text
             const voice = plan[index].voice
             appendSpeakerDebugLog(

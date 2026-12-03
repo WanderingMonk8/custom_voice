@@ -16,8 +16,24 @@ import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSo
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
+import { applyLateTagPlacement } from './late-tag-placement'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
+
+test('late vocal placements update only unsplit, undispatched speech with unchanged sound alignment', () => {
+  const plan = [
+    { tagId: 'first', text: '[calm] Hello there.', originalSpeech: 'Hello there.', voice: 'a' },
+    { tagId: 'second', text: '[sad] Please stay.', originalSpeech: 'Please stay.', voice: 'a' },
+  ]
+  const dispatched = new Set([0])
+  assert.equal(applyLateTagPlacement(plan, 'first', '[happy] Hello there.', dispatched), 'dispatched')
+  assert.equal(applyLateTagPlacement(plan, 'second', '[soft] Please stay.', dispatched), 'applied')
+  assert.equal(plan[1].text, '[soft] Please stay.')
+  assert.equal(applyLateTagPlacement(plan, 'second', '[soft] Please leave.', dispatched), 'changed-text')
+  assert.equal(plan[1].text, '[soft] Please stay.')
+  assert.equal(applyLateTagPlacement([...plan, { ...plan[1] }], 'second', '[sad] Please stay.', dispatched), 'missing-or-split')
+  assert.equal(applyLateTagPlacement([{ ...plan[1], text: '<whisper>Please stay.</whisper>' }], 'second', '[sad] Please stay.', new Set()), 'authored-scope')
+})
 
 class FakeSoundStorage implements SoundUserStorage {
   readonly files = new Map<string, string | Uint8Array>()
