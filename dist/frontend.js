@@ -1,174 +1,356 @@
-// src/playback-ui.ts
-function waitForAutoplayDeadline(deadline, signal) {
-  if (signal.aborted) return Promise.resolve(false);
-  const remaining = Math.max(0, deadline - Date.now());
-  if (!remaining) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const finish = (ready) => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
-      resolve(ready);
-    };
-    const abort = () => finish(false);
-    const timer = setTimeout(() => finish(true), remaining);
-    signal.addEventListener("abort", abort, { once: true });
+// src/uuid.ts
+var UUID_HEX = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(2, "0"));
+
+// src/freesound.ts
+var AUTOMATIC_SOUND_SOURCE_FAMILIES = [
+  /\b(?:chimes?|bells?)\b/iu,
+  /\b(?:music|musical|piano|guitar|violin|orchestra|melody|song|songs)\b/iu,
+  /\b(?:voices?|talking|speech|conversation|chatting|crowds?)\b/iu,
+  /\b(?:traffic|cars?|vehicles?|motorcycles?|trucks?)\b/iu,
+  /\b(?:dogs?|pupp(?:y|ies)|barking)\b/iu,
+  /\b(?:cats?|kittens?|meowing)\b/iu,
+  /\b(?:birds?|birdsong|sparrows?)\b/iu,
+  /\b(?:crickets?|cicadas?)\b/iu,
+  /\b(?:footsteps?|footfalls?)\b/iu,
+  /\b(?:thunder|thunderstorm)\b/iu
+];
+function hasUnrequestedSoundSource(query, name) {
+  return AUTOMATIC_SOUND_SOURCE_FAMILIES.some((source) => source.test(name) && !source.test(query));
+}
+function rankAutomaticFreesoundResults(query, kind, results) {
+  const words = (value) => (value.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length > 2 && !["the", "and", "sound", "sounds", "effect", "effects", "audio", "ambience", "ambient", "background", "recording"].includes(word)).map((word) => word.replace(/(?:ing|ed|es|s)$/u, "").replace(/e$/u, ""));
+  const requested = [...new Set(words(query))];
+  if (!requested.length) return [];
+  return results.filter((item) => {
+    if (!isFreesoundImportLicense(item.license) || !safeFreesoundPreviewUrl(item.previewUrl, item.id) || !Number.isFinite(item.duration) || item.duration <= 0 || item.duration > (kind === "event" ? 30 : 180)) return false;
+    if (hasUnrequestedSoundSource(query, item.name)) return false;
+    const available = new Set(words(`${item.name} ${(item.tags ?? []).join(" ")}`));
+    return requested.every((word) => available.has(word));
   });
 }
-var AutoplayRequestRegistry = class {
-  pending = /* @__PURE__ */ new Map();
-  begin(key) {
-    this.pending.get(key)?.abort();
-    const controller = new AbortController();
-    this.pending.set(key, controller);
-    return controller.signal;
+function isFreesoundCc0(license) {
+  if (typeof license !== "string") return false;
+  return /^(?:creative commons 0|cc0|https?:\/\/creativecommons\.org\/publicdomain\/zero\/1\.0\/?$)$/iu.test(license.trim());
+}
+function isFreesoundImportLicense(license) {
+  return isFreesoundCc0(license) || typeof license === "string" && /^https?:\/\/creativecommons\.org\/licenses\/by\/(?:3\.0|4\.0)\/?$/iu.test(license.trim());
+}
+function safeFreesoundPreviewUrl(value, id) {
+  if (typeof value !== "string" || !Number.isSafeInteger(id) || id < 1) return void 0;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port || url.search || url.hash) return void 0;
+    const prefix = url.hostname === "cdn.freesound.org" ? "/previews/" : url.hostname === "freesound.org" ? "/data/previews/" : "";
+    if (!prefix || !new RegExp(`^${prefix}\\d+/${id}_[0-9]+-hq\\.mp3$`, "u").test(url.pathname)) return void 0;
+    return url.href;
+  } catch {
+    return void 0;
   }
-  finish(key, signal) {
-    if (this.pending.get(key)?.signal === signal) this.pending.delete(key);
+}
+
+// src/sound-library.ts
+var ROOT = "sound-effects/v1";
+var RECORDS = `${ROOT}/favorites`;
+var AUDIO = `${ROOT}/audio`;
+var MAX_FAVORITE_SOUND_BYTES = 48 * 1024 * 1024;
+var MAX_FAVORITE_SOUND_SECONDS = 180;
+function isSupportedSoundDuration(seconds) {
+  return Number.isFinite(seconds) && seconds > 0 && seconds <= MAX_FAVORITE_SOUND_SECONDS;
+}
+var SOUND_TRANSFER_CHUNK_BYTES = 1024 * 1024;
+var MAX_FAVORITE_LIBRARY_BYTES = 100 * 1024 * 1024;
+
+// src/sound-preview-cache.ts
+var SoundPreviewCache = class {
+  constructor(budget = 32 * 1024 * 1024, itemLimit = 8 * 1024 * 1024, ttlMs = 15 * 60 * 1e3, now = Date.now) {
+    this.budget = budget;
+    this.itemLimit = itemLimit;
+    this.ttlMs = ttlMs;
+    this.now = now;
   }
-  cancelAll() {
-    for (const controller of this.pending.values()) controller.abort();
-    this.pending.clear();
+  entries = /* @__PURE__ */ new Map();
+  total = 0;
+  remove(key) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    this.total -= entry.bytes.byteLength;
+  }
+  get(key) {
+    const entry = this.entries.get(key);
+    if (!entry) return void 0;
+    if (this.now() - entry.touched >= this.ttlMs) {
+      this.remove(key);
+      return void 0;
+    }
+    entry.touched = this.now();
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.bytes.slice();
+  }
+  put(key, bytes) {
+    if (!key || !bytes.byteLength || bytes.byteLength > this.itemLimit || bytes.byteLength > this.budget) return;
+    this.remove(key);
+    for (const [cachedKey, entry] of this.entries) if (this.now() - entry.touched >= this.ttlMs) this.remove(cachedKey);
+    while (this.total + bytes.byteLength > this.budget) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === void 0) break;
+      this.remove(oldest);
+    }
+    const copy = bytes.slice();
+    this.entries.set(key, { bytes: copy, touched: this.now() });
+    this.total += copy.byteLength;
+  }
+  clear() {
+    this.entries.clear();
+    this.total = 0;
   }
 };
-function waitForAutoplayWork(work, signal) {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const abort = () => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    work.then(() => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    }, (error) => {
-      signal.removeEventListener("abort", abort);
-      if (signal.aborted) resolve();
-      else reject(error);
-    });
-  });
-}
-var PlaybackStartupGuard = class {
-  serial = 0;
-  pending = null;
-  begin(chatId, messageId, automatic) {
-    if (this.pending?.chatId === chatId && this.pending.messageId === messageId) {
-      if (!automatic) this.cancel();
-      return null;
+
+// src/sound-load-queue.ts
+var SoundLoadQueue = class {
+  constructor(limit = 2) {
+    this.limit = limit;
+  }
+  pending = [];
+  requests = /* @__PURE__ */ new Map();
+  running = 0;
+  closed = false;
+  enqueue(id, task, priority = false) {
+    if (this.closed) return Promise.resolve();
+    const existing = this.requests.get(id);
+    if (existing) {
+      if (priority) {
+        const item = this.pending.find((entry) => entry.id === id);
+        if (item) item.priority = true;
+      }
+      return existing;
     }
-    const token = ++this.serial;
-    this.pending = { token, chatId, messageId, automatic };
-    return token;
-  }
-  owns(token) {
-    return this.pending?.token === token;
-  }
-  finish(token) {
-    if (this.owns(token)) this.pending = null;
+    let resolve;
+    const promise = new Promise((done) => {
+      resolve = done;
+    });
+    this.requests.set(id, promise);
+    this.pending.push({ id, task, resolve, priority });
+    this.drain();
+    return promise;
   }
   cancel() {
-    this.serial++;
-    this.pending = null;
+    this.closed = true;
+    for (const item of this.pending.splice(0)) item.resolve();
   }
-  cancelAutomatic() {
-    if (this.pending?.automatic) this.cancel();
-  }
-  cancelAutomaticFor(chatId, messageId) {
-    if (this.pending?.automatic && this.pending.chatId === chatId && this.pending.messageId === messageId) this.cancel();
+  drain() {
+    while (!this.closed && this.running < this.limit && this.pending.length) {
+      const index = this.pending.findIndex((item2) => item2.priority);
+      const item = this.pending.splice(index < 0 ? 0 : index, 1)[0];
+      this.running++;
+      void Promise.resolve().then(item.task).catch(() => void 0).finally(() => {
+        this.running--;
+        item.resolve();
+        this.drain();
+      });
+    }
   }
 };
-var PlaybackLongPress = class {
-  constructor(toggle, delay = 650) {
-    this.toggle = toggle;
-    this.delay = delay;
+
+// src/debug-report.ts
+function downloadDebugReport(text, doc, urlApi = URL, defer = (callback) => {
+  setTimeout(callback, 6e4);
+}) {
+  if (!text.trim()) return false;
+  const url = urlApi.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  const link = doc.createElement("a");
+  try {
+    link.href = url;
+    link.download = "chat-voice-debug-report.txt";
+    link.hidden = true;
+    doc.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    defer(() => urlApi.revokeObjectURL(url));
   }
-  active = null;
-  suppressed = null;
-  expiry = null;
-  start(target, pointerId, x, y) {
-    this.cancel();
-    this.suppressed = null;
-    const active = { target, pointerId, x, y, fired: false, timer: setTimeout(() => {
-      if (this.active !== active) return;
-      active.fired = true;
-      this.suppressed = target;
-      this.toggle();
-    }, this.delay) };
-    this.active = active;
+  return true;
+}
+
+// src/progressive-wav.ts
+function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRate, previousEnd, readyAt) {
+  if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame || frames <= 0 || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null;
+  const start = Math.max(previousEnd, readyAt);
+  return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) };
+}
+var ProgressiveWavBacklog = class {
+  constructor(maxBytes = 8 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
   }
-  move(pointerId, x, y) {
-    if (this.active?.pointerId === pointerId && !this.active.fired && Math.hypot(x - this.active.x, y - this.active.y) > 10) this.cancel();
-  }
-  end(pointerId) {
-    if (this.active?.pointerId !== pointerId) return;
-    const fired = this.active.fired;
-    clearTimeout(this.active.timer);
-    this.active = null;
-    if (fired) this.expiry = setTimeout(() => {
-      this.suppressed = null;
-      this.expiry = null;
-    }, 1e3);
-  }
-  consumeClick(target) {
-    if (this.suppressed !== target) return false;
-    this.suppressed = null;
-    if (this.expiry) clearTimeout(this.expiry);
-    this.expiry = null;
+  chunks = /* @__PURE__ */ new Map();
+  blocked = /* @__PURE__ */ new Set();
+  bytes = 0;
+  add(id, chunk) {
+    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length || chunk.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length) || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate) || chunk.sampleRate < 8e3 || chunk.sampleRate > 192e3) return false;
+    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0);
+    if (this.bytes + size > this.maxBytes) {
+      this.blocked.add(id);
+      return false;
+    }
+    const entries = this.chunks.get(id) ?? [];
+    const prior = entries[entries.length - 1];
+    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
+      this.blocked.add(id);
+      return false;
+    }
+    entries.push(chunk);
+    this.chunks.set(id, entries);
+    this.bytes += size;
     return true;
   }
-  isHolding(target) {
-    return this.active?.target === target;
+  take(id) {
+    const entries = this.chunks.get(id) ?? [];
+    this.chunks.delete(id);
+    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength;
+    return entries;
   }
-  cancel() {
-    if (this.active) clearTimeout(this.active.timer);
-    if (this.expiry) clearTimeout(this.expiry);
-    this.active = null;
-    this.expiry = null;
-    this.suppressed = null;
+  clear() {
+    this.chunks.clear();
+    this.blocked.clear();
+    this.bytes = 0;
   }
 };
-function syncAutoplayIndicators(buttons, enabled, getMessageId) {
-  for (const button of buttons) {
-    if (enabled && getMessageId(button)) button.dataset.chatVoiceAutoplay = "true";
-    else delete button.dataset.chatVoiceAutoplay;
-  }
-}
-function syncPlaybackButtons(buttons, activeMessageId, getMessageId, states, stopIcon) {
-  for (const button of buttons) {
-    const messageId = getMessageId(button);
-    if (!messageId) continue;
-    const playing = activeMessageId === messageId;
-    const idle = states.get(button);
-    if (!playing) {
-      if (!idle) continue;
-      button.innerHTML = idle.html;
-      if (idle.title === null) button.removeAttribute("title");
-      else button.setAttribute("title", idle.title);
-      if (idle.ariaLabel === null) button.removeAttribute("aria-label");
-      else button.setAttribute("aria-label", idle.ariaLabel);
-      if (idle.ariaPressed === null) button.removeAttribute("aria-pressed");
-      else button.setAttribute("aria-pressed", idle.ariaPressed);
-      delete button.dataset.chatVoiceNativeTts;
-      delete button.dataset.playing;
-      states.delete(button);
-      continue;
+function inspectProgressiveWav(bytes) {
+  if (bytes.length < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const id = (offset2) => String.fromCharCode(...bytes.subarray(offset2, offset2 + 4));
+  if (id(0) !== "RIFF" || id(8) !== "WAVE") throw new Error("Not a RIFF WAV file.");
+  const fileBytes = view.getUint32(4, true) + 8;
+  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error("Invalid WAV length.");
+  let format = null;
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const name = id(offset);
+    const size = view.getUint32(offset + 4, true);
+    const start = offset + 8;
+    const end = start + size;
+    if (end > fileBytes) throw new Error("WAV chunk exceeds file length.");
+    if (name === "data") {
+      if (!format || !size || size % format.blockAlign) throw new Error("Invalid WAV data.");
+      if (size / format.blockAlign / format.sampleRate > 180) throw new Error("WAV exceeds duration limit.");
+      return { ...format, dataOffset: start, dataBytes: size };
     }
-    if (!idle) states.set(button, {
-      html: button.innerHTML,
-      title: button.getAttribute("title"),
-      ariaLabel: button.getAttribute("aria-label"),
-      ariaPressed: button.getAttribute("aria-pressed")
-    });
-    if (button.dataset.playing === "true" && button.querySelector("[data-chat-voice-stop]")) continue;
-    const label = "Stop custom voice playback";
-    const hasText = !!button.querySelector(":scope > span");
-    button.dataset.chatVoiceNativeTts = "true";
-    button.dataset.playing = "true";
-    button.innerHTML = `${stopIcon}${hasText ? `<span>${label}</span>` : ""}`;
-    button.title = label;
-    button.setAttribute("aria-label", label);
-    button.setAttribute("aria-pressed", "true");
+    if (end + size % 2 > bytes.length) return null;
+    if (name === "fmt ") {
+      if (size < 16) throw new Error("Invalid WAV format.");
+      const encoding = view.getUint16(start, true);
+      const channels = view.getUint16(start + 2, true);
+      const sampleRate = view.getUint32(start + 4, true);
+      const blockAlign = view.getUint16(start + 12, true);
+      const bits = view.getUint16(start + 14, true);
+      if (encoding !== 1 && encoding !== 3 || channels !== 1 && channels !== 2 || sampleRate < 8e3 || sampleRate > 192e3 || ![16, 24, 32].includes(bits) || encoding === 3 && bits !== 32 || blockAlign !== channels * bits / 8) throw new Error("Unsupported WAV format.");
+      format = { channels, sampleRate, bitsPerSample: bits, floatingPoint: encoding === 3, blockAlign };
+    }
+    offset = end + size % 2;
   }
+  if (offset + 8 > fileBytes) throw new Error("WAV data chunk is missing.");
+  return null;
+}
+function decodeProgressiveWavFrames(bytes, format) {
+  if (!bytes.length || bytes.length % format.blockAlign) throw new Error("Incomplete WAV frame.");
+  const frames = bytes.length / format.blockAlign;
+  const result = Array.from({ length: format.channels }, () => new Float32Array(frames));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = format.bitsPerSample / 8;
+  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
+    const at = frame * format.blockAlign + channel * width;
+    let value;
+    if (format.floatingPoint) value = view.getFloat32(at, true);
+    else if (width === 2) value = view.getInt16(at, true) / 32768;
+    else if (width === 3) value = (view.getUint8(at) | view.getUint8(at + 1) << 8 | view.getInt8(at + 2) << 16) / 8388608;
+    else value = view.getInt32(at, true) / 2147483648;
+    if (!Number.isFinite(value)) throw new Error("Invalid WAV sample.");
+    result[channel][frame] = Math.max(-1, Math.min(1, value));
+  }
+  return result;
+}
+var ProgressiveWavDecoder = class {
+  constructor(totalBytes, onFormat, onFrames) {
+    this.totalBytes = totalBytes;
+    this.onFormat = onFormat;
+    this.onFrames = onFrames;
+  }
+  format = null;
+  decodedBytes = 0;
+  receivedBytes = 0;
+  push(prefix) {
+    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error("Invalid progressive WAV prefix.");
+    this.receivedBytes = prefix.length;
+    if (!this.format) {
+      const format2 = inspectProgressiveWav(prefix);
+      if (!format2) return;
+      if (format2.dataOffset + format2.dataBytes > this.totalBytes) throw new Error("Truncated WAV data.");
+      this.onFormat(format2);
+      this.format = format2;
+    }
+    const format = this.format;
+    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset));
+    const aligned = available - available % format.blockAlign;
+    if (aligned > this.decodedBytes) {
+      const start = format.dataOffset + this.decodedBytes;
+      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format);
+      this.onFrames(channels, this.decodedBytes / format.blockAlign);
+      this.decodedBytes = aligned;
+    }
+  }
+  finish() {
+    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
+      throw new Error("Incomplete progressive WAV download.");
+    }
+  }
+};
+
+// src/sound-library-tabs.ts
+function selectSoundLibraryTab(panels, buttons, index, focus = false) {
+  if (!Number.isInteger(index) || index < 0 || index >= panels.length || panels.length !== buttons.length) return;
+  for (let n = 0; n < panels.length; n++) {
+    const selected = n === index;
+    panels[n].hidden = !selected;
+    buttons[n].setAttribute("aria-selected", String(selected));
+    buttons[n].tabIndex = selected ? 0 : -1;
+  }
+  if (focus) buttons[index].focus();
+}
+
+// src/sound-cache-clear.ts
+async function clearAutomaticSoundCache(ids, remove) {
+  let removed = 0;
+  let failed = 0;
+  for (const id of new Set(ids)) {
+    try {
+      await remove(id);
+      removed++;
+    } catch {
+      failed++;
+    }
+  }
+  return { removed, failed };
+}
+
+// src/sound-plan-diagnostics.ts
+var SOUND_PLANNER_TIMEOUT_MS = 6e4;
+var SOUND_LIBRARY_TIMEOUT_MS = 3e4;
+function soundRequestTimeoutMs(type) {
+  return type === "chat_voice_sound_scene_plan" ? SOUND_PLANNER_TIMEOUT_MS : SOUND_LIBRARY_TIMEOUT_MS;
+}
+function automaticSoundErrorCategory(error) {
+  if (!(error instanceof Error)) return "unknown failure";
+  if (error.name === "AbortError") return "aborted or download timed out";
+  if (error.name === "TypeError") return "network or browser restriction";
+  const message = error.message;
+  if (message.startsWith("Save a Freesound API key")) return "missing Freesound API key";
+  if (message.startsWith("Freesound rejected")) return "Freesound authentication or access";
+  if (message.startsWith("Freesound rate limit")) return "Freesound rate limit";
+  if (/timed out/iu.test(message)) return "timeout";
+  if (message.startsWith("The preview exceeds")) return "preview too large";
+  if (message.startsWith("Sound library is full")) return "cache full";
+  return "operation failed";
 }
 
 // src/core.ts
@@ -1007,6 +1189,21 @@ var DEFAULT_MAX_TTS_SEGMENT_CHARS = 360;
 function normalizeSpeechBoundaryDashes(text) {
   return text.replace(/^((?:\s*(?:\[[^\]\r\n]+\]|<[^>\r\n]+>))*\s*)[—–]\s*/u, "$1").trim();
 }
+function isSpokenTitlePeriod(text, period) {
+  if (text[period] !== ".") return false;
+  if (!/(?:^|[^\p{L}])(?:mr|mrs|ms|mx|dr|prof|rev|fr|capt|col|gen|lt|maj|sgt|sen|rep|gov|pres|hon|st)\.$/iu.test(text.slice(0, period + 1))) return false;
+  return /^\s+\p{Lu}/u.test(text.slice(period + 1));
+}
+function expandSpokenTitles(text) {
+  const names = { mr: "Mister", mrs: "Missus", ms: "Miz", dr: "Doctor", prof: "Professor", rev: "Reverend" };
+  return text.split(/(\[[^\]\r\n]*\]|<[^>\r\n]*>)/gu).map((part) => {
+    if (part.startsWith("[") || part.startsWith("<")) return part;
+    return part.replace(/\b(mr|mrs|ms|dr|prof|rev)\.(\s+)(\p{L})/giu, (match, title, space, initial) => {
+      if (!/^\p{Lu}$/u.test(initial)) return match;
+      return `${names[title.toLowerCase()]}${space}${initial}`;
+    });
+  }).join("");
+}
 function splitLargeVoicePlanSegments(segments, maximumChars = DEFAULT_MAX_TTS_SEGMENT_CHARS) {
   const limit = Math.max(80, Math.round(maximumChars));
   const result = [];
@@ -1023,10 +1220,11 @@ function splitLargeVoicePlanSegments(segments, maximumChars = DEFAULT_MAX_TTS_SE
         if (character === "[") bracketDepth += 1;
         else if (character === "]" && bracketDepth > 0) bracketDepth -= 1;
         if (bracketDepth > 0 || !/\s/u.test(character)) continue;
-        wordBreaks.push(index);
         let previousIndex = index - 1;
         while (previousIndex >= 0 && /["”’')\]]/u.test(window2[previousIndex])) previousIndex -= 1;
         const previous = window2[previousIndex] ?? "";
+        if (isSpokenTitlePeriod(remaining, previousIndex)) continue;
+        wordBreaks.push(index);
         if (/[.!?…]/u.test(previous)) sentenceBreaks.push(index);
         else if (/[,;:—–]/u.test(previous)) clauseBreaks.push(index);
       }
@@ -1095,7 +1293,12 @@ function readSavedAudioHistory(value) {
     if (!chatId || !messageId || !audioId || !Number.isFinite(swipeId) || !Number.isFinite(savedAt)) continue;
     if (seenAudioIds.has(audioId)) continue;
     seenAudioIds.add(audioId);
-    records.push({ chatId, messageId, audioId, swipeId, savedAt });
+    const soundCredits = [];
+    if (Array.isArray(item.soundCredits)) for (const credit of item.soundCredits.slice(0, 100)) {
+      if (!isRecord(credit) || typeof credit.title !== "string" || !credit.title.trim() || typeof credit.creator !== "string" || !credit.creator.trim() || !Number.isSafeInteger(credit.soundId) || credit.soundId < 1 || typeof credit.license !== "string" || !/^https?:\/\/creativecommons\.org\/(?:licenses\/by\/(?:3\.0|4\.0)|publicdomain\/zero\/1\.0)\/?$/iu.test(credit.license)) continue;
+      soundCredits.push({ title: credit.title.slice(0, 160), creator: credit.creator.slice(0, 120), soundId: credit.soundId, license: credit.license });
+    }
+    records.push({ chatId, messageId, audioId, swipeId, savedAt, ...soundCredits.length ? { soundCredits } : {} });
   }
   return records;
 }
@@ -1583,6 +1786,16 @@ function stripTagBlock(value, openTag, closeTag) {
     "giu"
   ));
 }
+function stripTagFamilyBlocks(value, prefix) {
+  const pattern = new RegExp(`\\\\?<\\s*(${escapedPattern(prefix)}[a-z0-9:._-]+)(?=\\s|/?>)[^>]*>`, "giu");
+  const names = /* @__PURE__ */ new Set();
+  for (const match of value.matchAll(pattern)) {
+    if (match[1]) names.add(match[1].toLowerCase());
+  }
+  let result = value;
+  for (const name of names) result = stripTagBlock(result, name, name);
+  return result.replace(new RegExp(`\\\\?<\\s*${escapedPattern(prefix)}[a-z0-9:._-]+(?=\\s|/?>)[^>]*?/\\s*>`, "giu"), " ");
+}
 function stripMarkerBlock(value, openMarker, closeMarker) {
   if (openMarker.toLowerCase() === closeMarker.toLowerCase()) {
     const ranges = [];
@@ -1624,7 +1837,7 @@ function stripSkippedTrackerBlocks(content, tagPairs) {
     if (pair.marker) result = stripMarkerBlock(result, pair.open, pair.close);
   }
   for (const pair of pairs) {
-    if (!pair.marker) result = stripTagBlock(result, pair.open, pair.close);
+    if (!pair.marker) result = pair.open === pair.close && pair.open.endsWith(":") ? stripTagFamilyBlocks(result, pair.open) : stripTagBlock(result, pair.open, pair.close);
   }
   result = result.replace(/<!--[\s\S]*?-->/g, " ");
   const prefixes = [...decodePlaybackEntities(enclosedRules.remaining).matchAll(/(?:^|,)\s*prefix:([^,\s]+)\s*(?=,|$)/giu)].map((match) => (match[1] ?? "").toLowerCase());
@@ -2587,6 +2800,524 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
   );
 }
 
+// src/sound-scene.ts
+function soundAlignmentText(segment) {
+  if (segment.originalSpeech === void 0) return stripTtsTags(segment.text);
+  const source = segment.originalSpeech;
+  return segment.text.replace(/\[[^\]\r\n]{1,255}\]|<[^>\r\n]{1,255}>/gu, (token) => source.includes(token) ? token : "");
+}
+function missingSoundAlreadyCovered(suggestion, cues, assets, message) {
+  const offset = message.indexOf(suggestion.anchor);
+  if (offset < 0) return false;
+  const terms = (text) => (text.toLocaleLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []).map((word) => word.replace(/(?:ing|es|s)$/u, ""));
+  const query = new Set(terms(suggestion.query));
+  if (!query.size) return false;
+  return cues.some((cue) => {
+    if (cue.kind !== suggestion.kind || cue.action !== "play" || cue.offset >= offset + suggestion.anchor.length || offset >= cue.offset + cue.anchor.length) return false;
+    const asset = assets.find((item) => item.id === cue.assetId && item.kind === suggestion.kind);
+    return !!asset && terms([asset.name, asset.description, ...asset.tags].join(" ")).some((term) => query.has(term));
+  });
+}
+function mergeOpeningSoundCues(opening, full, segments, messageLength, lastBoundary) {
+  if (!opening.length) return [...full];
+  const all = [...opening, ...full];
+  const mapped = segments.length ? mapSoundCueBoundaries(all, segments, messageLength) : [];
+  const boundaries = new Map(mapped.map((item) => [item.cue, item.boundary]));
+  const overlap = (left, right) => left.offset < right.offset + right.anchor.length && right.offset < left.offset + left.anchor.length;
+  const sameLocation = (left, right) => {
+    if (left.kind === "ambience" && (left.action === "play" || left.action === "stop") && left.assetId !== right.assetId) return false;
+    const a = boundaries.get(left);
+    const b = boundaries.get(right);
+    if (overlap(left, right)) return true;
+    return a !== void 0 && b !== void 0 && a === b && !!left.assetId && left.assetId === right.assetId && Math.abs(left.offset - right.offset) <= 100;
+  };
+  const keepOpening = opening.filter((cue) => !full.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate) && !(cue.kind === "event" && cue.action === "play" && cue.assetId !== candidate.assetId) && (boundaries.get(cue) ?? Infinity) > lastBoundary));
+  const keepFull = full.filter((cue) => {
+    return !keepOpening.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(candidate, cue));
+  });
+  return [...keepOpening, ...keepFull].sort((a, b) => a.offset - b.offset);
+}
+function splitNarrationForSoundEvents(segments, options) {
+  const result = [];
+  const groupIds = [];
+  const ignored = /* @__PURE__ */ new Set(["the", "and", "sound", "audio", "with", "from", "this", "that", "short", "effect", "recording", "mp3", "wav"]);
+  const wordForms = (text) => (text.toLocaleLowerCase().match(/[\p{L}]{4,}/gu) ?? []).map((word) => word.endsWith("s") && word.length > 4 ? word.slice(0, -1) : word).filter((word) => !ignored.has(word));
+  const eventTerms = new Set((options?.eventSounds ?? []).filter((sound) => sound.kind === "event").flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
+  const soundTerms = new Set((options?.eventSounds ?? []).flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
+  for (const [group, segment] of segments.entries()) {
+    if (segment.originalSpeech !== void 0 || segment.tagId || /[\[\]<>]/u.test(segment.text)) {
+      result.push(segment);
+      groupIds.push(group);
+      continue;
+    }
+    const fragments = [];
+    let fragmentStart = 0;
+    for (const match of segment.text.matchAll(/[,;.!?]+["'”’)]*/gu)) {
+      const index = match.index;
+      if (isSpokenTitlePeriod(segment.text, index) || match[0] === "." && /\d/u.test(segment.text[index - 1] ?? "") && /\d/u.test(segment.text[index + 1] ?? "")) continue;
+      if (match[0] === "." && /(?:^|[^\p{L}])(?:vs|etc)\.$/iu.test(segment.text.slice(0, index + 1))) continue;
+      fragments.push(segment.text.slice(fragmentStart, index + match[0].length).trim());
+      fragmentStart = index + match[0].length;
+    }
+    fragments.push(segment.text.slice(fragmentStart).trim());
+    const parts = [];
+    let pending = "";
+    for (const fragment of fragments) {
+      pending = pending ? `${pending} ${fragment}` : fragment;
+      if (pending.length >= 8) {
+        parts.push(pending);
+        pending = "";
+      }
+    }
+    if (pending) {
+      if (parts.length) parts[parts.length - 1] += ` ${pending}`;
+      else parts.push(pending);
+    }
+    if (options) {
+      for (let i = 0; i < parts.length - 1; ) {
+        const left = parts[i];
+        const right = parts[i + 1];
+        const commaBoundary = /[,;]["'”’)]*$/u.test(left);
+        const eventNearby = wordForms(left).some((word) => eventTerms.has(word));
+        const knownCueEdge = (options.cues ?? []).some((cue) => cue.kind === "event" && cue.action === "play" && (cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor)));
+        if (commaBoundary && !eventNearby && !knownCueEdge) parts.splice(i, 2, `${left} ${right}`);
+        else i++;
+      }
+    }
+    while (parts.length > 12) {
+      let shortest = 0;
+      for (let i = 1; i < parts.length - 1; i++) if (parts[i].length + parts[i + 1].length < parts[shortest].length + parts[shortest + 1].length) shortest = i;
+      parts.splice(shortest, 2, `${parts[shortest]} ${parts[shortest + 1]}`);
+    }
+    if (parts.length < 2) {
+      result.push(segment);
+      groupIds.push(group);
+    } else for (const text of parts) {
+      result.push({ ...segment, text });
+      groupIds.push(group);
+    }
+  }
+  const maxJobs = options?.maxJobs;
+  if (Number.isSafeInteger(maxJobs) && maxJobs > 0 && options) {
+    while (result.length > maxJobs) {
+      let selected = -1;
+      let bestLength = Infinity;
+      for (let i = 0; i < result.length - 1; i++) {
+        const left = result[i];
+        const right = result[i + 1];
+        if (groupIds[i] !== groupIds[i + 1] || left.originalSpeech !== void 0 || right.originalSpeech !== void 0 || left.tagId || right.tagId || left.voice !== right.voice) continue;
+        const length = left.text.length + 1 + right.text.length;
+        if (length > DEFAULT_MAX_TTS_SEGMENT_CHARS) continue;
+        const knownCue = (options?.cues ?? []).some((cue) => cue.position === "after" && left.text.includes(cue.anchor) || cue.position === "before" && right.text.includes(cue.anchor));
+        if (knownCue || wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word))) continue;
+        if (length < bestLength) {
+          selected = i;
+          bestLength = length;
+        }
+      }
+      if (selected < 0) break;
+      result[selected] = { ...result[selected], text: `${result[selected].text} ${result[selected + 1].text}` };
+      result.splice(selected + 1, 1);
+      groupIds.splice(selected + 1, 1);
+    }
+  }
+  return result;
+}
+function shortlistSoundAssets(message, favorites, limit = 8, kinds = ["event", "ambience"]) {
+  const words = new Set(message.toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+  return favorites.filter((sound) => kinds.includes(sound.kind)).map((sound, order) => {
+    const terms = new Set([sound.name, sound.description, ...sound.tags].join(" ").toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+    let score = 0;
+    for (const term of terms) if (words.has(term)) score++;
+    return { sound, score, order };
+  }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.order - b.order).slice(0, Math.max(0, Math.min(8, Math.floor(limit)))).map((item) => item.sound);
+}
+function localOpeningAmbience(message, favorites) {
+  const opening = message.split(/\n\s*\n/u, 1)[0]?.split(/[.!?\n]/u, 1)[0] ?? "";
+  if (!opening || opening.length > 300 || /["“”‘’]/u.test(opening) || /\b(?:not|no|never|without|silent|quiet|stopped|stops|ceased|imagined|remembered|remember|would|could|might|if|before|until|once|yesterday|formerly)\b/iu.test(opening) || !/\b(?:flows?|flowing|murmurs?|murmuring|babbles?|bubbling|rushes|rushing|hums?|humming|rains?|raining|chirps?|chirping|buzzes|buzzing|roars?|roaring|rustles?|rustling|crackles?|crackling)\b/iu.test(opening)) return null;
+  const matches = [];
+  for (const sound2 of favorites) {
+    if (sound2.kind !== "ambience") continue;
+    for (const tag of sound2.tags) {
+      const term = tag.trim();
+      if (term.length < 4 || term.length > 40 || !/^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u.test(term)) continue;
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const match = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").exec(opening);
+      if (!match || message.indexOf(match[0]) !== message.lastIndexOf(match[0])) continue;
+      matches.push({ sound: sound2, anchor: match[0], offset: match.index });
+      break;
+    }
+  }
+  if (matches.length !== 1) return null;
+  const { sound, anchor, offset } = matches[0];
+  return { kind: "ambience", action: "play", assetId: sound.id, anchor, offset, position: "before" };
+}
+var MAX_SCENE_AMBIENCE = 5;
+function ambienceInstructionsAtBoundary(mapped, boundary) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
+    if (cue.kind !== "ambience" || at > boundary) continue;
+    if (cue.action === "scene") {
+      latest.clear();
+      continue;
+    }
+    if (cue.action === "stop") {
+      if (cue.assetId) latest.delete(cue.assetId);
+      continue;
+    }
+    if (cue.assetId && !latest.has(cue.assetId)) latest.set(cue.assetId, { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at });
+  }
+  return [...latest.values()];
+}
+function ambienceStartIsRelevant(startBoundary, currentBoundary) {
+  return currentBoundary >= startBoundary;
+}
+function interleaveSoundEvents(voices, events) {
+  const result = [];
+  for (let index = 0; index <= voices.length; index++) {
+    result.push(...events.get(index) ?? []);
+    if (index < voices.length) result.push(voices[index]);
+  }
+  return result;
+}
+async function playBoundaryThenWaitForVoice(events, play, voice) {
+  for (const event of events) await play(event);
+  return voice;
+}
+function alignSoundSourceSegments(message, clipTexts) {
+  const normalize = (input) => {
+    let text = "";
+    const offsets = [];
+    for (let i = 0; i < input.length; i++) {
+      const char = input[i];
+      if (/\s/u.test(char)) {
+        if (!text || text.endsWith(" ")) continue;
+        text += " ";
+        offsets.push(i);
+      } else {
+        text += char;
+        offsets.push(i);
+      }
+    }
+    if (text.endsWith(" ")) {
+      text = text.slice(0, -1);
+      offsets.pop();
+    }
+    return { text, offsets };
+  };
+  const source = normalize(message);
+  const matches = clipTexts.map((clip) => {
+    const text = normalize(clip).text;
+    if (!text) return null;
+    const start = source.text.indexOf(text);
+    if (start < 0 || source.text.lastIndexOf(text) !== start) return null;
+    return { start: source.offsets[start], end: source.offsets[start + text.length - 1] + 1 };
+  });
+  const invalid = /* @__PURE__ */ new Set();
+  for (let i = 0; i < matches.length; i++) {
+    for (let j = i + 1; j < matches.length; j++) {
+      if (matches[i] && matches[j] && matches[i].end > matches[j].start) {
+        invalid.add(i);
+        invalid.add(j);
+      }
+    }
+  }
+  return matches.map((match, index) => invalid.has(index) ? null : match);
+}
+function mapSoundCueBoundaries(cues, segments, messageLength) {
+  let lastEnd = 0;
+  for (const segment of segments) {
+    if (!segment) continue;
+    if (!Number.isSafeInteger(segment.start) || !Number.isSafeInteger(segment.end) || segment.start < lastEnd || segment.end <= segment.start || segment.end > messageLength) throw new Error("Invalid scene segment boundaries.");
+    lastEnd = segment.end;
+  }
+  const mapped = [];
+  for (const cue of cues) {
+    const end = cue.offset + cue.anchor.length;
+    const index = segments.findIndex((segment) => segment !== null && cue.offset >= segment.start && end <= segment.end);
+    if (index < 0) continue;
+    const ambienceStart = cue.kind === "ambience" && cue.action === "play" && cue.position === "after";
+    mapped.push({
+      cue,
+      boundary: ambienceStart || cue.position === "before" ? index : index + 1,
+      ...ambienceStart ? { adjustment: "ambience-start-before-source-clip" } : {}
+    });
+  }
+  return mapped;
+}
+
+// src/sound-mix.ts
+var MAX_MIX_BYTES = 128 * 1024 * 1024;
+var DEFAULT_EVENT_VOLUME = 0.8;
+var DEFAULT_AMBIENCE_VOLUME = 0.25;
+function readSoundVolume(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+}
+var SoundLevelAccumulator = class {
+  sum = 0;
+  peak = 0;
+  samples = 0;
+  channelCount;
+  add(channels) {
+    if (![1, 2].includes(channels.length) || !channels[0]?.length || channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== channels[0].length)) throw new Error("Invalid sound audio.");
+    if (this.channelCount !== void 0 && channels.length !== this.channelCount) throw new Error("Sound channel count changed.");
+    this.channelCount = channels.length;
+    let sum = 0;
+    let peak = 0;
+    for (const channel of channels) for (const sample of channel) {
+      if (!Number.isFinite(sample)) throw new Error("Invalid audio sample.");
+      sum += sample * sample;
+      peak = Math.max(peak, Math.abs(sample));
+    }
+    this.sum += sum;
+    this.peak = Math.max(this.peak, peak);
+    this.samples += channels.length * channels[0].length;
+  }
+  gain(kind) {
+    if (!["event", "ambience"].includes(kind) || !this.samples) throw new Error("Invalid sound audio.");
+    const rms = Math.sqrt(this.sum / this.samples);
+    if (rms < 1e-4 || this.peak === 0) return 1;
+    const target = kind === "ambience" ? 0.05 : 0.125;
+    return Math.min(kind === "ambience" ? 1 : 4, target / rms, 0.98 / this.peak);
+  }
+};
+function soundCategoryGain(channels, kind) {
+  const level = new SoundLevelAccumulator();
+  level.add(channels);
+  return level.gain(kind);
+}
+
+// src/sound-timeline.ts
+function copyPlaybackChannels(channels) {
+  return channels.map((channel) => channel.slice());
+}
+function ambienceFadeInLevel(start, now, fadeSeconds) {
+  return fadeSeconds > 0 ? Math.min(1, Math.max(0, (now - start) / fadeSeconds)) : 1;
+}
+function renderPlaybackTimeline(tracks, durationSeconds, sampleRate) {
+  if (!Number.isSafeInteger(sampleRate) || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(durationSeconds) || durationSeconds <= 0 || tracks.length > 2048) throw new Error("Invalid playback timeline.");
+  const frames = Math.ceil(durationSeconds * sampleRate);
+  if (!Number.isSafeInteger(frames) || frames * 2 * Float32Array.BYTES_PER_ELEMENT > 128 * 1024 * 1024) throw new Error("Playback timeline exceeds supported limits.");
+  const output = [new Float32Array(frames), new Float32Array(frames)];
+  for (const track of tracks) {
+    if (!Number.isFinite(track.startSeconds) || !Number.isFinite(track.endSeconds) || track.startSeconds < 0 || track.endSeconds <= track.startSeconds || !Number.isSafeInteger(track.sampleRate) || track.sampleRate < 8e3 || track.sampleRate > 192e3 || !Number.isFinite(track.gain) || track.gain < 0 || track.gain > 4 || !Number.isFinite(track.sourceOffsetSeconds ?? 0) || (track.sourceOffsetSeconds ?? 0) < 0 || !Number.isFinite(track.fadeInSeconds ?? 0) || (track.fadeInSeconds ?? 0) < 0 || !Number.isFinite(track.fadeOutSeconds ?? 0) || (track.fadeOutSeconds ?? 0) < 0) throw new Error("Invalid playback timeline track (timing, gain, rate, or fade).");
+    if (![1, 2].includes(track.channels.length) || !track.channels[0]?.length || track.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== track.channels[0].length)) throw new Error("Invalid playback timeline track (empty or inconsistent audio channels).");
+    if ((track.sourceOffsetSeconds ?? 0) * track.sampleRate >= track.channels[0].length) throw new Error("Invalid playback timeline track (source offset).");
+    const first = Math.max(0, Math.ceil(track.startSeconds * sampleRate));
+    const end = Math.min(frames, Math.ceil(track.endSeconds * sampleRate));
+    const sourceFrames = track.channels[0].length;
+    for (let frame = first; frame < end; frame++) {
+      const elapsed = Math.max(0, frame / sampleRate - track.startSeconds);
+      const position = (elapsed + (track.sourceOffsetSeconds ?? 0)) * track.sampleRate;
+      if (!track.loop && position >= sourceFrames) break;
+      const wrapped = track.loop ? position % sourceFrames : position;
+      const lower = Math.floor(wrapped);
+      const upper = track.loop ? (lower + 1) % sourceFrames : Math.min(lower + 1, sourceFrames - 1);
+      const fraction = wrapped - lower;
+      const fadeIn = ambienceFadeInLevel(track.startSeconds, frame / sampleRate, track.fadeInSeconds ?? 0);
+      const fadeStart = track.endSeconds - (track.fadeOutSeconds ?? 0);
+      const fadeOut = track.fadeOutSeconds && frame / sampleRate >= fadeStart ? Math.max(0, (track.endSeconds - frame / sampleRate) / track.fadeOutSeconds) * ambienceFadeInLevel(track.startSeconds, fadeStart, track.fadeInSeconds ?? 0) : fadeIn;
+      const gain = track.gain * fadeOut;
+      for (let channel = 0; channel < 2; channel++) {
+        const input = track.channels[Math.min(channel, track.channels.length - 1)];
+        const sample = input[lower] + (input[upper] - input[lower]) * fraction;
+        if (!Number.isFinite(sample)) throw new Error("Invalid playback audio sample.");
+        output[channel][frame] += sample * gain;
+      }
+    }
+  }
+  return output;
+}
+
+// src/playback-ui.ts
+function waitForAutoplayDeadline(deadline, signal) {
+  if (signal.aborted) return Promise.resolve(false);
+  const remaining = Math.max(0, deadline - Date.now());
+  if (!remaining) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const finish = (ready) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      resolve(ready);
+    };
+    const abort = () => finish(false);
+    const timer = setTimeout(() => finish(true), remaining);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+async function waitForAutoplayMessage(load, ready, signal, retries = 10, intervalMs = 200) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries && !signal.aborted; attempt++) {
+    try {
+      const value = await load();
+      if (signal.aborted) return null;
+      if (ready(value)) return value;
+      lastError = new Error("The generated message is not ready for playback.");
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < retries && !await waitForAutoplayDeadline(Date.now() + intervalMs, signal)) return null;
+  }
+  if (signal.aborted) return null;
+  throw lastError;
+}
+var AutoplayRequestRegistry = class {
+  pending = /* @__PURE__ */ new Map();
+  begin(key) {
+    this.pending.get(key)?.abort();
+    const controller = new AbortController();
+    this.pending.set(key, controller);
+    return controller.signal;
+  }
+  finish(key, signal) {
+    if (this.pending.get(key)?.signal === signal) this.pending.delete(key);
+  }
+  cancelAll() {
+    for (const controller of this.pending.values()) controller.abort();
+    this.pending.clear();
+  }
+};
+function waitForAutoplayWork(work, signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, (error) => {
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted) resolve();
+      else reject(error);
+    });
+  });
+}
+var PlaybackStartupGuard = class {
+  serial = 0;
+  pending = null;
+  begin(chatId, messageId, automatic) {
+    if (this.pending?.chatId === chatId && this.pending.messageId === messageId) {
+      if (!automatic) this.cancel();
+      return null;
+    }
+    const token = ++this.serial;
+    this.pending = { token, chatId, messageId, automatic };
+    return token;
+  }
+  owns(token) {
+    return this.pending?.token === token;
+  }
+  finish(token) {
+    if (this.owns(token)) this.pending = null;
+  }
+  cancel() {
+    this.serial++;
+    this.pending = null;
+  }
+  cancelAutomatic() {
+    if (this.pending?.automatic) this.cancel();
+  }
+  cancelAutomaticFor(chatId, messageId) {
+    if (this.pending?.automatic && this.pending.chatId === chatId && this.pending.messageId === messageId) this.cancel();
+  }
+};
+var PlaybackLongPress = class {
+  constructor(toggle, delay = 650) {
+    this.toggle = toggle;
+    this.delay = delay;
+  }
+  active = null;
+  suppressed = null;
+  expiry = null;
+  start(target, pointerId, x, y) {
+    this.cancel();
+    this.suppressed = null;
+    const active = { target, pointerId, x, y, fired: false, timer: setTimeout(() => {
+      if (this.active !== active) return;
+      active.fired = true;
+      this.suppressed = target;
+      this.toggle();
+    }, this.delay) };
+    this.active = active;
+  }
+  move(pointerId, x, y) {
+    if (this.active?.pointerId === pointerId && !this.active.fired && Math.hypot(x - this.active.x, y - this.active.y) > 10) this.cancel();
+  }
+  end(pointerId) {
+    if (this.active?.pointerId !== pointerId) return;
+    const fired = this.active.fired;
+    clearTimeout(this.active.timer);
+    this.active = null;
+    if (fired) this.expiry = setTimeout(() => {
+      this.suppressed = null;
+      this.expiry = null;
+    }, 1e3);
+  }
+  consumeClick(target) {
+    if (this.suppressed !== target) return false;
+    this.suppressed = null;
+    if (this.expiry) clearTimeout(this.expiry);
+    this.expiry = null;
+    return true;
+  }
+  isHolding(target) {
+    return this.active?.target === target;
+  }
+  cancel() {
+    if (this.active) clearTimeout(this.active.timer);
+    if (this.expiry) clearTimeout(this.expiry);
+    this.active = null;
+    this.expiry = null;
+    this.suppressed = null;
+  }
+};
+function syncAutoplayIndicators(buttons, enabled, getMessageId) {
+  for (const button of buttons) {
+    if (enabled && getMessageId(button)) button.dataset.chatVoiceAutoplay = "true";
+    else delete button.dataset.chatVoiceAutoplay;
+  }
+}
+function syncPlaybackButtons(buttons, activeMessageId, getMessageId, states, stopIcon) {
+  for (const button of buttons) {
+    const messageId = getMessageId(button);
+    if (!messageId) continue;
+    const playing = activeMessageId === messageId;
+    const idle = states.get(button);
+    if (!playing) {
+      if (!idle) continue;
+      button.innerHTML = idle.html;
+      if (idle.title === null) button.removeAttribute("title");
+      else button.setAttribute("title", idle.title);
+      if (idle.ariaLabel === null) button.removeAttribute("aria-label");
+      else button.setAttribute("aria-label", idle.ariaLabel);
+      if (idle.ariaPressed === null) button.removeAttribute("aria-pressed");
+      else button.setAttribute("aria-pressed", idle.ariaPressed);
+      delete button.dataset.chatVoiceNativeTts;
+      delete button.dataset.playing;
+      states.delete(button);
+      continue;
+    }
+    if (!idle) states.set(button, {
+      html: button.innerHTML,
+      title: button.getAttribute("title"),
+      ariaLabel: button.getAttribute("aria-label"),
+      ariaPressed: button.getAttribute("aria-pressed")
+    });
+    if (button.dataset.playing === "true" && button.querySelector("[data-chat-voice-stop]")) continue;
+    const label = "Stop custom voice playback";
+    const hasText = !!button.querySelector(":scope > span");
+    button.dataset.chatVoiceNativeTts = "true";
+    button.dataset.playing = "true";
+    button.innerHTML = `${stopIcon}${hasText ? `<span>${label}</span>` : ""}`;
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", "true");
+  }
+}
+
 // src/frontend.ts
 var ConnectionVoiceGate = class {
   activeVoice = null;
@@ -2722,6 +3453,15 @@ async function loadPlaybackPreferences() {
     headers: { Accept: "application/json" }
   });
   if (!response.ok) return {
+    eventSounds: false,
+    ambienceSounds: false,
+    suggestMissingSounds: false,
+    autoSoundLookup: false,
+    soundStartupWaitSeconds: 0,
+    eventSoundVolume: DEFAULT_EVENT_VOLUME,
+    ambienceSoundVolume: DEFAULT_AMBIENCE_VOLUME,
+    narratorVolume: 1,
+    characterVolume: 1,
     speed: 1,
     volume: 1,
     connectionId: "",
@@ -2759,6 +3499,15 @@ async function loadPlaybackPreferences() {
   const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === "gemini" || row.value?.chatVoiceTtsTagStyle === "gemini38" || row.value?.chatVoiceTtsTagStyle === "fish" ? row.value.chatVoiceTtsTagStyle : "off";
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === "llm" ? "llm" : "jev";
   return {
+    eventSounds: row.value?.chatVoiceEventSounds === true,
+    ambienceSounds: row.value?.chatVoiceAmbienceSounds === true,
+    suggestMissingSounds: row.value?.chatVoiceSuggestMissingSounds === true,
+    autoSoundLookup: row.value?.chatVoiceAutoSoundLookup === true,
+    soundStartupWaitSeconds: Math.min(10, Math.max(0, Number.isFinite(Number(row.value?.chatVoiceSoundStartupWaitSeconds)) ? Number(row.value?.chatVoiceSoundStartupWaitSeconds) : 0)),
+    eventSoundVolume: readSoundVolume(row.value?.chatVoiceEventSoundVolume, DEFAULT_EVENT_VOLUME),
+    ambienceSoundVolume: readSoundVolume(row.value?.chatVoiceAmbienceSoundVolume, DEFAULT_AMBIENCE_VOLUME),
+    narratorVolume: readSoundVolume(row.value?.chatVoiceNarratorVolume, 1),
+    characterVolume: readSoundVolume(row.value?.chatVoiceCharacterVolume, 1),
     speed: Math.min(4, Math.max(0.25, speed)),
     volume: Math.min(1, Math.max(0, volume)),
     connectionId: globalTtsConnectionPreference(row.value ?? {}),
@@ -3053,15 +3802,24 @@ async function acquireRateLimitRecoverySlot(budget, signal) {
     releaseSlot();
   };
 }
-async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, pacer, rateLimitBudget, voiceGate, onRateLimit) {
+async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, pacer, rateLimitBudget, voiceGate, onRateLimit, onAttemptTiming) {
+  let attempt = 0;
   while (true) {
+    attempt++;
+    const recoveryStarted = Date.now();
     const releaseRecovery = await acquireRateLimitRecoverySlot(rateLimitBudget, signal);
+    const recoveryMs = Date.now() - recoveryStarted;
     let releaseVoice = null;
     let response;
     let audioData = null;
     try {
+      const voiceGateStarted = Date.now();
       releaseVoice = voiceGate ? await voiceGate.acquire(voice, signal) : null;
+      const voiceGateMs = Date.now() - voiceGateStarted;
+      const pacingStarted = Date.now();
       await waitForSynthesisSlot(pacer, signal);
+      const pacingMs = Date.now() - pacingStarted;
+      const requestStarted = Date.now();
       response = await fetch("/api/v1/tts/synthesize", {
         method: "POST",
         credentials: "same-origin",
@@ -3069,12 +3827,15 @@ async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, 
         headers: { "Content-Type": "application/json", Accept: "audio/*" },
         body: JSON.stringify({
           connectionId,
-          text,
+          text: expandSpokenTitles(text),
           voice: voice || void 0,
           parameters: { speed }
         })
       });
+      const responseMs = Date.now() - requestStarted;
+      const bodyStarted = Date.now();
       if (response.ok) audioData = await response.arrayBuffer();
+      onAttemptTiming?.({ attempt, recoveryMs, voiceGateMs, pacingMs, responseMs, bodyMs: Date.now() - bodyStarted, status: response.status });
     } finally {
       releaseVoice?.();
       releaseRecovery();
@@ -3316,6 +4077,15 @@ function setup(ctx) {
     .chat-voice-advanced-summary::after { content:'\u203A'; color:var(--lumiverse-text-muted); transform:rotate(90deg); }
     .chat-voice-advanced-section[open] .chat-voice-advanced-summary::after { transform:rotate(-90deg); }
     .chat-voice-advanced { display:flex; flex-direction:column; gap:12px; padding-top:16px; }
+    .chat-voice-primary-section { border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius, 8px); overflow:hidden; }
+    .chat-voice-primary-summary { position:relative; display:flex; align-items:center; justify-content:center; min-height:48px; padding:0 36px; text-align:center;
+      color:var(--lumiverse-text-primary, var(--lumiverse-text)); background:var(--lumiverse-fill-subtle); font-size:15px; font-weight:700;
+      cursor:pointer; list-style:none; user-select:none; }
+    .chat-voice-primary-summary::-webkit-details-marker { display:none; }
+    .chat-voice-primary-summary::after { content:'\u203A'; position:absolute; right:14px; color:var(--lumiverse-text-muted); font-size:20px; transform:rotate(90deg); }
+    .chat-voice-primary-section[open] > .chat-voice-primary-summary::after { transform:rotate(-90deg); }
+    .chat-voice-primary-summary:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:-2px; }
+    .chat-voice-primary-body { display:flex; flex-direction:column; gap:12px; padding:14px; min-width:0; }
     .chat-voice-number-input {
       box-sizing:border-box; width:100%; min-height:36px; padding:7px 10px;
       border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius);
@@ -3331,6 +4101,7 @@ function setup(ctx) {
     .chat-voice-copy-report-button:disabled { cursor:not-allowed; opacity:.5; }
     .chat-voice-voices-tabs { display:flex; gap:4px; }
     .chat-voice-voices-tabs[hidden], .chat-voice-favorites[hidden], .chat-voice-community[hidden] { display:none; }
+    .chat-voice-advanced[hidden] { display:none; }
     .chat-voice-voices-tab { flex:1; min-height:36px; padding:7px 10px; border:1px solid var(--lumiverse-border);
       border-radius:var(--lumiverse-radius); background:var(--lumiverse-fill-subtle); color:var(--lumiverse-text);
       font:inherit; font-size:12px; font-weight:600; cursor:pointer; }
@@ -3918,19 +4689,354 @@ function setup(ctx) {
   favoriteError.setAttribute("role", "alert");
   favoriteError.hidden = true;
   favoritesSection.append(favoriteForm, favoriteError, favoriteFilter, favoriteList);
+  const soundsSection = document.createElement("details");
+  soundsSection.className = "chat-voice-primary-section";
+  const soundsSummary = document.createElement("summary");
+  soundsSummary.className = "chat-voice-primary-summary";
+  soundsSummary.textContent = "Sounds";
+  const soundsBody = document.createElement("div");
+  soundsBody.className = "chat-voice-primary-body";
+  const soundsHint = document.createElement("div");
+  soundsHint.className = "chat-voice-hint";
+  soundsHint.textContent = "Manage your per-user sound library. Audio must be at most 48 MiB and 3 minutes; larger files may take longer to load.";
+  const soundTabs = document.createElement("div");
+  soundTabs.className = "chat-voice-voices-tabs";
+  soundTabs.setAttribute("role", "tablist");
+  soundTabs.setAttribute("aria-label", "Sound effects settings");
+  const soundEffectsPanel = document.createElement("div");
+  const soundLibraryPanel = document.createElement("div");
+  const soundAdvancedPanel = document.createElement("div");
+  for (const panel2 of [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel]) {
+    panel2.className = "chat-voice-advanced";
+    panel2.setAttribute("role", "tabpanel");
+  }
+  const effectsNote = document.createElement("div");
+  effectsNote.className = "chat-voice-hint";
+  effectsNote.textContent = "Events play between clips; ambience continues underneath speech and buffering. When enabled, the current message and favorite sound metadata are sent to your selected LLM connection, with a separate opening-scene request. Competing cues may be sent to the default Decision connection. Late or ambiguous effects may be skipped.";
+  const eventSoundsLabel = document.createElement("label");
+  eventSoundsLabel.className = "chat-voice-toggle";
+  const eventSoundsToggle = document.createElement("input");
+  eventSoundsToggle.type = "checkbox";
+  const eventSoundsText = document.createElement("span");
+  eventSoundsText.textContent = "Enable event sounds";
+  eventSoundsLabel.append(eventSoundsToggle, eventSoundsText);
+  const ambienceSoundsLabel = document.createElement("label");
+  ambienceSoundsLabel.className = "chat-voice-toggle";
+  const ambienceSoundsToggle = document.createElement("input");
+  ambienceSoundsToggle.type = "checkbox";
+  const ambienceSoundsText = document.createElement("span");
+  ambienceSoundsText.textContent = "Enable ambience";
+  ambienceSoundsLabel.append(ambienceSoundsToggle, ambienceSoundsText);
+  const soundStartupWaitLabel = document.createElement("label");
+  soundStartupWaitLabel.className = "chat-voice-advanced";
+  const soundStartupWaitText = document.createElement("span");
+  soundStartupWaitText.textContent = "Wait for opening sound plan (seconds)";
+  const soundStartupWaitInput = document.createElement("input");
+  soundStartupWaitInput.type = "number";
+  soundStartupWaitInput.min = "0";
+  soundStartupWaitInput.max = "10";
+  soundStartupWaitInput.step = "1";
+  soundStartupWaitInput.value = "0";
+  soundStartupWaitInput.setAttribute("aria-label", "Wait for opening sound plan in seconds");
+  const soundStartupWaitHint = document.createElement("div");
+  soundStartupWaitHint.className = "chat-voice-hint";
+  soundStartupWaitHint.textContent = "Optional extra wait after the voice buffer is ready. Default 0; maximum 10 seconds. Playback starts sooner if the sound plan is ready.";
+  soundStartupWaitLabel.append(soundStartupWaitText, soundStartupWaitInput, soundStartupWaitHint);
+  const missingSoundsLabel = document.createElement("label");
+  missingSoundsLabel.className = "chat-voice-toggle";
+  const missingSoundsToggle = document.createElement("input");
+  missingSoundsToggle.type = "checkbox";
+  const missingSoundsText = document.createElement("span");
+  missingSoundsText.textContent = "Suggest missing sounds";
+  missingSoundsLabel.append(missingSoundsToggle, missingSoundsText);
+  const autoSoundLookupLabel = document.createElement("label");
+  autoSoundLookupLabel.className = "chat-voice-toggle";
+  const autoSoundLookupToggle = document.createElement("input");
+  autoSoundLookupToggle.type = "checkbox";
+  const autoSoundLookupText = document.createElement("span");
+  autoSoundLookupText.textContent = "Automatically find missing sounds on Freesound";
+  autoSoundLookupLabel.append(autoSoundLookupToggle, autoSoundLookupText);
+  const autoSoundLookupHint = document.createElement("div");
+  autoSoundLookupHint.className = "chat-voice-hint";
+  autoSoundLookupHint.textContent = "Sends short sound search terms to Freesound and downloads matching previews. Sounds are cached separately from favorites. Requires a Freesound API key.";
+  const missingSoundsHint = document.createElement("div");
+  missingSoundsHint.className = "chat-voice-hint";
+  missingSoundsHint.textContent = "When sound effects are enabled, the scene planner may suggest search terms for sounds missing from favorites. Suggestions appear in Library \u2192 Freesound; Freesound is contacted only when you search.";
+  function makeSoundVolume(label, initial) {
+    const container = document.createElement("label");
+    container.className = "chat-voice-advanced";
+    const value = document.createElement("span");
+    value.textContent = `${label}: ${Math.round(initial * 100)}%`;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = "0";
+    input.max = "100";
+    input.step = "1";
+    input.value = String(Math.round(initial * 100));
+    input.setAttribute("aria-label", label);
+    container.append(value, input);
+    return { container, input, value };
+  }
+  const eventSoundVolumeControl = makeSoundVolume("Event volume", DEFAULT_EVENT_VOLUME);
+  const ambienceSoundVolumeControl = makeSoundVolume("Ambience volume", DEFAULT_AMBIENCE_VOLUME);
+  const narratorVolumeControl = makeSoundVolume("Narrator volume", 1);
+  const characterVolumeControl = makeSoundVolume("Character voices volume", 1);
+  const volumeHint = document.createElement("div");
+  volumeHint.className = "chat-voice-hint";
+  volumeHint.textContent = "Volume applies to previews and newly generated audio. Saved recordings are unchanged until regenerated.";
+  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote);
+  const soundTabButtons = [];
+  const soundPanels = [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel];
+  for (const [index, label] of ["Effects", "Library", "Advanced"].entries()) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chat-voice-voices-tab";
+    button.textContent = label;
+    button.id = `chat-voice-sound-tab-${index}`;
+    button.setAttribute("role", "tab");
+    soundPanels[index].id = `chat-voice-sound-panel-${index}`;
+    button.setAttribute("aria-controls", soundPanels[index].id);
+    soundPanels[index].setAttribute("aria-labelledby", button.id);
+    button.addEventListener("click", () => {
+      for (let n = 0; n < soundPanels.length; n++) {
+        soundPanels[n].hidden = n !== index;
+        soundTabButtons[n].setAttribute("aria-selected", String(n === index));
+        soundTabButtons[n].tabIndex = n === index ? 0 : -1;
+      }
+    });
+    soundTabButtons.push(button);
+    soundTabs.append(button);
+  }
+  soundTabButtons[0].setAttribute("aria-selected", "true");
+  soundTabButtons[1].setAttribute("aria-selected", "false");
+  soundTabButtons[1].tabIndex = -1;
+  soundTabButtons[2].setAttribute("aria-selected", "false");
+  soundTabButtons[2].tabIndex = -1;
+  soundLibraryPanel.hidden = true;
+  soundAdvancedPanel.hidden = true;
+  const freesoundHint = document.createElement("div");
+  freesoundHint.className = "chat-voice-hint";
+  freesoundHint.textContent = "Your API key is stored encrypted per user and is never shown again after saving. Freesound\u2019s free API is for non-commercial use; individual sounds have their own licenses.";
+  const freesoundLink = document.createElement("a");
+  freesoundLink.href = "https://freesound.org/apiv2/apply/";
+  freesoundLink.target = "_blank";
+  freesoundLink.rel = "noopener noreferrer";
+  freesoundLink.textContent = "Get a Freesound API key";
+  const freesoundKey = document.createElement("input");
+  freesoundKey.type = "password";
+  freesoundKey.placeholder = "Freesound API key";
+  freesoundKey.autocomplete = "off";
+  freesoundKey.maxLength = 512;
+  freesoundKey.setAttribute("aria-label", "Freesound API key");
+  const freesoundShow = document.createElement("button");
+  freesoundShow.type = "button";
+  freesoundShow.className = "chat-voice-add-button";
+  freesoundShow.textContent = "Show key";
+  freesoundShow.addEventListener("click", () => {
+    const show = freesoundKey.type === "password";
+    freesoundKey.type = show ? "text" : "password";
+    freesoundShow.textContent = show ? "Hide key" : "Show key";
+  });
+  const freesoundSave = document.createElement("button");
+  freesoundSave.type = "button";
+  freesoundSave.className = "chat-voice-add-button";
+  freesoundSave.textContent = "Save key";
+  const freesoundRemove = document.createElement("button");
+  freesoundRemove.type = "button";
+  freesoundRemove.className = "chat-voice-add-button";
+  freesoundRemove.textContent = "Remove key";
+  const freesoundStatus = document.createElement("div");
+  freesoundStatus.className = "chat-voice-hint";
+  freesoundStatus.textContent = "Key status not loaded.";
+  soundAdvancedPanel.append(freesoundHint, freesoundLink, freesoundKey, freesoundShow, freesoundSave, freesoundRemove, freesoundStatus);
+  const soundFile = document.createElement("input");
+  soundFile.type = "file";
+  soundFile.accept = "audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/webm,.mp3,.wav,.ogg,.m4a,.webm";
+  soundFile.setAttribute("aria-label", "Audio file to add");
+  const soundName = document.createElement("input");
+  soundName.placeholder = "Sound name";
+  soundName.maxLength = 120;
+  soundName.setAttribute("aria-label", "Sound name");
+  const soundTags = document.createElement("input");
+  soundTags.placeholder = "Trigger words, comma separated";
+  soundTags.setAttribute("aria-label", "Sound trigger words");
+  const soundKind = document.createElement("select");
+  soundKind.setAttribute("aria-label", "Sound type");
+  for (const [value, label] of [["event", "Event sound"], ["ambience", "Ambience"]]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    soundKind.appendChild(option);
+  }
+  const soundAdd = document.createElement("button");
+  soundAdd.type = "button";
+  soundAdd.className = "chat-voice-add-button";
+  soundAdd.textContent = "Add sound";
+  const soundList = document.createElement("div");
+  soundList.className = "chat-voice-favorite-list";
+  soundList.setAttribute("aria-label", "Favorite sound effects");
+  const soundSearch = document.createElement("input");
+  soundSearch.placeholder = "Search favorite sounds";
+  soundSearch.setAttribute("aria-label", "Search favorite sounds");
+  const soundFilter = document.createElement("select");
+  soundFilter.setAttribute("aria-label", "Filter favorite sounds");
+  for (const [value, label] of [["all", "All sounds"], ["ambience", "Ambience"], ["event", "Events"]]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    soundFilter.append(option);
+  }
+  const freesoundSearchHint = document.createElement("div");
+  freesoundSearchHint.className = "chat-voice-hint";
+  freesoundSearchHint.textContent = "Search terms are sent to Freesound. Previews and imports connect your browser to Freesound\u2019s audio server. CC0 and CC BY previews can be imported; credits are saved with recordings. Other licenses are not supported.";
+  const freesoundQuery = document.createElement("input");
+  freesoundQuery.placeholder = "Search Freesound";
+  freesoundQuery.maxLength = 120;
+  freesoundQuery.setAttribute("aria-label", "Search Freesound");
+  const missingSoundSuggestions = document.createElement("div");
+  missingSoundSuggestions.className = "chat-voice-hint";
+  missingSoundSuggestions.textContent = "No missing-sound suggestions for the current playback.";
+  let suggestionPlayback = null;
+  const freesoundSearchButton = document.createElement("button");
+  freesoundSearchButton.type = "button";
+  freesoundSearchButton.className = "chat-voice-add-button";
+  freesoundSearchButton.textContent = "Search Freesound";
+  const licenseFilter = document.createElement("select");
+  licenseFilter.setAttribute("aria-label", "Filter licenses on this results page");
+  for (const [value, label] of [["all", "All licenses"], ["supported", "Importable licenses on this page"], ["cc0", "CC0 on this page"], ["by", "CC BY on this page"]]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    licenseFilter.append(option);
+  }
+  const freesoundResults = document.createElement("div");
+  freesoundResults.className = "chat-voice-favorite-list";
+  freesoundResults.setAttribute("aria-live", "polite");
+  const freesoundMore = document.createElement("button");
+  freesoundMore.type = "button";
+  freesoundMore.className = "chat-voice-add-button";
+  freesoundMore.textContent = "Next results";
+  freesoundMore.hidden = true;
+  const libraryTabs = document.createElement("div");
+  libraryTabs.className = "chat-voice-voices-tabs";
+  libraryTabs.setAttribute("role", "tablist");
+  libraryTabs.setAttribute("aria-label", "Sound library sources");
+  const ownSoundsPanel = document.createElement("div");
+  const freesoundPanel = document.createElement("div");
+  const automaticCacheHeading = document.createElement("div");
+  automaticCacheHeading.className = "chat-voice-hint";
+  automaticCacheHeading.textContent = "Automatically cached sounds";
+  const automaticCacheRefresh = document.createElement("button");
+  automaticCacheRefresh.type = "button";
+  automaticCacheRefresh.className = "chat-voice-add-button";
+  automaticCacheRefresh.textContent = "Show cached sounds";
+  const automaticCacheClear = document.createElement("button");
+  automaticCacheClear.type = "button";
+  automaticCacheClear.className = "chat-voice-add-button";
+  automaticCacheClear.textContent = "Clear automatic cache";
+  const automaticCacheList = document.createElement("div");
+  automaticCacheList.className = "chat-voice-favorite-list";
+  const libraryPanels = [ownSoundsPanel, freesoundPanel];
+  const libraryTabButtons = [];
+  const selectLibraryTab = (index, focus = false) => selectSoundLibraryTab(libraryPanels, libraryTabButtons, index, focus);
+  for (const [index, label] of ["My sounds", "Freesound"].entries()) {
+    const panel2 = libraryPanels[index];
+    panel2.className = "chat-voice-advanced";
+    panel2.id = `chat-voice-library-source-panel-${index}`;
+    panel2.setAttribute("role", "tabpanel");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chat-voice-voices-tab";
+    button.textContent = label;
+    button.id = `chat-voice-library-source-tab-${index}`;
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-controls", panel2.id);
+    panel2.setAttribute("aria-labelledby", button.id);
+    button.addEventListener("click", () => selectLibraryTab(index));
+    button.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+      event.preventDefault();
+      selectLibraryTab(event.key === "Home" ? 0 : event.key === "End" ? libraryPanels.length - 1 : (index + 1) % libraryPanels.length, true);
+    });
+    libraryTabButtons.push(button);
+    libraryTabs.append(button);
+  }
+  selectLibraryTab(0);
+  ownSoundsPanel.append(soundsHint, soundFile, soundName, soundTags, soundKind, soundAdd, soundSearch, soundFilter, soundList);
+  freesoundPanel.append(freesoundSearchHint, missingSoundSuggestions, freesoundQuery, licenseFilter, freesoundSearchButton, freesoundResults, freesoundMore, automaticCacheHeading, automaticCacheRefresh, automaticCacheClear, automaticCacheList);
+  soundLibraryPanel.append(libraryTabs, ownSoundsPanel, freesoundPanel);
+  const creditsButton = document.createElement("button");
+  creditsButton.type = "button";
+  creditsButton.className = "chat-voice-add-button";
+  creditsButton.textContent = "Show saved recording credits";
+  const creditsList = document.createElement("div");
+  creditsList.setAttribute("aria-live", "polite");
+  ownSoundsPanel.append(creditsButton, creditsList);
+  creditsButton.addEventListener("click", () => {
+    void (async () => {
+      creditsButton.disabled = true;
+      try {
+        const response = await fetch("/api/v1/settings/voiceSettings", { credentials: "same-origin", headers: { Accept: "application/json" } });
+        if (!response.ok) throw new Error("Could not load recording credits.");
+        const settings = await response.json();
+        const records = readSavedAudioHistory(settings.value?.chatVoiceSavedAudioHistory).filter((record) => record.soundCredits?.length).reverse();
+        creditsList.replaceChildren();
+        if (!records.length) creditsList.textContent = "No saved recording credits.";
+        for (const record of records) {
+          const group = document.createElement("div");
+          group.className = "chat-voice-favorite-row";
+          const label = document.createElement("div");
+          label.textContent = `Recording ${new Date(record.savedAt).toLocaleString()} \xB7 message ${record.messageId} \xB7 swipe ${record.swipeId + 1}`;
+          const text = record.soundCredits.map((credit) => `\u201C${credit.title}\u201D by ${credit.creator} \xB7 https://freesound.org/s/${credit.soundId}/ \xB7 ${credit.license} \xB7 Modified: trimmed, volume adjusted and mixed with other audio.`).join("\n");
+          const details = document.createElement("div");
+          details.className = "chat-voice-hint";
+          details.textContent = text;
+          const copy = document.createElement("button");
+          copy.type = "button";
+          copy.className = "chat-voice-add-button";
+          copy.textContent = "Copy credits";
+          copy.addEventListener("click", () => {
+            void navigator.clipboard.writeText(text).then(() => setStatus("Credits copied.", "saved")).catch(() => setStatus("Could not copy credits.", "error"));
+          });
+          group.append(label, details, copy);
+          creditsList.append(group);
+        }
+      } catch (error) {
+        creditsList.textContent = error instanceof Error ? error.message : "Could not load recording credits.";
+      } finally {
+        creditsButton.disabled = false;
+      }
+    })();
+  });
+  soundsBody.append(soundTabs, soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel);
+  soundsSection.append(soundsSummary, soundsBody);
   const status = document.createElement("div");
   status.className = "chat-voice-status";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   const advancedSection = document.createElement("details");
-  advancedSection.className = "chat-voice-advanced-section";
+  advancedSection.className = "chat-voice-primary-section";
   const advancedSummary = document.createElement("summary");
-  advancedSummary.className = "chat-voice-advanced-summary";
-  advancedSummary.textContent = "Advanced settings";
+  advancedSummary.className = "chat-voice-primary-summary";
+  advancedSummary.textContent = "Advanced";
   const advancedBody = document.createElement("div");
-  advancedBody.className = "chat-voice-advanced";
+  advancedBody.className = "chat-voice-primary-body";
   advancedSection.append(advancedSummary, advancedBody);
-  panel.append(
+  function createPrimarySection(title) {
+    const section = document.createElement("details");
+    section.className = "chat-voice-primary-section";
+    const summary = document.createElement("summary");
+    summary.className = "chat-voice-primary-summary";
+    summary.textContent = title;
+    const body = document.createElement("div");
+    body.className = "chat-voice-primary-body";
+    section.append(summary, body);
+    return { section, body };
+  }
+  const mainSection = createPrimarySection("Main");
+  const castSection = createPrimarySection("Cast");
+  const catalogSection = createPrimarySection("Catalog");
+  mainSection.body.append(
     context,
     connectionField.field,
     scanField.field,
@@ -3939,19 +5045,29 @@ function setup(ctx) {
     ttsTagField.field,
     ttsTagPlacementField.field,
     tagLlmConnectionField.field,
-    tagLlmModelField.field,
+    tagLlmModelField.field
+  );
+  castSection.body.append(
     narratorField.field,
     userVoiceField.field,
     routingHint,
     addNpcField.field,
     characterTitle,
-    characterList,
+    characterList
+  );
+  catalogSection.body.append(
     favoritesTitle,
     voicesTabStrip,
     favoritesSection,
-    communitySection,
-    status,
-    advancedSection
+    communitySection
+  );
+  panel.append(
+    mainSection.section,
+    castSection.section,
+    catalogSection.section,
+    soundsSection,
+    advancedSection,
+    status
   );
   tab.root.appendChild(panel);
   const playbackBufferField = createField("Playback buffer segments");
@@ -4092,7 +5208,18 @@ function setup(ctx) {
   copyReportButton.addEventListener("click", () => {
     void copyDebugReport();
   });
-  debugActions.append(copyReportButton);
+  const downloadReportButton = document.createElement("button");
+  downloadReportButton.type = "button";
+  downloadReportButton.className = "chat-voice-copy-report-button";
+  downloadReportButton.textContent = "Download Report";
+  downloadReportButton.addEventListener("click", () => {
+    try {
+      setStatus(downloadDebugReport(speakerDebugOutput.value, hostDocument) ? "Debug report download started." : "The debug log is empty.");
+    } catch (error) {
+      setStatus(error instanceof Error ? `Could not download debug report: ${error.message}` : "Could not download debug report.", "error");
+    }
+  });
+  debugActions.append(copyReportButton, downloadReportButton);
   let reductionComponents = { ...FULL_REDUCTION_COMPONENTS };
   const advancedHint = document.createElement("div");
   advancedHint.className = "chat-voice-hint";
@@ -4269,6 +5396,19 @@ function setup(ctx) {
   let lastContextMessageId = null;
   const nativeButtonStates = /* @__PURE__ */ new Map();
   const pendingMessageRequests = /* @__PURE__ */ new Map();
+  const pendingSoundLibrary = /* @__PURE__ */ new Map();
+  let soundLibrarySequence = 0;
+  let soundPreviewContext = null;
+  let soundPreviewSource = null;
+  let externalSoundPreview = null;
+  let externalSoundPreviewObjectUrl = null;
+  let soundPreviewId = null;
+  let soundPreviewProgress = "";
+  const soundPreviewButtons = /* @__PURE__ */ new Map();
+  const externalSoundPreviewButtons = /* @__PURE__ */ new Map();
+  let soundPreviewGeneration = 0;
+  let soundLibraryDisposed = false;
+  const soundPreviewCache = new SoundPreviewCache();
   const pendingStateRequests = /* @__PURE__ */ new Map();
   const pendingSpeakerParseRequests = /* @__PURE__ */ new Map();
   const pendingDecisionStatusRequests = /* @__PURE__ */ new Map();
@@ -4286,6 +5426,765 @@ function setup(ctx) {
     status.textContent = message;
     status.dataset.state = state;
   };
+  let savingEventSounds = false;
+  let savingAmbienceSounds = false;
+  let savingMissingSounds = false;
+  let savingAutoSoundLookup = false;
+  let savingSoundStartupWait = false;
+  let savingSoundVolumes = 0;
+  let eventSoundVolume = DEFAULT_EVENT_VOLUME;
+  let ambienceSoundVolume = DEFAULT_AMBIENCE_VOLUME;
+  let narratorVolume = 1;
+  let characterVolume = 1;
+  function updateSoundVolumeControl(control, label, volume) {
+    control.input.value = String(Math.round(volume * 100));
+    control.value.textContent = `${label}: ${Math.round(volume * 100)}%`;
+  }
+  for (const [control, kind, label] of [
+    [eventSoundVolumeControl, "event", "Event volume"],
+    [ambienceSoundVolumeControl, "ambience", "Ambience volume"],
+    [narratorVolumeControl, "narrator", "Narrator volume"],
+    [characterVolumeControl, "character", "Character voices volume"]
+  ]) {
+    control.input.addEventListener("input", () => {
+      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === "event" ? DEFAULT_EVENT_VOLUME : kind === "ambience" ? DEFAULT_AMBIENCE_VOLUME : 1);
+      if (kind === "event") eventSoundVolume = volume;
+      else if (kind === "ambience") ambienceSoundVolume = volume;
+      else if (kind === "narrator") narratorVolume = volume;
+      else characterVolume = volume;
+      updateSoundVolumeControl(control, label, volume);
+    });
+    control.input.addEventListener("change", () => {
+      const volume = kind === "event" ? eventSoundVolume : kind === "ambience" ? ambienceSoundVolume : kind === "narrator" ? narratorVolume : characterVolume;
+      const key = kind === "event" ? "chatVoiceEventSoundVolume" : kind === "ambience" ? "chatVoiceAmbienceSoundVolume" : kind === "narrator" ? "chatVoiceNarratorVolume" : "chatVoiceCharacterVolume";
+      savingSoundVolumes++;
+      void updateVoiceSettings((current) => ({ ...current, [key]: volume })).catch((error) => {
+        setStatus(error instanceof Error ? error.message : "Could not save sound volume.", "error");
+      }).finally(() => {
+        savingSoundVolumes--;
+      });
+    });
+  }
+  eventSoundsToggle.addEventListener("change", () => {
+    const enabled = eventSoundsToggle.checked;
+    savingEventSounds = true;
+    eventSoundsToggle.disabled = true;
+    void updateVoiceSettings((current) => ({ ...current, chatVoiceEventSounds: enabled })).catch((error) => {
+      eventSoundsToggle.checked = !enabled;
+      setStatus(error instanceof Error ? error.message : "Could not save sound settings.", "error");
+    }).finally(() => {
+      savingEventSounds = false;
+      eventSoundsToggle.disabled = false;
+    });
+  });
+  ambienceSoundsToggle.addEventListener("change", () => {
+    const enabled = ambienceSoundsToggle.checked;
+    savingAmbienceSounds = true;
+    ambienceSoundsToggle.disabled = true;
+    void updateVoiceSettings((current) => ({ ...current, chatVoiceAmbienceSounds: enabled })).catch((error) => {
+      ambienceSoundsToggle.checked = !enabled;
+      setStatus(error instanceof Error ? error.message : "Could not save ambience settings.", "error");
+    }).finally(() => {
+      savingAmbienceSounds = false;
+      ambienceSoundsToggle.disabled = false;
+    });
+  });
+  missingSoundsToggle.addEventListener("change", () => {
+    const enabled = missingSoundsToggle.checked;
+    savingMissingSounds = true;
+    missingSoundsToggle.disabled = true;
+    void updateVoiceSettings((current) => ({ ...current, chatVoiceSuggestMissingSounds: enabled })).catch((error) => {
+      missingSoundsToggle.checked = !enabled;
+      setStatus(error instanceof Error ? error.message : "Could not save suggestion settings.", "error");
+    }).finally(() => {
+      savingMissingSounds = false;
+      missingSoundsToggle.disabled = false;
+    });
+  });
+  autoSoundLookupToggle.addEventListener("change", () => {
+    const enabled = autoSoundLookupToggle.checked;
+    savingAutoSoundLookup = true;
+    autoSoundLookupToggle.disabled = true;
+    void updateVoiceSettings((current) => ({ ...current, chatVoiceAutoSoundLookup: enabled })).catch((error) => {
+      autoSoundLookupToggle.checked = !enabled;
+      setStatus(error instanceof Error ? error.message : "Could not save automatic sound lookup.", "error");
+    }).finally(() => {
+      savingAutoSoundLookup = false;
+      autoSoundLookupToggle.disabled = false;
+    });
+  });
+  soundStartupWaitInput.addEventListener("change", () => {
+    const seconds = Math.min(10, Math.max(0, Math.round(Number(soundStartupWaitInput.value) || 0)));
+    soundStartupWaitInput.value = String(seconds);
+    savingSoundStartupWait = true;
+    soundStartupWaitInput.disabled = true;
+    void updateVoiceSettings((current) => ({ ...current, chatVoiceSoundStartupWaitSeconds: seconds })).catch((error) => setStatus(error instanceof Error ? error.message : "Could not save sound startup wait.", "error")).finally(() => {
+      savingSoundStartupWait = false;
+      soundStartupWaitInput.disabled = false;
+    });
+  });
+  function soundLibraryRequest(type, fields = {}, onProgress) {
+    const requestId = `sound-${Date.now().toString(36)}-${++soundLibrarySequence}`;
+    return new Promise((resolve, reject) => {
+      const timeoutMs = soundRequestTimeoutMs(type);
+      const timer = setTimeout(() => {
+        pendingSoundLibrary.delete(requestId);
+        reject(new Error(`${type === "chat_voice_sound_scene_plan" ? "Sound planner frontend request" : "Sound library request"} timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+      pendingSoundLibrary.set(requestId, { resolve, reject, timer, onProgress });
+      ctx.sendToBackend({ type, requestId, ...fields });
+    });
+  }
+  async function uploadFavoriteSound(favorite, bytes, automatic = false) {
+    if (bytes.length <= 2 * 1024 * 1024) {
+      let binary = "";
+      for (let index = 0; index < bytes.length; index += 8192) binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+      return (await soundLibraryRequest("chat_voice_sound_library_add", { favorite, audio: btoa(binary), automatic })).favorite;
+    }
+    const begin = await soundLibraryRequest("chat_voice_sound_upload_begin", { size: bytes.length });
+    if (!begin.uploadId) throw new Error("Could not start sound upload.");
+    const uploadId = begin.uploadId;
+    try {
+      for (let offset = 0; offset < bytes.length; offset += SOUND_TRANSFER_CHUNK_BYTES) {
+        const part = bytes.subarray(offset, offset + SOUND_TRANSFER_CHUNK_BYTES);
+        let binary = "";
+        for (let index = 0; index < part.length; index += 8192) binary += String.fromCharCode(...part.subarray(index, index + 8192));
+        await soundLibraryRequest("chat_voice_sound_upload_chunk", { uploadId, offset, audio: btoa(binary) });
+      }
+      return (await soundLibraryRequest("chat_voice_sound_upload_finish", { uploadId, favorite, automatic })).favorite;
+    } catch (error) {
+      void soundLibraryRequest("chat_voice_sound_upload_cancel", { uploadId }).catch(() => void 0);
+      throw error;
+    }
+  }
+  async function downloadFreesoundPreview(url) {
+    const cached = soundPreviewCache.get(url);
+    if (cached) return cached;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3e4);
+    try {
+      const response = await fetch(url, { credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: controller.signal });
+      if (!response.ok || !response.body) throw new Error("Freesound preview download is unavailable.");
+      const size = Number(response.headers.get("content-length"));
+      if (Number.isFinite(size) && size > MAX_FAVORITE_SOUND_BYTES) throw new Error("The preview exceeds 48 MiB.");
+      const reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_FAVORITE_SOUND_BYTES) throw new Error("The preview exceeds 48 MiB.");
+          chunks.push(value);
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => void 0);
+        throw error;
+      }
+      if (!total) throw new Error("The Freesound preview was empty.");
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return bytes;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  let freesoundPage = 1;
+  let freesoundSearchQuery = "";
+  let freesoundPageResults = [];
+  async function searchFreesound(next) {
+    const query = next ? freesoundSearchQuery : freesoundQuery.value.trim();
+    if (!query) {
+      setStatus("Enter a Freesound search first.", "error");
+      return;
+    }
+    if (!next) {
+      freesoundPage = 1;
+      freesoundSearchQuery = query;
+    }
+    freesoundSearchButton.disabled = true;
+    freesoundMore.disabled = true;
+    stopSoundPreview();
+    externalSoundPreviewButtons.clear();
+    freesoundResults.replaceChildren();
+    const loading = document.createElement("div");
+    loading.className = "chat-voice-hint";
+    loading.textContent = "Searching Freesound\u2026";
+    freesoundResults.append(loading);
+    try {
+      const response = await soundLibraryRequest("chat_voice_freesound_search", { query, page: freesoundPage });
+      if (soundLibraryDisposed) return;
+      freesoundResults.replaceChildren();
+      freesoundPageResults = Array.isArray(response.results) ? response.results : [];
+      freesoundMore.hidden = !response.hasMore;
+      renderFreesoundPage();
+    } catch (error) {
+      if (!soundLibraryDisposed) {
+        loading.textContent = error instanceof Error ? error.message : "Could not search Freesound.";
+        freesoundResults.replaceChildren(loading);
+        freesoundMore.hidden = true;
+      }
+    } finally {
+      freesoundSearchButton.disabled = false;
+      freesoundMore.disabled = false;
+    }
+  }
+  function renderFreesoundPage() {
+    freesoundResults.replaceChildren();
+    const results = freesoundPageResults.filter((item) => licenseFilter.value === "all" || (licenseFilter.value === "supported" ? isFreesoundImportLicense(item.license) : licenseFilter.value === "cc0" ? isFreesoundCc0(item.license) : isFreesoundImportLicense(item.license) && !isFreesoundCc0(item.license)));
+    if (!results.length) {
+      const empty = document.createElement("div");
+      empty.className = "chat-voice-hint";
+      empty.textContent = "No matching results on this page.";
+      freesoundResults.append(empty);
+    }
+    for (const item of results) {
+      if (!Number.isSafeInteger(item.id) || item.id < 1) continue;
+      const row = document.createElement("div");
+      row.className = "chat-voice-favorite-row";
+      const link = document.createElement("a");
+      link.href = `https://freesound.org/s/${item.id}/`;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = item.name;
+      const info = document.createElement("div");
+      info.className = "chat-voice-hint";
+      info.textContent = `By ${item.username} \xB7 ${item.duration.toFixed(1)} seconds \xB7 ${item.license}`;
+      row.append(link, info);
+      const previewUrl2 = safeFreesoundPreviewUrl(item.previewUrl, item.id);
+      if (previewUrl2) {
+        const id = `freesound:${item.id}`;
+        const preview = document.createElement("button");
+        preview.type = "button";
+        preview.className = "chat-voice-preview-button";
+        externalSoundPreviewButtons.set(id, preview);
+        updateSoundPreviewButton(id);
+        preview.addEventListener("click", () => {
+          if (soundPreviewId === id) {
+            stopSoundPreview();
+            return;
+          }
+          stopSoundPreview();
+          stopVoicePreview();
+          const generation = soundPreviewGeneration;
+          soundPreviewId = id;
+          soundPreviewProgress = "Loading";
+          updateSoundPreviewButton(id);
+          const cached = soundPreviewCache.get(previewUrl2);
+          externalSoundPreviewObjectUrl = cached ? URL.createObjectURL(new Blob([cached], { type: "audio/mpeg" })) : null;
+          const audio = new Audio(externalSoundPreviewObjectUrl ?? previewUrl2);
+          externalSoundPreview = audio;
+          audio.onplaying = () => {
+            if (generation === soundPreviewGeneration) {
+              soundPreviewProgress = "";
+              updateSoundPreviewButton(id);
+            }
+          };
+          audio.onended = () => {
+            if (generation === soundPreviewGeneration) stopSoundPreview();
+          };
+          audio.onerror = () => {
+            if (generation === soundPreviewGeneration) {
+              stopSoundPreview();
+              setStatus("Could not play the Freesound preview.", "error");
+            }
+          };
+          void audio.play().catch(() => {
+            if (generation === soundPreviewGeneration) {
+              stopSoundPreview();
+              setStatus("Could not play the Freesound preview.", "error");
+            }
+          });
+        });
+        row.append(preview);
+        if (isFreesoundImportLicense(item.license)) {
+          const category = document.createElement("select");
+          category.setAttribute("aria-label", `Sound type for ${item.name}`);
+          for (const [value, label] of [["event", "Event sound"], ["ambience", "Ambience"]]) {
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = label;
+            category.append(option);
+          }
+          const add = document.createElement("button");
+          add.type = "button";
+          add.className = "chat-voice-add-button";
+          add.textContent = "Import preview";
+          if (item.duration > MAX_FAVORITE_SOUND_SECONDS) {
+            add.disabled = true;
+            add.title = "Import is limited to 3 minutes.";
+            const reason = document.createElement("div");
+            reason.className = "chat-voice-hint";
+            reason.textContent = "Import unavailable: this sound is longer than 3 minutes.";
+            row.append(reason);
+          }
+          add.addEventListener("click", () => {
+            void (async () => {
+              add.disabled = true;
+              add.textContent = "Importing\u2026";
+              try {
+                const url = safeFreesoundPreviewUrl(item.previewUrl, item.id);
+                if (!url || !isFreesoundImportLicense(item.license)) throw new Error("This preview is not available for import.");
+                if (item.duration > MAX_FAVORITE_SOUND_SECONDS) throw new Error("Sound must be at most 3 minutes long.");
+                const bytes = await downloadFreesoundPreview(url);
+                const Context = window.AudioContext ?? window.webkitAudioContext;
+                if (!Context) throw new Error("This browser cannot validate audio files.");
+                const context2 = new Context();
+                try {
+                  const decoded = await context2.decodeAudioData(bytes.buffer.slice(0));
+                  if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels > 2) throw new Error("Preview must be mono or stereo and at most 3 minutes.");
+                } finally {
+                  await context2.close().catch(() => void 0);
+                }
+                if (!soundLibraryDisposed) soundPreviewCache.put(url, bytes);
+                await uploadFavoriteSound({ name: item.name.trim().slice(0, 120), description: "", tags: item.tags ?? [], kind: category.value === "ambience" ? "ambience" : "event", mime: "audio/mpeg", provenance: { provider: "freesound", soundId: item.id, title: item.name, creator: item.username, license: item.license, sourceUrl: `https://freesound.org/s/${item.id}/` } }, bytes);
+                await refreshSoundLibrary();
+                setStatus("Freesound preview imported to favorites.", "saved");
+              } catch (error) {
+                setStatus(error instanceof Error && error.name === "AbortError" ? "Freesound preview download timed out." : error instanceof TypeError ? "Could not download the preview; your browser or server may block cross-origin requests." : error instanceof Error ? error.message : "Could not import the Freesound preview.", "error");
+              } finally {
+                add.disabled = false;
+                add.textContent = "Import preview";
+              }
+            })();
+          });
+          row.append(category, add);
+        } else {
+          const reason = document.createElement("div");
+          reason.className = "chat-voice-hint";
+          reason.textContent = "Import unavailable: this license is not supported.";
+          row.append(reason);
+        }
+      } else {
+        const reason = document.createElement("div");
+        reason.className = "chat-voice-hint";
+        reason.textContent = "Preview and import are unavailable for this result.";
+        row.append(reason);
+      }
+      freesoundResults.append(row);
+    }
+  }
+  freesoundSearchButton.addEventListener("click", () => {
+    void searchFreesound(false);
+  });
+  freesoundMore.addEventListener("click", () => {
+    freesoundPage++;
+    void searchFreesound(true);
+  });
+  licenseFilter.addEventListener("change", renderFreesoundPage);
+  async function readSoundAudio(id, isCancelled = () => false, onProgress = () => void 0, automatic = false, progressiveContext, onFirstFrames, onNextFrames) {
+    const result = await soundLibraryRequest("chat_voice_sound_library_read", { id, automatic });
+    try {
+      if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
+      if (!result.favorite || result.favorite.id !== id || !Number.isSafeInteger(result.favorite.bytes) || result.favorite.bytes < 1 || result.favorite.bytes > MAX_FAVORITE_SOUND_BYTES) throw new Error("Invalid sound record.");
+      const bytes = new Uint8Array(result.favorite.bytes);
+      let decodedBuffer;
+      let progressive;
+      let progressiveLevel;
+      if (progressiveContext && result.favorite.kind === "ambience" && result.favorite.mime === "audio/wav" && result.chunked) {
+        progressiveLevel = new SoundLevelAccumulator();
+        progressive = new ProgressiveWavDecoder(bytes.length, (format) => {
+          const frames = format.dataBytes / format.blockAlign;
+          if (frames * format.channels * 4 > 128 * 1024 * 1024) throw new Error("Progressive WAV exceeds memory limit.");
+          decodedBuffer = progressiveContext.createBuffer(format.channels, frames, format.sampleRate);
+        }, (channels, startFrame) => {
+          if (!decodedBuffer) throw new Error("Progressive WAV format unavailable.");
+          progressiveLevel.add(channels);
+          for (let channel = 0; channel < channels.length; channel++) decodedBuffer.copyToChannel(new Float32Array(channels[channel]), channel, startFrame);
+          if (startFrame === 0 && onFirstFrames && channels[0].length < decodedBuffer.length && channels[0].length / decodedBuffer.sampleRate >= 0.3) {
+            const first = progressiveContext.createBuffer(channels.length, channels[0].length, decodedBuffer.sampleRate);
+            for (let channel = 0; channel < channels.length; channel++) first.copyToChannel(new Float32Array(channels[channel]), channel);
+            onFirstFrames(first, result.favorite);
+          }
+          if (startFrame > 0 && onNextFrames) onNextFrames(channels, startFrame, decodedBuffer.sampleRate);
+        });
+      }
+      const decodePrefix = (length) => {
+        if (!progressive) return;
+        try {
+          progressive.push(bytes.subarray(0, length));
+        } catch {
+          progressive = void 0;
+          decodedBuffer = void 0;
+          progressiveLevel = void 0;
+        }
+      };
+      onProgress(0, bytes.length);
+      const decode = (audio, offset) => {
+        const binary = atob(audio);
+        if (!binary.length || offset + binary.length > bytes.length) throw new Error("Invalid sound download chunk.");
+        for (let i = 0; i < binary.length; i++) bytes[offset + i] = binary.charCodeAt(i);
+        return binary.length;
+      };
+      if (!result.chunked) {
+        if (!result.audio || decode(result.audio, 0) !== bytes.length) throw new Error("Incomplete sound download.");
+        onProgress(bytes.length, bytes.length);
+      } else {
+        if (!result.downloadId) throw new Error("Sound download could not be started.");
+        for (let offset = 0; offset < bytes.length; ) {
+          if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
+          const chunk = await soundLibraryRequest("chat_voice_sound_library_read_chunk", { downloadId: result.downloadId, offset });
+          if (isCancelled()) throw new DOMException("Sound download stopped.", "AbortError");
+          if (!chunk.audio || chunk.offset !== offset || chunk.favorite?.id !== id || chunk.favorite.bytes !== bytes.length) throw new Error("Invalid sound download response.");
+          const length = decode(chunk.audio, offset);
+          if (length !== Math.min(SOUND_TRANSFER_CHUNK_BYTES, bytes.length - offset)) throw new Error("Incomplete sound download chunk.");
+          offset += length;
+          decodePrefix(offset);
+          onProgress(offset, bytes.length);
+        }
+      }
+      if (progressive) {
+        try {
+          progressive.finish();
+        } catch {
+          decodedBuffer = void 0;
+          progressiveLevel = void 0;
+        }
+      }
+      return { favorite: result.favorite, bytes, decodedBuffer, progressiveGain: progressiveLevel?.gain("ambience") };
+    } finally {
+      if (result.downloadId) void soundLibraryRequest("chat_voice_sound_download_release", { downloadId: result.downloadId }).catch(() => void 0);
+    }
+  }
+  async function refreshAutomaticCache() {
+    const entries = (await soundLibraryRequest("chat_voice_sound_library_list", { automatic: true })).favorites ?? [];
+    automaticCacheList.replaceChildren();
+    if (!entries.length) {
+      automaticCacheList.textContent = "No automatically cached sounds.";
+      return;
+    }
+    for (const entry of entries) {
+      const row = document.createElement("div");
+      row.className = "chat-voice-favorite-row";
+      const label = document.createElement("div");
+      label.textContent = `${entry.name} (${entry.kind})`;
+      const credit = document.createElement("div");
+      credit.className = "chat-voice-hint";
+      credit.textContent = `Freesound \xB7 ${entry.provenance?.creator ?? ""} \xB7 ${entry.provenance?.license ?? ""}`;
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "chat-voice-preview-button";
+      save.textContent = "Add to favorites";
+      save.addEventListener("click", () => {
+        void (async () => {
+          try {
+            save.disabled = true;
+            const sound = await readSoundAudio(entry.id, void 0, void 0, true);
+            await uploadFavoriteSound({ name: sound.favorite.name, description: "", tags: sound.favorite.tags, kind: sound.favorite.kind, mime: sound.favorite.mime, provenance: sound.favorite.provenance }, sound.bytes);
+            await refreshSoundLibrary();
+            setStatus("Cached sound added to favorites.", "saved");
+          } catch (error) {
+            setStatus(error instanceof Error ? error.message : "Could not save sound.", "error");
+          } finally {
+            save.disabled = false;
+          }
+        })();
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "chat-voice-delete-button";
+      remove.textContent = "\xD7";
+      remove.setAttribute("aria-label", `Remove cached ${entry.name}`);
+      remove.addEventListener("click", () => {
+        void (async () => {
+          const { confirmed } = await ctx.ui.showConfirm({ title: "Remove cached sound?", message: `Remove \u201C${entry.name}\u201D from the automatic cache? It may be found again later.`, confirmLabel: "Remove", cancelLabel: "Cancel", variant: "warning" });
+          if (!confirmed) return;
+          try {
+            await soundLibraryRequest("chat_voice_sound_library_remove", { id: entry.id, automatic: true });
+            await refreshAutomaticCache();
+          } catch (error) {
+            setStatus(error instanceof Error ? error.message : "Could not remove cached sound.", "error");
+          }
+        })();
+      });
+      row.append(label, credit, save, remove);
+      automaticCacheList.append(row);
+    }
+  }
+  automaticCacheRefresh.addEventListener("click", () => {
+    void refreshAutomaticCache().catch((error) => setStatus(error instanceof Error ? error.message : "Could not load cached sounds.", "error"));
+  });
+  automaticCacheClear.addEventListener("click", () => {
+    void (async () => {
+      automaticCacheClear.disabled = true;
+      try {
+        const entries = (await soundLibraryRequest("chat_voice_sound_library_list", { automatic: true })).favorites ?? [];
+        if (!entries.length) {
+          await refreshAutomaticCache();
+          setStatus("Automatic sound cache is already empty.");
+          return;
+        }
+        const { confirmed } = await ctx.ui.showConfirm({ title: "Clear automatic sound cache?", message: `Remove ${entries.length} automatically cached sound${entries.length === 1 ? "" : "s"}? Favorites and saved recordings will not be affected. New sounds cached during this operation will remain.`, confirmLabel: "Clear cache", cancelLabel: "Cancel", variant: "warning" });
+        if (!confirmed) return;
+        const result = await clearAutomaticSoundCache(entries.map((entry) => entry.id), (id) => soundLibraryRequest("chat_voice_sound_library_remove", { id, automatic: true }));
+        await refreshAutomaticCache();
+        setStatus(result.failed ? `Removed ${result.removed} cached sounds; ${result.failed} could not be removed.` : `Removed ${result.removed} cached sound${result.removed === 1 ? "" : "s"}.`, result.failed ? "error" : "saved");
+      } catch (error) {
+        setStatus(error instanceof Error ? error.message : "Could not clear automatic sound cache.", "error");
+      } finally {
+        automaticCacheClear.disabled = false;
+      }
+    })();
+  });
+  async function updateFreesoundKey(action) {
+    freesoundSave.disabled = true;
+    freesoundRemove.disabled = true;
+    try {
+      const result = await soundLibraryRequest("chat_voice_freesound_key", { action, ...action === "save" ? { key: freesoundKey.value } : {} });
+      if (soundLibraryDisposed) return;
+      freesoundKey.value = "";
+      freesoundStatus.textContent = result.hasKey ? "Freesound API key saved." : "No Freesound API key saved.";
+    } catch (error) {
+      freesoundStatus.textContent = error instanceof Error ? error.message : "Could not update Freesound key.";
+    } finally {
+      freesoundSave.disabled = false;
+      freesoundRemove.disabled = false;
+    }
+  }
+  freesoundSave.addEventListener("click", () => {
+    void updateFreesoundKey("save");
+  });
+  freesoundRemove.addEventListener("click", () => {
+    void updateFreesoundKey("remove");
+  });
+  function updateSoundPreviewButton(id) {
+    const button = soundPreviewButtons.get(id) ?? externalSoundPreviewButtons.get(id);
+    if (!button) return;
+    const active = id === soundPreviewId;
+    button.innerHTML = active ? STOP_ACTION_ICON : PLAY_TTS_ACTION_ICON;
+    const label = active ? soundPreviewProgress ? `Stop preview (${soundPreviewProgress})` : "Stop preview" : "Preview sound";
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.setAttribute("aria-pressed", String(active));
+    if (active && soundPreviewProgress) button.append(document.createTextNode(` ${soundPreviewProgress}`));
+  }
+  function stopSoundPreview() {
+    const previous = soundPreviewId;
+    soundPreviewId = null;
+    soundPreviewProgress = "";
+    soundPreviewGeneration += 1;
+    try {
+      soundPreviewSource?.stop();
+    } catch {
+    }
+    soundPreviewSource = null;
+    if (externalSoundPreview) {
+      externalSoundPreview.pause();
+      externalSoundPreview.removeAttribute("src");
+      externalSoundPreview.load();
+      externalSoundPreview = null;
+    }
+    if (externalSoundPreviewObjectUrl) {
+      URL.revokeObjectURL(externalSoundPreviewObjectUrl);
+      externalSoundPreviewObjectUrl = null;
+    }
+    if (soundPreviewContext) void soundPreviewContext.close().catch(() => void 0);
+    soundPreviewContext = null;
+    if (previous) updateSoundPreviewButton(previous);
+  }
+  let favoriteSounds = [];
+  async function refreshSoundLibrary() {
+    const response = await soundLibraryRequest("chat_voice_sound_library_list");
+    if (soundLibraryDisposed) return;
+    favoriteSounds = response.favorites ?? [];
+    renderSoundLibrary();
+  }
+  function renderSoundLibrary() {
+    soundList.replaceChildren();
+    soundPreviewButtons.clear();
+    const query = soundSearch.value.trim().toLocaleLowerCase();
+    const visible = favoriteSounds.filter((favorite) => (soundFilter.value === "all" || soundFilter.value === favorite.kind) && (!query || [favorite.name, favorite.description, ...favorite.tags].some((text) => text.toLocaleLowerCase().includes(query))));
+    if (!visible.length) {
+      const empty = document.createElement("div");
+      empty.className = "chat-voice-hint";
+      empty.textContent = favoriteSounds.length ? "No matching favorite sounds." : "No favorite sounds yet.";
+      soundList.appendChild(empty);
+      return;
+    }
+    for (const favorite of visible) {
+      const row = document.createElement("div");
+      row.className = "chat-voice-favorite-row";
+      const name = document.createElement("input");
+      name.value = favorite.name;
+      name.maxLength = 120;
+      name.setAttribute("aria-label", "Favorite sound name");
+      const tags = document.createElement("input");
+      tags.value = favorite.tags.join(", ");
+      tags.setAttribute("aria-label", `Trigger words for ${favorite.name}`);
+      const kind = document.createElement("select");
+      kind.setAttribute("aria-label", `Sound type for ${favorite.name}`);
+      for (const [value, label] of [["event", "Event sound"], ["ambience", "Ambience"]]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        kind.appendChild(option);
+      }
+      kind.value = favorite.kind;
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "chat-voice-preview-button";
+      soundPreviewButtons.set(favorite.id, preview);
+      updateSoundPreviewButton(favorite.id);
+      preview.addEventListener("click", () => {
+        void (async () => {
+          if (soundPreviewId === favorite.id) {
+            stopSoundPreview();
+            setStatus("Sound preview stopped.");
+            return;
+          }
+          stopSoundPreview();
+          stopVoicePreview();
+          const generation = soundPreviewGeneration;
+          soundPreviewId = favorite.id;
+          soundPreviewProgress = "Loading";
+          updateSoundPreviewButton(favorite.id);
+          try {
+            const Context = window.AudioContext ?? window.webkitAudioContext;
+            if (!Context) throw new Error("Audio preview is unavailable in this browser.");
+            const context2 = new Context();
+            soundPreviewContext = context2;
+            await context2.resume();
+            const result = await readSoundAudio(favorite.id, () => soundLibraryDisposed || generation !== soundPreviewGeneration, (received, total) => {
+              if (generation !== soundPreviewGeneration) return;
+              soundPreviewProgress = `${Math.floor(received * 100 / total)}%`;
+              updateSoundPreviewButton(favorite.id);
+            });
+            if (soundLibraryDisposed || generation !== soundPreviewGeneration) return;
+            soundPreviewProgress = "Decoding";
+            updateSoundPreviewButton(favorite.id);
+            const decoded = await context2.decodeAudioData(result.bytes.buffer);
+            if (soundLibraryDisposed || generation !== soundPreviewGeneration) return;
+            if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels > 2) throw new Error("Sound preview requires mono or stereo audio of at most 3 minutes.");
+            const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index));
+            const source = context2.createBufferSource();
+            const gain = context2.createGain();
+            gain.gain.value = soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === "ambience" ? ambienceSoundVolume : eventSoundVolume);
+            source.buffer = decoded;
+            source.connect(gain);
+            gain.connect(context2.destination);
+            soundPreviewSource = source;
+            source.onended = () => {
+              if (generation === soundPreviewGeneration) stopSoundPreview();
+            };
+            soundPreviewProgress = "";
+            updateSoundPreviewButton(favorite.id);
+            source.start();
+          } catch (error) {
+            if (generation === soundPreviewGeneration) {
+              stopSoundPreview();
+              setStatus(error instanceof Error ? error.message : "Could not preview sound.", "error");
+            }
+          }
+        })();
+      });
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "chat-voice-preview-button";
+      save.textContent = "Save";
+      save.addEventListener("click", () => {
+        void (async () => {
+          try {
+            save.disabled = true;
+            await soundLibraryRequest("chat_voice_sound_library_edit", { id: favorite.id, favorite: { name: name.value, description: favorite.description, tags: tags.value.split(",").map((tag) => tag.trim()).filter(Boolean), kind: kind.value } });
+            await refreshSoundLibrary();
+            setStatus("Favorite sound saved.", "saved");
+          } catch (error) {
+            setStatus(error instanceof Error ? error.message : "Could not save sound.", "error");
+          } finally {
+            save.disabled = false;
+          }
+        })();
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "chat-voice-delete-button";
+      remove.textContent = "\xD7";
+      remove.setAttribute("aria-label", `Delete ${favorite.name}`);
+      remove.addEventListener("click", () => {
+        void (async () => {
+          const { confirmed } = await ctx.ui.showConfirm({ title: "Delete favorite sound?", message: `Remove \u201C${favorite.name}\u201D and its stored audio?`, confirmLabel: "Delete", cancelLabel: "Cancel", variant: "warning" });
+          if (!confirmed) return;
+          try {
+            await soundLibraryRequest("chat_voice_sound_library_remove", { id: favorite.id });
+            await refreshSoundLibrary();
+            setStatus("Favorite sound deleted.", "saved");
+          } catch (error) {
+            setStatus(error instanceof Error ? error.message : "Could not delete sound.", "error");
+          }
+        })();
+      });
+      row.append(name, tags, kind, preview, save, remove);
+      if (favorite.provenance?.provider === "freesound" && Number.isSafeInteger(favorite.provenance.soundId) && favorite.provenance.soundId > 0) {
+        const credit = document.createElement("div");
+        credit.className = "chat-voice-hint";
+        credit.textContent = `Freesound \xB7 ${favorite.provenance.creator} \xB7 ${favorite.provenance.license} `;
+        const source = document.createElement("a");
+        source.href = `https://freesound.org/s/${favorite.provenance.soundId}/`;
+        source.target = "_blank";
+        source.rel = "noopener noreferrer";
+        source.textContent = "Source";
+        credit.append(source);
+        row.append(credit);
+      }
+      soundList.appendChild(row);
+    }
+  }
+  soundSearch.addEventListener("input", renderSoundLibrary);
+  soundFilter.addEventListener("change", renderSoundLibrary);
+  soundsSection.addEventListener("toggle", () => {
+    if (soundsSection.open) {
+      void refreshSoundLibrary().catch((error) => setStatus(error instanceof Error ? error.message : "Could not load sounds.", "error"));
+      void updateFreesoundKey("status");
+    }
+  });
+  soundFile.addEventListener("change", () => {
+    if (!soundName.value && soundFile.files?.[0]) soundName.value = soundFile.files[0].name.replace(/\.[^.]+$/u, "").slice(0, 120);
+  });
+  soundAdd.addEventListener("click", () => {
+    void (async () => {
+      const file = soundFile.files?.[0];
+      if (!file) {
+        setStatus("Choose an audio file first.", "error");
+        return;
+      }
+      if (file.size > MAX_FAVORITE_SOUND_BYTES) {
+        setStatus("Sound files must be at most 48 MiB.", "error");
+        return;
+      }
+      const types = { mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", webm: "audio/webm" };
+      const mime = types[file.name.split(".").pop()?.toLowerCase() ?? ""] ?? file.type;
+      soundAdd.disabled = true;
+      try {
+        const data = await file.arrayBuffer();
+        const Context = window.AudioContext ?? window.webkitAudioContext;
+        if (!Context) throw new Error("This browser cannot validate audio files.");
+        const audioContext = new Context();
+        try {
+          const audio = await audioContext.decodeAudioData(data.slice(0));
+          if (!isSupportedSoundDuration(audio.duration)) throw new Error("Sound must be longer than 0 seconds and at most 3 minutes long.");
+        } finally {
+          await audioContext.close().catch(() => void 0);
+        }
+        const bytes = new Uint8Array(data);
+        const favorite = { name: soundName.value, tags: soundTags.value.split(",").map((tag) => tag.trim()).filter(Boolean), kind: soundKind.value, mime };
+        await uploadFavoriteSound(favorite, bytes);
+        soundFile.value = "";
+        soundName.value = "";
+        soundTags.value = "";
+        await refreshSoundLibrary();
+        setStatus("Favorite sound added.", "saved");
+      } catch (error) {
+        setStatus(error instanceof Error ? error.message : "Could not add sound.", "error");
+      } finally {
+        soundAdd.disabled = false;
+      }
+    })();
+  });
   function nativeTtsButtonLabel(button) {
     return [
       button.getAttribute("title"),
@@ -4488,14 +6387,14 @@ function setup(ctx) {
   favoritePickers.add(userFavoritePicker);
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: "",
-    placeholder: "tracker, prefix:http:, prefix:https:\nenclosed: ![ | ]",
+    placeholder: "tracker, state:, prefix:http:\nenclosed: ![ | ]",
     rows: 3,
     ariaLabel: "Tags, prefixes, or enclosed text to skip globally",
     onChange: () => scheduleSkippedTrackerTagsSave()
   });
   const skippedTagsHint = document.createElement("div");
   skippedTagsHint.className = "chat-voice-hint";
-  skippedTagsHint.textContent = "Separate tag names, tag/comment marker pairs, and prefix rules with commas, for example: tracker, prefix:http:, prefix:https:. A prefix skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.";
+  skippedTagsHint.textContent = "Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.";
   skippedTagsField.slot.append(skippedTagsHint);
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
     value: "ambiguous",
@@ -5207,7 +7106,7 @@ function setup(ctx) {
     updatePlaybackButtons();
     return playback.persistenceState === "pending";
   }
-  async function playDecodedBuffer(playback, segment, volume) {
+  async function playDecodedBuffer(playback, segment, volume, onStart) {
     if (playback.controller.signal.aborted) throw new DOMException("Playback stopped.", "AbortError");
     const buffer = segment.decodedBuffer ?? await playback.context.decodeAudioData(segment.data.slice(0));
     if (playback.controller.signal.aborted) throw new DOMException("Playback stopped.", "AbortError");
@@ -5233,6 +7132,7 @@ function setup(ctx) {
         resolve();
       };
       source.start();
+      onStart?.();
     });
     return buffer;
   }
@@ -5298,6 +7198,7 @@ function setup(ctx) {
     });
   }
   async function playMessage(messageId, nativeRegenerationAction = false, automatic = false, expectedSwipe) {
+    stopSoundPreview();
     if (activePlayback?.messageId === messageId) {
       if (automatic) return;
       playbackStartup.cancel();
@@ -5364,6 +7265,12 @@ function setup(ctx) {
       const connectionVersionAtLoad = globalConnectionVersion;
       const preferences = await loadPlaybackPreferences();
       if (!ownsStartup()) return;
+      if (savingSoundVolumes) {
+        preferences.eventSoundVolume = eventSoundVolume;
+        preferences.ambienceSoundVolume = ambienceSoundVolume;
+        preferences.narratorVolume = narratorVolume;
+        preferences.characterVolume = characterVolume;
+      }
       if (llmSettingsSaveTimer || savingLlmSettings) {
         preferences.speakerParsingMode = speakerParsingMode;
         preferences.ttsTagStyle = ttsTagStyle;
@@ -5395,6 +7302,14 @@ function setup(ctx) {
         setStatus("Choose a TTS connection before playing.", "error");
         return;
       }
+      const eventSourceText = preparePlaybackContent(message.content, preferences.skippedTrackerTags);
+      const soundPlanStarted = Date.now();
+      const soundPlanProgress = [];
+      const earlySoundPlan = (preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 3e4 && eventSourceText.trim() ? soundLibraryRequest("chat_voice_sound_scene_plan", { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, suggestMissing: preferences.suggestMissingSounds || preferences.autoSoundLookup }, (progress) => {
+        soundPlanProgress.push(progress);
+      }).then((result) => ({ result, error: null, completedAt: Date.now() }), (error) => ({ result: null, error, completedAt: Date.now() })) : null;
+      const openingSoundPlan = earlySoundPlan ? soundLibraryRequest("chat_voice_sound_scene_plan", { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, opening: true }).then((result) => ({ result, error: null, completedAt: Date.now() }), (error) => ({ result: null, error, completedAt: Date.now() })) : null;
+      const earlyAmbiencePlan = earlySoundPlan && preferences.ambienceSounds ? soundLibraryRequest("chat_voice_sound_scene_plan", { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, ambienceEarly: true, includeAutomatic: preferences.autoSoundLookup }).then((result) => ({ result, error: null, completedAt: Date.now() }), (error) => ({ result: null, error, completedAt: Date.now() })) : null;
       const connectionProfileVoice = (connections.find((connection) => connection.id === connectionId)?.voice ?? "").trim();
       let autoCastDiagnostics = [];
       if (preferences.autoVoiceCasting && poolVoicesForAutoCast().length && (!config.narratorVoice || !config.userVoice || playbackChat.characters.some((character) => !config.characterVoices[character.id]))) {
@@ -5474,6 +7389,335 @@ function setup(ctx) {
       playbackStartup.finish(startupToken);
       updatePlaybackButtons();
       const playbackSetupFinishedAt = Date.now();
+      suggestionPlayback = playback;
+      missingSoundSuggestions.textContent = "No missing-sound suggestions for the current playback.";
+      let eventCues = [];
+      let openingCues = [];
+      let localOpeningCue = null;
+      let resolveLocalOpening;
+      const localOpeningReady = new Promise((resolve) => {
+        resolveLocalOpening = resolve;
+      });
+      let fullCues = null;
+      let mergedPlan = null;
+      let eventSpans = [];
+      const cueArrivalBoundary = /* @__PURE__ */ new Map();
+      const eventAssets = /* @__PURE__ */ new Map();
+      const partialAmbience = /* @__PURE__ */ new Set();
+      const progressiveBacklog = new ProgressiveWavBacklog();
+      let onSoundAssetReady = () => {
+      };
+      let finishPartialAmbience = () => {
+      };
+      let appendPartialAmbience = () => false;
+      const soundAssetKinds = /* @__PURE__ */ new Map();
+      const soundAssetNames = /* @__PURE__ */ new Map();
+      let soundLibrarySnapshot = null;
+      const soundCreditAssets = /* @__PURE__ */ new Map();
+      const usedSoundCredits = /* @__PURE__ */ new Map();
+      const soundLoadQueue = new SoundLoadQueue(2);
+      const automaticSoundIds = /* @__PURE__ */ new Set();
+      const automaticDiagnostics = [];
+      let automaticDiagnosticsReady = false;
+      const logAutomaticSound = (line) => {
+        const text = `Automatic sound: ${line}`;
+        if (!automaticDiagnosticsReady) automaticDiagnostics.push(text);
+        else if (suggestionPlayback === playback) appendSpeakerDebugLog(text);
+      };
+      logAutomaticSound(`enabled=${preferences.autoSoundLookup}, events=${preferences.eventSounds}, ambience=${preferences.ambienceSounds}, planner=${earlySoundPlan ? "requested" : "not requested"}.`);
+      const automaticCache = preferences.autoSoundLookup ? soundLibraryRequest("chat_voice_sound_library_list", { automatic: true }).then((result) => {
+        const entries = result.favorites ?? [];
+        logAutomaticSound(`cache loaded: entries=${entries.length}.`);
+        return entries;
+      }).catch(() => {
+        logAutomaticSound("cache read failed; continuing with an empty cache.");
+        return [];
+      }) : Promise.resolve([]);
+      let soundWorkClosed = false;
+      const soundLoadStatus = /* @__PURE__ */ new Map();
+      let eventPlanState = "not-requested";
+      let openingPlanState = openingSoundPlan ? "pending" : "not-requested";
+      let eventAssetFailures = 0;
+      let lastReachedSoundBoundary = -1;
+      let planReceivedAfterBoundary = -1;
+      const selectedEventCues = /* @__PURE__ */ new Set();
+      const mixedAmbienceKeys = /* @__PURE__ */ new Set();
+      const selectedEvents = /* @__PURE__ */ new Map();
+      const mixedVoices = /* @__PURE__ */ new Map();
+      const capturedTimeline = [];
+      let timelineOrigin = null;
+      let timelineEnd = 0;
+      let timelineUsed = false;
+      let stopContinuousAmbience = () => {
+      };
+      const pendingAmbienceFades = /* @__PURE__ */ new Set();
+      const selectedAudio = { events: selectedEvents, voices: mixedVoices, timeline: capturedTimeline, get origin() {
+        return timelineOrigin;
+      }, get end() {
+        return timelineEnd;
+      }, get continuous() {
+        return timelineUsed;
+      } };
+      let eventSelectionStarted = false;
+      let resolveEventSelection;
+      const eventSelection = new Promise((resolve) => {
+        resolveEventSelection = resolve;
+      });
+      if (!preferences.eventSounds && !preferences.ambienceSounds) resolveEventSelection(selectedAudio);
+      const prepareEventAsset = (id, priority = false) => {
+        if (!soundLoadStatus.has(id)) soundLoadStatus.set(id, "queued");
+        return soundLoadQueue.enqueue(id, async () => {
+          if (soundWorkClosed || playback.controller.signal.aborted) return;
+          const loadStart = Date.now();
+          soundLoadStatus.set(id, "requesting");
+          try {
+            const asset = await readSoundAudio(id, () => soundWorkClosed || playback.controller.signal.aborted, (received, total) => {
+              soundLoadStatus.set(id, `transferring ${received}/${total} bytes`);
+            }, automaticSoundIds.has(id), audioContext, (buffer, favorite) => {
+              if (soundWorkClosed || playback.controller.signal.aborted) return;
+              const channels2 = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel));
+              const provenance2 = favorite.provenance;
+              if (provenance2 && isFreesoundImportLicense(provenance2.license)) soundCreditAssets.set(id, { title: provenance2.title || favorite.name, creator: provenance2.creator, soundId: provenance2.soundId, license: isFreesoundCc0(provenance2.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance2.license });
+              soundAssetKinds.set(id, "ambience");
+              soundAssetNames.set(id, favorite.name);
+              partialAmbience.add(id);
+              eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels2, "ambience") * preferences.ambienceSoundVolume });
+              onSoundAssetReady(id);
+            }, (channels2, startFrame, sampleRate) => {
+              if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels2, startFrame, sampleRate)) {
+                progressiveBacklog.add(id, { channels: channels2, startFrame, sampleRate });
+              }
+            });
+            if (soundWorkClosed || playback.controller.signal.aborted) return;
+            if (!["event", "ambience"].includes(asset.favorite.kind)) throw new Error("Unavailable sound.");
+            soundAssetNames.set(id, asset.favorite.name);
+            const transferMs = Date.now() - loadStart;
+            soundLoadStatus.set(id, "decoding");
+            const decodeStart = Date.now();
+            const decoded = asset.decodedBuffer ?? await audioContext.decodeAudioData(asset.bytes.buffer);
+            if (soundWorkClosed || playback.controller.signal.aborted) return;
+            const decodeMs = Date.now() - decodeStart;
+            if (!isSupportedSoundDuration(decoded.duration) || decoded.numberOfChannels < 1 || decoded.numberOfChannels > 2) throw new Error("Unsupported sound.");
+            const frames = Math.min(decoded.length, Math.floor(decoded.sampleRate * (asset.favorite.kind === "event" ? 5 : MAX_FAVORITE_SOUND_SECONDS)));
+            if (!frames) throw new Error("Empty event sound.");
+            const cropped = frames === decoded.length ? decoded : audioContext.createBuffer(decoded.numberOfChannels, frames, decoded.sampleRate);
+            if (cropped !== decoded) for (let channel = 0; channel < decoded.numberOfChannels; channel++) cropped.copyToChannel(decoded.getChannelData(channel).subarray(0, frames), channel);
+            const channels = Array.from({ length: cropped.numberOfChannels }, (_, channel) => cropped.getChannelData(channel));
+            soundAssetKinds.set(id, asset.favorite.kind);
+            const provenance = asset.favorite.provenance;
+            if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance.license });
+            const categoryVolume = asset.favorite.kind === "ambience" ? preferences.ambienceSoundVolume : preferences.eventSoundVolume;
+            const complete = { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume };
+            eventAssets.set(id, complete);
+            partialAmbience.delete(id);
+            progressiveBacklog.take(id);
+            finishPartialAmbience(id, complete);
+            onSoundAssetReady(id);
+            soundLoadStatus.set(id, "ready");
+            appendSpeakerDebugLog(`Sound timing: asset=${id}, transfer=${transferMs}ms, decode=${decodeMs}ms, total=${Date.now() - loadStart}ms, incremental-wav=${!!asset.decodedBuffer}, reused-decoded=${cropped === decoded}.`);
+          } catch {
+            partialAmbience.delete(id);
+            progressiveBacklog.take(id);
+            eventAssets.delete(id);
+            if (!soundWorkClosed && !playback.controller.signal.aborted) {
+              eventAssetFailures++;
+              soundLoadStatus.set(id, "failed");
+            }
+          }
+        }, priority);
+      };
+      if ((preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 3e4 && eventSourceText.trim()) {
+        eventPlanState = "pending";
+        const soundListStarted = Date.now();
+        void soundLibraryRequest("chat_voice_sound_library_list").then((result) => {
+          appendSpeakerDebugLog(`Sound timing: local library list=${Date.now() - soundListStarted}ms.`);
+          soundLibrarySnapshot = result.favorites ?? [];
+          for (const sound of result.favorites ?? []) soundAssetNames.set(sound.id, sound.name);
+          const kinds = [];
+          if (preferences.eventSounds) kinds.push("event");
+          if (preferences.ambienceSounds) kinds.push("ambience");
+          const local = preferences.ambienceSounds ? localOpeningAmbience(eventSourceText, result.favorites ?? []) : null;
+          if (local?.assetId && !soundWorkClosed && !playback.controller.signal.aborted) {
+            appendSpeakerDebugLog("Sound timing: local opening ambience identified; prioritizing asset.");
+            const acceptLocal = () => {
+              if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(local.assetId) || fullCues !== null || openingPlanState === "completed") return;
+              localOpeningCue = local;
+              openingCues = [local];
+              cueArrivalBoundary.set(local, lastReachedSoundBoundary);
+              eventCues = [local];
+              appendSpeakerDebugLog("Sound timing: local opening ambience ready; playback need not wait for the model.");
+              resolveLocalOpening(true);
+            };
+            onSoundAssetReady = (id) => {
+              if (id === local.assetId) acceptLocal();
+            };
+            void prepareEventAsset(local.assetId, true).then(() => {
+              acceptLocal();
+              resolveLocalOpening(false);
+            });
+          } else resolveLocalOpening(false);
+          if (!soundWorkClosed && !playback.controller.signal.aborted) for (const sound of shortlistSoundAssets(eventSourceText, result.favorites ?? [], 8, kinds)) void prepareEventAsset(sound.id);
+        }).catch(() => {
+          eventAssetFailures++;
+          resolveLocalOpening(false);
+        });
+        missingSoundSuggestions.textContent = preferences.suggestMissingSounds ? "Looking for missing sounds in this scene\u2026" : "No missing-sound suggestions for the current playback.";
+        if (openingSoundPlan) void openingSoundPlan.then(async (response) => {
+          if (soundWorkClosed || playback.controller.signal.aborted) return;
+          if (response.error || !response.result) {
+            openingPlanState = "failed";
+            appendSpeakerDebugLog(`Opening sound plan failed after ${response.completedAt - soundPlanStarted}ms.`);
+            return;
+          }
+          openingPlanState = "completed";
+          appendSpeakerDebugLog(`Sound timing: opening planner round-trip=${response.completedAt - soundPlanStarted}ms${response.result.soundTimings ? `, generation=${response.result.soundTimings.generationMs}ms, candidates=${response.result.soundTimings.candidateCount ?? "?"}` : ""}.`);
+          if (fullCues !== null) {
+            appendSpeakerDebugLog("Opening sound plan ignored: full plan already arrived.");
+            return;
+          }
+          localOpeningCue = null;
+          const incoming = (response.result.cues ?? []).filter((cue) => cue.kind === "event" ? preferences.eventSounds : preferences.ambienceSounds);
+          openingCues = mergeOpeningSoundCues(openingCues, incoming, eventSpans, eventSourceText.length, lastReachedSoundBoundary);
+          for (const cue of openingCues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary);
+          eventCues = [...openingCues];
+          await Promise.all([...new Set(openingCues.flatMap((cue) => cue.action === "play" && cue.assetId ? [cue.assetId] : []))].map((id) => prepareEventAsset(id, true)));
+        }).catch(() => {
+          openingPlanState = "failed";
+          appendSpeakerDebugLog("Opening sound plan processing failed.");
+        });
+        if (earlyAmbiencePlan) void earlyAmbiencePlan.then(async (response) => {
+          if (soundWorkClosed || playback.controller.signal.aborted) return;
+          if (response.error || !response.result) {
+            appendSpeakerDebugLog(`Early ambience plan failed after ${response.completedAt - soundPlanStarted}ms.`);
+            return;
+          }
+          const result = response.result;
+          const cues = (result.cues ?? []).filter((cue) => cue.kind === "ambience" && cue.action === "play");
+          for (const id of result.automaticCueIds ?? []) automaticSoundIds.add(id);
+          for (const cue of cues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary);
+          openingCues = mergeOpeningSoundCues(openingCues, cues, eventSpans, eventSourceText.length, lastReachedSoundBoundary);
+          eventCues = fullCues === null ? openingCues : mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary);
+          mergedPlan = fullCues === null ? null : eventCues;
+          const timing = result.soundTimings;
+          appendSpeakerDebugLog(`Early ambience plan: round-trip=${response.completedAt - soundPlanStarted}ms, generation=${timing?.generationMs ?? "?"}ms, cues=${cues.length}, cache cues=${result.automaticCueIds?.length ?? 0}.`);
+          for (const cue of cues) appendSpeakerDebugLog(`Early ambience proposal: sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? "") ?? cue.assetId ?? "<none>")}, anchor-offset=${cue.offset}, merge=${eventCues.includes(cue) ? "retained" : "duplicate"}.`);
+          await Promise.all([...new Set(cues.flatMap((cue) => cue.assetId ? [cue.assetId] : []))].map((id) => prepareEventAsset(id, true)));
+        }).catch(() => appendSpeakerDebugLog("Early ambience plan processing failed."));
+        void earlySoundPlan.then(async (response) => {
+          if (response.error || !response.result) throw response.error ?? new Error("Sound planning failed.");
+          const result = response.result;
+          if (soundWorkClosed || playback.controller.signal.aborted) return;
+          appendSpeakerDebugLog(`Sound timing: planner round-trip=${response.completedAt - soundPlanStarted}ms, deadline=${soundRequestTimeoutMs("chat_voice_sound_scene_plan")}ms${result.soundTimings ? `, library=${result.soundTimings.libraryMs}ms (directory=${result.soundTimings.directoryMs ?? "?"}ms, records=${result.soundTimings.recordsMs ?? "?"}ms, entries=${result.soundTimings.entries ?? "?"}), generation=${result.soundTimings.generationMs}ms, decision=${result.soundTimings.decisionMs}ms, candidates=${result.soundTimings.candidateCount ?? "?"} of ${result.soundTimings.libraryCount ?? "?"}` : ""}.`);
+          if (preferences.suggestMissingSounds && suggestionPlayback === playback && ctx.getActiveChat().chatId === playbackChat.id) {
+            const suggestions = (result.missing ?? []).filter((item) => item.kind === "event" ? preferences.eventSounds : preferences.ambienceSounds);
+            missingSoundSuggestions.replaceChildren();
+            if (!suggestions.length) missingSoundSuggestions.textContent = "No missing sounds suggested for this scene.";
+            for (const suggestion of suggestions) {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.className = "chat-voice-add-button";
+              button.textContent = `${suggestion.kind}: ${suggestion.query}`;
+              button.title = "Put these terms in the search box; search only when you choose to.";
+              button.addEventListener("click", () => {
+                freesoundQuery.value = suggestion.query;
+                freesoundQuery.focus();
+              });
+              missingSoundSuggestions.append(button);
+            }
+          }
+          fullCues = (result.cues ?? []).filter((cue) => cue.kind === "event" ? preferences.eventSounds : preferences.ambienceSounds);
+          if (localOpeningCue) {
+            openingCues = openingCues.filter((cue) => cue !== localOpeningCue);
+            localOpeningCue = null;
+          }
+          for (const cue of fullCues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary);
+          eventCues = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary);
+          for (const cue of fullCues) appendSpeakerDebugLog(`Sound planner proposal: kind=${cue.kind}, action=${cue.action}, sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? "") ?? cue.assetId ?? "<none>")}, anchor-offset=${cue.offset}, merge=${eventCues.includes(cue) ? "retained" : "duplicate of opening cue"}.`);
+          mergedPlan = eventSpans.length ? eventCues : null;
+          planReceivedAfterBoundary = lastReachedSoundBoundary;
+          eventPlanState = "completed";
+          if (preferences.autoSoundLookup) {
+            const eligible = (result.missing ?? []).filter((item) => item.kind === "event" ? preferences.eventSounds : preferences.ambienceSounds);
+            const missing = eligible.slice(0, 2);
+            logAutomaticSound(`validated suggestions=${result.missing?.length ?? 0}, enabled-category suggestions=${eligible.length}, lookups scheduled=${missing.length} (limit=2).`);
+            void Promise.all(missing.map(async (suggestion, index) => {
+              const label = `lookup ${index + 1} (${suggestion.kind})`;
+              let stage = "cache";
+              try {
+                const cached = await automaticCache;
+                const assets = [...soundLibrarySnapshot ?? [], ...cached];
+                if (missingSoundAlreadyCovered(suggestion, eventCues, assets, eventSourceText)) {
+                  logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`);
+                  return;
+                }
+                let favorite = cached.find((item) => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedSoundSource(suggestion.query, item.name));
+                logAutomaticSound(`${label}: cache ${favorite ? "hit" : "miss"}.`);
+                if (!favorite) {
+                  stage = "search";
+                  logAutomaticSound(`${label}: Freesound search started.`);
+                  const search = await soundLibraryRequest("chat_voice_freesound_search", { query: suggestion.query });
+                  const results = search.results ?? [];
+                  const licensed = results.filter((item) => isFreesoundImportLicense(item.license));
+                  const previewable = licensed.filter((item) => !!safeFreesoundPreviewUrl(item.previewUrl, item.id));
+                  const durationEligible = previewable.filter((item) => item.duration > 0 && item.duration <= (suggestion.kind === "event" ? 30 : 180));
+                  const ranked = rankAutomaticFreesoundResults(suggestion.query, suggestion.kind, results);
+                  logAutomaticSound(`${label}: results=${results.length}, supported-license=${licensed.length}, safe-preview=${previewable.length}, duration-eligible=${durationEligible.length}, metadata-matches=${ranked.length}.`);
+                  const candidate = ranked[0];
+                  if (!candidate?.previewUrl) {
+                    logAutomaticSound(`${label}: no suitable result; skipped.`);
+                    return;
+                  }
+                  stage = "download";
+                  logAutomaticSound(`${label}: downloading preview.`);
+                  const bytes = await downloadFreesoundPreview(candidate.previewUrl);
+                  logAutomaticSound(`${label}: preview downloaded (${bytes.length} bytes).`);
+                  stage = "cache write";
+                  favorite = await uploadFavoriteSound({ name: candidate.name.slice(0, 120), description: `query:${suggestion.query.toLocaleLowerCase()}`, tags: (candidate.tags ?? []).slice(0, 20).filter((tag) => tag.length <= 40), kind: suggestion.kind, mime: "audio/mpeg", provenance: { provider: "freesound", soundId: candidate.id, creator: candidate.username, title: candidate.name, license: candidate.license, sourceUrl: candidate.url } }, bytes, true);
+                  logAutomaticSound(`${label}: ${favorite ? "saved to cache" : "cache write returned no record"}.`);
+                }
+                if (!favorite || soundWorkClosed || playback.controller.signal.aborted || !fullCues) {
+                  logAutomaticSound(`${label}: not added to playback (playback finished, stopped, or no cache record).`);
+                  return;
+                }
+                if (missingSoundAlreadyCovered(suggestion, eventCues, [...soundLibrarySnapshot ?? [], ...cached], eventSourceText)) {
+                  logAutomaticSound(`${label}: matching cue arrived during lookup; duplicate skipped.`);
+                  return;
+                }
+                automaticSoundIds.add(favorite.id);
+                stage = "asset preparation";
+                await prepareEventAsset(favorite.id, true);
+                if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(favorite.id) || !fullCues) {
+                  logAutomaticSound(`${label}: asset not ready or playback ended; skipped.`);
+                  return;
+                }
+                if (missingSoundAlreadyCovered(suggestion, eventCues, [...soundLibrarySnapshot ?? [], ...cached], eventSourceText)) {
+                  logAutomaticSound(`${label}: matching cue arrived during preparation; duplicate skipped.`);
+                  return;
+                }
+                const offset = eventSourceText.indexOf(suggestion.anchor);
+                if (offset < 0) {
+                  logAutomaticSound(`${label}: anchor unavailable; skipped.`);
+                  return;
+                }
+                const cue = { kind: suggestion.kind, action: "play", assetId: favorite.id, anchor: suggestion.anchor, offset, position: suggestion.kind === "event" ? "after" : "before" };
+                cueArrivalBoundary.set(cue, lastReachedSoundBoundary);
+                fullCues.push(cue);
+                eventCues = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary);
+                mergedPlan = eventSpans.length ? eventCues : null;
+                logAutomaticSound(`${label}: cue ${eventCues.includes(cue) ? "retained" : "deduplicated"} at playback boundary ${lastReachedSoundBoundary}; final cue outcome appears below.`);
+              } catch (error) {
+                logAutomaticSound(`${label}: ${stage} failed (${automaticSoundErrorCategory(error)}); playback continues.`);
+              }
+            }));
+          }
+          await Promise.all([...new Set(fullCues.flatMap((cue) => cue.action === "play" && cue.assetId ? [cue.assetId] : []))].map((id) => prepareEventAsset(id, true)));
+        }).catch((error) => {
+          eventPlanState = "failed";
+          const details = error instanceof Error ? error.message : "Unknown sound planner failure.";
+          appendSpeakerDebugLog(`Sound planner failed: ${details} elapsed=${Date.now() - soundPlanStarted}ms; stages=${JSON.stringify(soundPlanProgress)}.`);
+          if (suggestionPlayback === playback && preferences.suggestMissingSounds) missingSoundSuggestions.textContent = "Could not generate missing-sound suggestions.";
+        });
+      }
       try {
         if (playback.controller.signal.aborted) throw new DOMException("Playback stopped.", "AbortError");
         const playbackSpeakers = addUnconfiguredDialogueSpeakers(
@@ -5528,6 +7772,9 @@ function setup(ctx) {
           preferences.speakerParsingMode,
           review
         );
+        automaticDiagnosticsReady = true;
+        for (const line of automaticDiagnostics) appendSpeakerDebugLog(line);
+        automaticDiagnostics.length = 0;
         for (const line of autoCastDiagnostics) appendSpeakerDebugLog(`Automatic casting: ${line}`);
         const segments = filterNarrationSegments(reviewedSegments, preferences.skipNarration);
         if (preferences.skipNarration) appendSpeakerDebugLog(`Narration audio skipped: ${reviewedSegments.length - segments.length} segment(s).`);
@@ -5783,6 +8030,15 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           );
           plan.splice(0, plan.length, ...splitPlan);
         }
+        if (preferences.eventSounds) {
+          const recentStarts = sharedSynthesisPacer.recentStarts.filter((start) => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length;
+          const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts);
+          const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget });
+          if (narrationPlan.length !== plan.length) {
+            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`);
+            plan.splice(0, plan.length, ...narrationPlan);
+          }
+        }
         if (plan.length === 0) throw new Error("This message has no playable narration or dialogue.");
         if (preferences.speakerAssignmentDebug) {
           appendSpeakerDebugLog("\nSynthesis plan");
@@ -5824,11 +8080,14 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           `Voice serialization: ${serializeVoices ? "on (a clip uses the connection default voice)" : "off (every clip carries an explicit voice)"}.`
         );
         const prepare = async (index) => {
+          const startedAt = Date.now();
+          let dispatchedAt = null;
           try {
             appendSpeakerDebugLog(
               `Synthesis request [${index + 1}] started with voice=${JSON.stringify(plan[index].voice || "<connection default>")}.`
             );
             const segment = await runSynthesisTask(() => {
+              dispatchedAt = Date.now();
               const text = plan[index].text;
               const voice = plan[index].voice;
               appendSpeakerDebugLog(
@@ -5855,12 +8114,14 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                       `Rate limited; resuming in ${Math.max(1, Math.ceil(delayMs / 1e3))}s\u2026 (${Math.ceil(cumulativeWaitMs / 1e3)}s of ${preferences.rateLimitWaitSeconds}s wait budget)`
                     );
                   }
-                }
+                },
+                (timing) => appendSpeakerDebugLog(`Synthesis attempt [${index + 1}.${timing.attempt}]: recovery=${timing.recoveryMs}ms, voice-gate=${timing.voiceGateMs}ms, pacing=${timing.pacingMs}ms, response=${timing.responseMs}ms, body=${timing.bodyMs}ms, status=${timing.status}.`)
               );
             }, activePlayback === playback && !playback.playbackStopped);
             appendSpeakerDebugLog(
               `Synthesis request [${index + 1}] completed with voice=${JSON.stringify(plan[index].voice || "<connection default>")} (${segment.data.byteLength} bytes, ${segment.mime}, fingerprint=${segment.fingerprint ?? "<none>"}).`
             );
+            appendSpeakerDebugLog(`Synthesis timing [${index + 1}]: total=${Date.now() - startedAt}ms, queue=${dispatchedAt === null ? "not-dispatched" : `${dispatchedAt - startedAt}ms`}, after-dispatch=${dispatchedAt === null ? "unknown" : `${Date.now() - dispatchedAt}ms`} (includes pacing, network, provider and retries).`);
             return { ok: true, segment };
           } catch (error) {
             appendSpeakerDebugLog(
@@ -5882,6 +8143,14 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         };
         let synthesisCursor = 0;
         let localSynthesisTasks = 0;
+        const cancelUnscheduledSynthesis = () => {
+          const error = new DOMException("Playback stopped.", "AbortError");
+          while (synthesisCursor < plan.length) {
+            preparedResolvers[synthesisCursor++]({ ok: false, error });
+          }
+        };
+        synthesisController.signal.addEventListener("abort", cancelUnscheduledSynthesis, { once: true });
+        if (synthesisController.signal.aborted) cancelUnscheduledSynthesis();
         const initialAdaptiveState = adaptiveGenerationConcurrency(
           adaptiveConcurrency,
           preferences.concurrentGenerations,
@@ -5907,7 +8176,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           `Initial synthesis concurrency=${adaptiveConcurrency}, readyAhead=${readySynthesisAhead()}, bufferTarget=${preferences.playbackBufferSegments}, configuredMax=${preferences.concurrentGenerations}.`
         );
         const scheduleSynthesis = () => {
-          while (localSynthesisTasks < adaptiveConcurrency && synthesisCursor < plan.length) {
+          while (!synthesisController.signal.aborted && localSynthesisTasks < adaptiveConcurrency && synthesisCursor < plan.length) {
             const index = synthesisCursor++;
             localSynthesisTasks += 1;
             void prepare(index).then((result) => {
@@ -5915,7 +8184,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               preparedResolvers[index](result);
             }).finally(() => {
               localSynthesisTasks -= 1;
-              if (!rateLimitedForRemainder) {
+              if (!synthesisController.signal.aborted && !rateLimitedForRemainder) {
                 const nextState = adaptiveGenerationConcurrency(
                   adaptiveConcurrency,
                   preferences.concurrentGenerations,
@@ -5951,6 +8220,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         };
         scheduleSynthesis();
         void Promise.all(prepared).finally(() => {
+          synthesisController.signal.removeEventListener("abort", cancelUnscheduledSynthesis);
           adaptiveSynthesisLimits.delete(adaptiveLimitToken);
           drainSynthesisQueue();
         });
@@ -6009,7 +8279,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             if (!result.ok) return result;
             const decodedBuffer = result.segment.decodedBuffer;
             const voiceKey = plan[index].voice.trim().toLowerCase() || "__connection-default__";
-            const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles);
+            const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles) * (plan[index].originalSpeech === void 0 ? preferences.narratorVolume : preferences.characterVolume);
             return {
               ok: true,
               segment: { ...result.segment, decodedBuffer, normalizationGain }
@@ -6028,7 +8298,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           void Promise.all(processed).then(async (results) => {
             const failed = results.find((result) => !result.ok);
             if (failed) throw failed.error;
-            const captured = results.filter(
+            const voiceCaptured = results.filter(
               (result) => result.ok
             ).map((result) => ({
               data: result.segment.data.slice(0),
@@ -6036,6 +8306,17 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               decodedBuffer: result.segment.decodedBuffer,
               normalizationGain: result.segment.normalizationGain
             }));
+            const selected = await eventSelection;
+            if (!selected) throw new DOMException("Playback ended before the sound plan was frozen.", "AbortError");
+            const voices = voiceCaptured.map((voice, index) => selected.voices.get(index) ?? voice);
+            let captured = interleaveSoundEvents(voices, selected.events);
+            if (selected.continuous) {
+              if (!playback.playbackFinished || selected.origin === null) throw new DOMException("Continuous ambience recording was interrupted.", "AbortError");
+              const origin = selected.origin;
+              const tracks = selected.timeline.filter((track) => track.endSeconds > track.startSeconds).map((track) => ({ ...track, startSeconds: track.startSeconds - origin, endSeconds: track.endSeconds - origin }));
+              const channels = renderPlaybackTimeline(tracks, selected.end - origin, audioContext.sampleRate);
+              captured = [{ data: encodeConcatenatedWav([{ sampleRate: audioContext.sampleRate, channels }]), mime: "audio/wav" }];
+            }
             const saved = await persistCapturedAudio(
               playbackChat.id,
               messageId,
@@ -6071,10 +8352,16 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                   messageId,
                   audioId: savedAudioId,
                   swipeId: saved.swipe_id ?? message.swipe_id ?? 0,
-                  savedAt: Date.now()
+                  savedAt: Date.now(),
+                  soundCredits: [...usedSoundCredits.values()]
                 });
               } catch (error) {
                 console.warn("[Chat Voice] Saved audio retention cleanup failed.", error);
+                if (usedSoundCredits.size) {
+                  const credits = [...usedSoundCredits.values()].map((credit) => `\u201C${credit.title}\u201D by ${credit.creator} \xB7 https://freesound.org/s/${credit.soundId}/ \xB7 ${credit.license} \xB7 Modified: volume adjusted and mixed with other audio.`).join("\n");
+                  console.error("[Chat Voice] Preserve these recording credits:", credits);
+                  throw new Error("Audio was saved, but recording credits could not be confirmed. See the browser console for the credits before sharing.");
+                }
               }
             }
             playback.persistenceState = "saved";
@@ -6116,8 +8403,214 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           `Buffering ${initialBufferSize} voice segment${initialBufferSize === 1 ? "" : "s"} before playback\u2026`
         );
         await Promise.all(processed.slice(0, initialBufferSize));
+        if (earlySoundPlan && eventPlanState === "pending" && preferences.soundStartupWaitSeconds > 0) {
+          const waitStarted = Date.now();
+          setStatus("Waiting briefly for opening sound cues\u2026");
+          const firstSuccessfulPlan = Promise.any([
+            ...[earlySoundPlan, openingSoundPlan, earlyAmbiencePlan].filter((item) => item !== null).map((pending) => pending.then((response) => {
+              if (response.error || !response.result || !response.result.cues?.length) throw new Error("No opening sound cues available.");
+              return response;
+            })),
+            localOpeningReady.then((ready) => {
+              if (!ready) throw new Error("No local opening ambience.");
+              return null;
+            })
+          ]).catch(() => null);
+          await Promise.race([firstSuccessfulPlan, abortableDelay(preferences.soundStartupWaitSeconds * 1e3, playback.controller.signal)]);
+          appendSpeakerDebugLog(`Sound timing: optional startup wait=${Date.now() - waitStarted}ms (limit=${preferences.soundStartupWaitSeconds * 1e3}ms).`);
+        }
+        eventSpans = preferences.eventSounds || preferences.ambienceSounds ? alignSoundSourceSegments(eventSourceText, plan.map(soundAlignmentText)) : [];
+        eventSelectionStarted = true;
+        const activeAmbience = /* @__PURE__ */ new Map();
+        appendPartialAmbience = (id, channels, startFrame, sampleRate) => {
+          const current = [...activeAmbience.values()].find((item) => item.id === id);
+          if (!current || current.id !== id || !current.partial || current.nextFrame !== startFrame || current.sampleRate !== sampleRate || playback.controller.signal.aborted) return false;
+          const previous = current.sources[current.sources.length - 1].track;
+          const schedule = progressiveWavChunkSchedule(current.nextFrame, startFrame, channels[0].length, sampleRate, previous.endSeconds, audioContext.currentTime);
+          if (!schedule) return false;
+          const buffer = audioContext.createBuffer(channels.length, channels[0].length, sampleRate);
+          channels.forEach((channel, index) => buffer.copyToChannel(new Float32Array(channel), index));
+          const source = audioContext.createBufferSource();
+          source.buffer = buffer;
+          source.connect(current.gain);
+          const track = { channels: copyPlaybackChannels(channels), sampleRate, gain: previous.gain, startSeconds: schedule.start, endSeconds: schedule.end };
+          source.start(schedule.start);
+          current.sources.push({ source, track });
+          current.nextFrame = schedule.nextFrame;
+          capturedTimeline.push(track);
+          if (schedule.gap) appendSpeakerDebugLog(`Sound timing: progressive ambience underrun=${Math.round(schedule.gap * 1e3)}ms.`);
+          return true;
+        };
+        finishPartialAmbience = (id, asset) => {
+          const current = [...activeAmbience.values()].find((item) => item.id === id);
+          const buffer = asset.decodedBuffer;
+          if (!current || current.id !== id || !current.partial || !buffer || playback.controller.signal.aborted) return;
+          const prefix = current.sources[current.sources.length - 1].track;
+          const consumed = current.nextFrame / current.sampleRate;
+          const start = Math.max(audioContext.currentTime, prefix.endSeconds);
+          const offset = current.nextFrame >= buffer.length ? 0 : consumed;
+          if (offset >= buffer.duration) return;
+          const source = audioContext.createBufferSource();
+          source.buffer = buffer;
+          source.loop = true;
+          source.connect(current.gain);
+          const gap = Math.max(0, start - prefix.endSeconds);
+          const track = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: prefix.gain, startSeconds: start, endSeconds: start, sourceOffsetSeconds: offset, loop: true };
+          capturedTimeline.push(track);
+          source.start(start, offset);
+          current.sources.push({ source, track });
+          current.partial = false;
+          appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1e3)}ms.`);
+        };
+        const capacitySkippedAmbience = /* @__PURE__ */ new Set();
+        const stopAmbienceLayer = (id, fade = false) => {
+          const current = activeAmbience.get(id);
+          if (!current) return;
+          const { gain, sources, partial } = current;
+          const last = sources[sources.length - 1];
+          const now = audioContext.currentTime;
+          if (partial && now >= last.track.endSeconds) {
+            for (const item of sources) item.source.disconnect();
+            gain.disconnect();
+            activeAmbience.delete(id);
+            return;
+          }
+          let fadeSeconds = fade && !playback.controller.signal.aborted ? 0.25 : 0;
+          if (partial) fadeSeconds = Math.min(fadeSeconds, Math.max(0, last.track.endSeconds - now));
+          if (sources.some((item) => item.track.startSeconds > now && item.track.startSeconds < now + fadeSeconds)) fadeSeconds = 0;
+          if (sources.some((item) => !item.track.loop && item.track.startSeconds <= now && item.track.endSeconds > now && item.track.endSeconds < now + fadeSeconds)) fadeSeconds = 0;
+          const end = now + fadeSeconds;
+          let finishFade;
+          let fadePromise;
+          for (const item of sources) item.track.endSeconds = item.track.loop ? Math.max(item.track.startSeconds, end) : Math.min(item.track.endSeconds, Math.max(item.track.startSeconds, end));
+          if (fadeSeconds) {
+            const audible = sources.find((item) => item.track.startSeconds <= now && item.track.endSeconds > now);
+            if (audible) audible.track.fadeOutSeconds = fadeSeconds;
+            gain.gain.cancelScheduledValues(now);
+            const first = sources[0].track;
+            gain.gain.setValueAtTime(first.gain * preferences.volume * ambienceFadeInLevel(first.startSeconds, now, first.fadeInSeconds ?? 0), now);
+            gain.gain.linearRampToValueAtTime(0, end);
+            fadePromise = new Promise((resolve) => {
+              finishFade = resolve;
+            });
+            pendingAmbienceFades.add(fadePromise);
+            const ended = fadePromise;
+            last.source.onended = () => {
+              last.source.disconnect();
+              gain.disconnect();
+              pendingAmbienceFades.delete(ended);
+              finishFade?.();
+            };
+          }
+          for (const item of sources) {
+            if (fadeSeconds && item !== last) item.source.onended = () => item.source.disconnect();
+            try {
+              item.source.stop(end);
+            } catch {
+              item.source.disconnect();
+              if (item === last && fadePromise) {
+                pendingAmbienceFades.delete(fadePromise);
+                finishFade?.();
+                gain.disconnect();
+              }
+            }
+            if (!fadeSeconds) item.source.disconnect();
+          }
+          if (!fadeSeconds) gain.disconnect();
+          activeAmbience.delete(id);
+        };
+        stopContinuousAmbience = (fade = false) => {
+          for (const id of [...activeAmbience.keys()]) stopAmbienceLayer(id, fade);
+        };
+        const selectEventsAt = (boundary) => {
+          if (fullCues !== null && mergedPlan === null) mergedPlan = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, planReceivedAfterBoundary);
+          if (mergedPlan !== null) eventCues = mergedPlan;
+          lastReachedSoundBoundary = boundary;
+          if (!eventCues.length) {
+            stopContinuousAmbience(true);
+            return [];
+          }
+          const chosen = [];
+          const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
+          const instructions = ambienceInstructionsAtBoundary(mapped, boundary);
+          const wanted = new Map(instructions.map((instruction) => [instruction.assetId, instruction]));
+          for (const [id, current] of activeAmbience) {
+            if (wanted.get(id)?.key !== current.key) stopAmbienceLayer(id, true);
+          }
+          for (const instruction of instructions) {
+            if (activeAmbience.has(instruction.assetId)) continue;
+            if (activeAmbience.size >= MAX_SCENE_AMBIENCE) {
+              if (!capacitySkippedAmbience.has(instruction.key)) {
+                capacitySkippedAmbience.add(instruction.key);
+                appendSpeakerDebugLog(`Sound effects: deferred additional ambience; the ${MAX_SCENE_AMBIENCE}-sound scene limit is reached.`);
+              }
+              continue;
+            }
+            const asset = eventAssets.get(instruction.assetId);
+            if (ambienceStartIsRelevant(instruction.boundary, boundary) && asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === "ambience") {
+              const buffer = asset.decodedBuffer;
+              const source = audioContext.createBufferSource();
+              const gain = audioContext.createGain();
+              const start = audioContext.currentTime;
+              const level = asset.normalizationGain ?? 1;
+              const partial = partialAmbience.has(instruction.assetId);
+              source.buffer = buffer;
+              source.loop = !partial;
+              gain.gain.setValueAtTime(0, start);
+              gain.gain.linearRampToValueAtTime(level * preferences.volume, start + 0.25);
+              source.connect(gain);
+              gain.connect(audioContext.destination);
+              const track = { channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: level, startSeconds: start, endSeconds: partial ? start + buffer.duration : start, loop: !partial, fadeInSeconds: 0.25 };
+              timelineOrigin ??= start;
+              capturedTimeline.push(track);
+              timelineUsed = true;
+              source.start(start);
+              activeAmbience.set(instruction.assetId, { key: instruction.key, id: instruction.assetId, gain, sources: [{ source, track }], nextFrame: buffer.length, sampleRate: buffer.sampleRate, partial });
+              if (partial) for (const chunk of progressiveBacklog.take(instruction.assetId)) {
+                if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break;
+              }
+              mixedAmbienceKeys.add(instruction.key);
+              if (boundary > instruction.boundary) appendSpeakerDebugLog(`Sound effects: late ambience ${JSON.stringify(soundAssetNames.get(instruction.assetId) ?? instruction.assetId)} started at boundary ${boundary}; cue was at boundary ${instruction.boundary}.`);
+              const credit = soundCreditAssets.get(instruction.assetId);
+              if (credit) usedSoundCredits.set(credit.soundId, credit);
+            }
+          }
+          for (const { cue } of mapped.filter((item) => item.boundary === boundary && item.cue.kind === "event")) {
+            const asset = cue.assetId ? eventAssets.get(cue.assetId) : void 0;
+            if (!asset || !cue.assetId || soundAssetKinds.get(cue.assetId) !== cue.kind) continue;
+            chosen.push(asset);
+            selectedEventCues.add(cue);
+            const credit = soundCreditAssets.get(cue.assetId);
+            if (credit) usedSoundCredits.set(credit.soundId, credit);
+          }
+          return chosen;
+        };
+        if (preferences.eventSounds || preferences.ambienceSounds) appendSpeakerDebugLog(`Sound effects at first playback: planner=${eventPlanState}, opening-planner=${openingPlanState}, cues=${eventCues.length}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}; asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`);
+        let firstSoundStarted = false;
+        let previousAudioEndedAt = null;
+        const playbackStarted = (kind) => {
+          const now = Date.now();
+          if (!firstSoundStarted) {
+            firstSoundStarted = true;
+            appendSpeakerDebugLog(`Sound timing: first ${kind} audio scheduled ${now - playbackSetupFinishedAt}ms after playback setup.`);
+          }
+          if (previousAudioEndedAt !== null) appendSpeakerDebugLog(`Sound timing: gap before ${kind}=${Math.max(0, now - previousAudioEndedAt)}ms (callback-to-scheduling estimate).`);
+        };
+        const playMeasured = async (segment, kind) => {
+          await playDecodedBuffer(playback, segment, preferences.volume, () => {
+            playbackStarted(kind);
+            const buffer = segment.decodedBuffer;
+            if (!buffer) return;
+            const start = audioContext.currentTime;
+            timelineOrigin ??= start;
+            capturedTimeline.push({ channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: segment.normalizationGain ?? 1, startSeconds: start, endSeconds: start + buffer.duration });
+          });
+          previousAudioEndedAt = Date.now();
+        };
         for (let index = 0; index < plan.length; index += 1) {
-          const current = await processed[index];
+          const events = selectEventsAt(index);
+          if (events.length) selectedEvents.set(index, events);
+          const current = await playBoundaryThenWaitForVoice(events, (event) => playMeasured(event, "event"), processed[index]);
           if (!current.ok) throw current.error;
           playbackCursor = index + 1;
           if (synthesisCursor < plan.length || localSynthesisTasks > 0) {
@@ -6145,7 +8638,38 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           );
           if (index === 0) appendSpeakerDebugLog(`Time from playback setup to first audio dispatch: ${Date.now() - playbackSetupFinishedAt}ms (includes speaker review, tag placement and buffering).`);
           setStatus(`Playing ${index + 1} of ${plan.length} voice segment${plan.length === 1 ? "" : "s"}\u2026`);
-          await playDecodedBuffer(playback, current.segment, preferences.volume);
+          await playMeasured(current.segment, "voice");
+        }
+        const lastEvents = selectEventsAt(plan.length);
+        if (lastEvents.length) selectedEvents.set(plan.length, lastEvents);
+        for (const event of lastEvents) await playMeasured(event, "event");
+        stopContinuousAmbience(true);
+        if (pendingAmbienceFades.size) await new Promise((resolve, reject) => {
+          const signal = playback.controller.signal;
+          const abort = () => reject(new DOMException("Playback stopped.", "AbortError"));
+          signal.addEventListener("abort", abort, { once: true });
+          if (signal.aborted) {
+            signal.removeEventListener("abort", abort);
+            abort();
+            return;
+          }
+          void Promise.all([...pendingAmbienceFades]).then(() => {
+            signal.removeEventListener("abort", abort);
+            resolve();
+          });
+        });
+        timelineEnd = audioContext.currentTime;
+        if (preferences.eventSounds || preferences.ambienceSounds) {
+          const mapped = mapSoundCueBoundaries(eventCues, eventSpans, eventSourceText.length);
+          const aligned = mapped.length;
+          appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`);
+          eventCues.forEach((cue, index) => {
+            const mappedIndex = mapped.findIndex((item) => item.cue === cue);
+            const boundary = mappedIndex < 0 ? null : mapped[mappedIndex].boundary;
+            const key = boundary === null ? "" : `${cue.offset}:${cue.position}:${cue.assetId ?? ""}`;
+            const state = boundary === null ? "unaligned" : cue.kind === "event" && selectedEventCues.has(cue) ? "selected" : cue.kind === "ambience" && cue.action === "play" && mixedAmbienceKeys.has(key) ? "mixed" : cue.action === "stop" || cue.action === "scene" ? boundary <= lastReachedSoundBoundary ? `${cue.action} boundary reached` : "boundary not reached" : cue.kind === "event" && boundary <= (cueArrivalBoundary.get(cue) ?? planReceivedAfterBoundary) ? "plan arrived after boundary" : boundary > lastReachedSoundBoundary ? "boundary not reached" : cue.kind === "ambience" && !ambienceInstructionsAtBoundary(mapped, lastReachedSoundBoundary).some((item) => item.key === key) ? "superseded by stop, scene change, or earlier play" : cue.kind === "ambience" && eventAssets.has(cue.assetId ?? "") ? "not mixed (capacity limit or no foreground clip)" : cue.kind === "event" && eventAssets.has(cue.assetId ?? "") ? "not selected at boundary (asset may have arrived late)" : `asset not ready (${soundLoadStatus.get(cue.assetId ?? "") ?? "not requested"})`;
+            appendSpeakerDebugLog(`Sound cue [${index + 1}]: kind=${cue.kind}, action=${cue.action}, origin=${automaticSoundIds.has(cue.assetId ?? "") ? "automatic cache" : "library"}, sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? "") ?? cue.assetId ?? "<none>")}, anchor-offset=${cue.offset}, anchor-length=${cue.anchor.length}, position=${cue.position}, boundary=${boundary ?? "unaligned"}, adjustment=${mappedIndex < 0 ? "none" : mapped[mappedIndex].adjustment ?? "none"}, outcome=${state}.`);
+          });
         }
         adaptiveSynthesisLimits.delete(adaptiveLimitToken);
         drainSynthesisQueue();
@@ -6167,6 +8691,11 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           setStatus(error instanceof Error ? error.message : "Custom voice playback failed.", "error");
         }
       } finally {
+        stopContinuousAmbience();
+        soundWorkClosed = true;
+        progressiveBacklog.clear();
+        soundLoadQueue.cancel();
+        resolveEventSelection(eventSelectionStarted ? selectedAudio : null);
         playback.finishAudible();
         if (activePlayback === playback) {
           activePlayback = null;
@@ -6376,6 +8905,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     previewUrl = null;
   }
   async function previewVoice(voiceId, voiceLabel) {
+    stopSoundPreview();
     const connectionId = connectionPicker.getValue() || lumiverseConnectionId;
     if (!connectionId) {
       setStatus("Choose a TTS connection to preview a voice.", "error");
@@ -7510,6 +10040,21 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         refreshDecisionStatus()
       ]);
       connections = loadedConnections;
+      if (!savingEventSounds) eventSoundsToggle.checked = preferences.eventSounds;
+      if (!savingAmbienceSounds) ambienceSoundsToggle.checked = preferences.ambienceSounds;
+      if (!savingMissingSounds) missingSoundsToggle.checked = preferences.suggestMissingSounds;
+      if (!savingAutoSoundLookup) autoSoundLookupToggle.checked = preferences.autoSoundLookup;
+      if (!savingSoundStartupWait) soundStartupWaitInput.value = String(preferences.soundStartupWaitSeconds);
+      if (!savingSoundVolumes) {
+        eventSoundVolume = preferences.eventSoundVolume;
+        ambienceSoundVolume = preferences.ambienceSoundVolume;
+        narratorVolume = preferences.narratorVolume;
+        characterVolume = preferences.characterVolume;
+        updateSoundVolumeControl(eventSoundVolumeControl, "Event volume", eventSoundVolume);
+        updateSoundVolumeControl(ambienceSoundVolumeControl, "Ambience volume", ambienceSoundVolume);
+        updateSoundVolumeControl(narratorVolumeControl, "Narrator volume", narratorVolume);
+        updateSoundVolumeControl(characterVolumeControl, "Character voices volume", characterVolume);
+      }
       llmConnections = loadedLlmConnections;
       if (!favoritesSaving && !editingFavoriteVoiceId) {
         favoriteVoices = preferences.favoriteVoices;
@@ -7935,6 +10480,19 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   hostWindow.requestAnimationFrame(updatePlaybackButtons);
   const unsubscribeBackend = ctx.onBackendMessage((rawPayload) => {
     const payload = rawPayload;
+    if (payload.type === "chat_voice_sound_library") {
+      const pending = pendingSoundLibrary.get(payload.requestId);
+      if (!pending) return;
+      if (payload.plannerProgress) {
+        pending.onProgress?.(payload.plannerProgress);
+        return;
+      }
+      clearTimeout(pending.timer);
+      pendingSoundLibrary.delete(payload.requestId);
+      if (payload.error) pending.reject(new Error(payload.error));
+      else pending.resolve(payload);
+      return;
+    }
     if (payload.type === "chat_voice_community_results") {
       const pending = pendingCommunityRequests.get(payload.requestId);
       if (!pending) return;
@@ -8211,7 +10769,11 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       playbackStartup.cancelAutomaticFor(event.chatId, event.messageId);
       if (activePlayback?.messageId === event.messageId) stopPlayback();
     }
-    const snapshot = requestPlaybackMessage(event.chatId, event.messageId).then(autoplaySwipeSnapshot).catch((error) => {
+    const snapshot = waitForAutoplayMessage(
+      () => requestPlaybackMessage(event.chatId, event.messageId),
+      (message) => !message.is_user && !!message.content.trim(),
+      requestSignal
+    ).then((message) => message ? autoplaySwipeSnapshot(message) : null).catch((error) => {
       if (!requestSignal.aborted) appendSpeakerDebugLog(`Autoplay skipped: could not snapshot message ${event.messageId}: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     });
@@ -8251,6 +10813,14 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   void ensureQuotationRouting().catch(() => void 0);
   refreshLocalState();
   return () => {
+    soundLibraryDisposed = true;
+    soundPreviewCache.clear();
+    stopSoundPreview();
+    for (const pending of pendingSoundLibrary.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Chat Voice was closed."));
+    }
+    pendingSoundLibrary.clear();
     autoPlaybackDisposed = true;
     autoPlaybackRequests.cancelAll();
     playbackStartup.cancel();

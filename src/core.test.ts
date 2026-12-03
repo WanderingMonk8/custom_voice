@@ -1,7 +1,1018 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SoundLibrary, isSupportedSoundDuration, type SoundUserStorage } from './sound-library'
+import { SoundDownloadTransfers, SoundUploadTransfers } from './sound-transfer'
+import { SoundPreviewCache } from './sound-preview-cache'
+import { SoundLoadQueue } from './sound-load-queue'
+import { AutomaticSoundCache } from './sound-auto-cache'
+import { selectSoundLibraryTab } from './sound-library-tabs'
+import { clearAutomaticSoundCache } from './sound-cache-clear'
+import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
+import { hasUnrequestedSoundSource, isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
+import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, missingSoundAlreadyCovered, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
+import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
+import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
+import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
+import { SoundCuePreparation } from './sound-preparation'
+import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { downloadDebugReport } from './debug-report'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
+
+class FakeSoundStorage implements SoundUserStorage {
+  readonly files = new Map<string, string | Uint8Array>()
+  failRecordWrite = false
+  private key(path: string, userId?: string): string { return `${userId ?? 'owner'}/${path}` }
+  async read(path: string, userId?: string): Promise<string> {
+    const value = this.files.get(this.key(path, userId))
+    if (typeof value !== 'string') throw new Error('File not found')
+    return value
+  }
+  async write(path: string, data: string, userId?: string): Promise<void> {
+    if (this.failRecordWrite) throw new Error('Disk full')
+    this.files.set(this.key(path, userId), data)
+  }
+  async readBinary(path: string, userId?: string): Promise<Uint8Array> {
+    const value = this.files.get(this.key(path, userId))
+    if (!(value instanceof Uint8Array)) throw new Error('File not found')
+    return value.slice()
+  }
+  async writeBinary(path: string, data: Uint8Array, userId?: string): Promise<void> { this.files.set(this.key(path, userId), data.slice()) }
+  async delete(path: string, userId?: string): Promise<void> { this.files.delete(this.key(path, userId)) }
+  async list(prefix = '', userId?: string): Promise<string[]> {
+    const base = `${this.key(prefix, userId)}/`
+    return [...this.files.keys()].filter(path => path.startsWith(base)).map(path => path.slice(base.length))
+  }
+  async exists(path: string, userId?: string): Promise<boolean> { return this.files.has(this.key(path, userId)) }
+  async move(from: string, to: string, userId?: string): Promise<void> {
+    const value = this.files.get(this.key(from, userId))
+    if (value === undefined) throw new Error('File not found')
+    this.files.set(this.key(to, userId), value)
+    this.files.delete(this.key(from, userId))
+  }
+}
+
+test('sound duration validation accepts up to three minutes', () => {
+  assert.equal(MAX_FAVORITE_SOUND_SECONDS, 180)
+  assert.equal(isSupportedSoundDuration(120.1), true)
+  assert.equal(isSupportedSoundDuration(180), true)
+  assert.equal(isSupportedSoundDuration(180.001), false)
+  assert.equal(isSupportedSoundDuration(0), false)
+  assert.equal(isSupportedSoundDuration(Number.NaN), false)
+  assert.equal(isSupportedSoundDuration(Infinity), false)
+})
+
+test('progressive WAV inspection and decoding work from independent frame chunks', () => {
+  const wav = new Uint8Array(48)
+  const view = new DataView(wav.buffer)
+  const put = (at: number, text: string) => [...text].forEach((char, index) => { wav[at + index] = char.charCodeAt(0) })
+  put(0, 'RIFF'); view.setUint32(4, 40, true); put(8, 'WAVE'); put(12, 'fmt ')
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+  view.setUint32(24, 8000, true); view.setUint32(28, 16000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+  put(36, 'data'); view.setUint32(40, 4, true); view.setInt16(44, -32768, true); view.setInt16(46, 16384, true)
+  assert.equal(inspectProgressiveWav(wav.subarray(0, 32)), null)
+  const format = inspectProgressiveWav(wav.subarray(0, 44))!
+  assert.equal(format.dataOffset, 44)
+  assert.equal(format.dataBytes, 4)
+  assert.deepEqual([...decodeProgressiveWavFrames(wav.subarray(44, 46), format)[0]], [-1])
+  assert.deepEqual([...decodeProgressiveWavFrames(wav.subarray(46), format)[0]], [0.5])
+  assert.throws(() => decodeProgressiveWavFrames(wav.subarray(44, 45), format))
+  const frames: number[] = []
+  const offsets: number[] = []
+  const progressive = new ProgressiveWavDecoder(wav.length, header => assert.equal(header.sampleRate, 8000), (channels, start) => {
+    offsets.push(start); frames.push(...channels[0])
+  })
+  for (const length of [10, 40, 45, 47, 48]) progressive.push(wav.subarray(0, length))
+  progressive.finish()
+  assert.deepEqual(offsets, [0, 1])
+  assert.deepEqual(frames, [-1, 0.5])
+  assert.throws(() => progressive.push(wav.subarray(0, 47)))
+  const incomplete = new ProgressiveWavDecoder(wav.length, () => {}, () => {})
+  incomplete.push(wav.subarray(0, 47))
+  assert.throws(() => incomplete.finish())
+  const truncated = new ProgressiveWavDecoder(46, () => {}, () => {})
+  assert.throws(() => truncated.push(wav.subarray(0, 44)))
+  view.setUint16(20, 6, true)
+  assert.throws(() => inspectProgressiveWav(wav))
+})
+
+test('incremental sound normalization matches complete stereo audio', () => {
+  const channels = [new Float32Array([0.1, -0.2, 0.3, 0.4]), new Float32Array([-0.1, 0.2, -0.3, 0.4])]
+  const level = new SoundLevelAccumulator()
+  level.add(channels.map(channel => channel.subarray(0, 1)))
+  level.add(channels.map(channel => channel.subarray(1, 3)))
+  level.add(channels.map(channel => channel.subarray(3)))
+  for (const kind of ['ambience', 'event'] as const) assert.ok(Math.abs(level.gain(kind) - soundCategoryGain(channels, kind)) < 1e-12)
+  assert.throws(() => level.add([new Float32Array([0.1])]))
+  assert.throws(() => new SoundLevelAccumulator().gain('ambience'))
+  assert.throws(() => new SoundLevelAccumulator().add([new Float32Array([NaN])]))
+})
+
+test('captured playback handoff resumes at the source offset and loops without replaying the prefix', () => {
+  const rate = 8000
+  const source = new Float32Array([0.1, 0.2, 0.3, 0.4])
+  const tracks = [
+    { channels: [source.subarray(0, 2)], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 2 / rate },
+    { channels: [source], sampleRate: rate, gain: 1, startSeconds: 2 / rate, endSeconds: 8 / rate, sourceOffsetSeconds: 2 / rate, loop: true },
+  ]
+  const result = renderPlaybackTimeline(tracks, 8 / rate, rate)[0]
+  const expected = [0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4]
+  expected.forEach((sample, index) => assert.ok(Math.abs(result[index] - sample) < 0.00001))
+  assert.throws(() => renderPlaybackTimeline([{ ...tracks[1], sourceOffsetSeconds: 4 / rate }], 8 / rate, rate))
+  assert.throws(() => renderPlaybackTimeline([{ ...tracks[1], sourceOffsetSeconds: -1 }], 8 / rate, rate))
+})
+
+test('progressive ambience handoff keeps the source offset through an underrun', () => {
+  assert.deepEqual(progressiveWavHandoff(10, 4, 11, 30), { start: 14, offset: 4, gap: 0 })
+  assert.deepEqual(progressiveWavHandoff(10, 4, 16, 30), { start: 16, offset: 4, gap: 2 })
+  assert.equal(progressiveWavHandoff(10, 4, 11, 4), null)
+  assert.equal(progressiveWavHandoff(10, 4, NaN, 30), null)
+})
+
+test('progressive ambience queues contiguous chunks and records underruns', () => {
+  assert.deepEqual(progressiveWavChunkSchedule(8000, 8000, 8000, 8000, 10, 9), { start: 10, end: 11, nextFrame: 16000, gap: 0 })
+  assert.deepEqual(progressiveWavChunkSchedule(8000, 8000, 8000, 8000, 10, 12), { start: 12, end: 13, nextFrame: 16000, gap: 2 })
+  assert.equal(progressiveWavChunkSchedule(8000, 16000, 8000, 8000, 10, 9), null)
+  assert.equal(progressiveWavChunkSchedule(8000, 8000, 0, 8000, 10, 9), null)
+})
+
+test('progressive ambience backlog is bounded, contiguous and releasable', () => {
+  const backlog = new ProgressiveWavBacklog(16)
+  const chunk = (startFrame: number) => ({ channels: [new Float32Array([0.1, 0.2])], startFrame, sampleRate: 8000 })
+  assert.equal(backlog.add('creek', chunk(2)), true)
+  assert.equal(backlog.add('creek', chunk(4)), true)
+  assert.equal(backlog.add('creek', chunk(6)), false)
+  assert.equal(backlog.add('creek', chunk(8)), false)
+  assert.deepEqual(backlog.take('creek').map(entry => entry.startFrame), [2, 4])
+  assert.equal(backlog.add('other', chunk(2)), true)
+  assert.equal(backlog.add('other', chunk(8)), false)
+  backlog.clear()
+  assert.deepEqual(backlog.take('other'), [])
+  assert.equal(backlog.add('creek', chunk(2)), true)
+})
+
+test('sound library source tabs show one panel and retain existing controls', () => {
+  const panels = [{ hidden: false, content: 'uploaded favorite' }, { hidden: false, content: 'existing search results' }]
+  const buttons = Array.from({ length: 2 }, () => ({ tabIndex: 0, selected: '', focused: false,
+    setAttribute(name: string, value: string) { if (name === 'aria-selected') this.selected = value },
+    focus() { this.focused = true },
+  }))
+  const panelElements = panels as unknown as HTMLElement[]
+  const buttonElements = buttons as unknown as HTMLButtonElement[]
+  selectSoundLibraryTab(panelElements, buttonElements, 0)
+  assert.deepEqual(panels.map(panel => panel.hidden), [false, true])
+  assert.deepEqual(buttons.map(button => button.selected), ['true', 'false'])
+  selectSoundLibraryTab(panelElements, buttonElements, 1, true)
+  assert.deepEqual(panels.map(panel => panel.hidden), [true, false])
+  assert.deepEqual(buttons.map(button => button.tabIndex), [-1, 0])
+  assert.equal(buttons[1].focused, true)
+  assert.deepEqual(panels.map(panel => panel.content), ['uploaded favorite', 'existing search results'])
+  selectSoundLibraryTab(panelElements, buttonElements, 9)
+  assert.deepEqual(panels.map(panel => panel.hidden), [true, false])
+})
+
+test('automatic cache clearing only removes the provided snapshot and reports partial failures', async () => {
+  const cache = new Set(['one', 'two', 'added-later'])
+  const attempted: string[] = []
+  const result = await clearAutomaticSoundCache(['one', 'two', 'one'], async id => {
+    attempted.push(id)
+    if (id === 'two') throw new Error('unavailable')
+    cache.delete(id)
+  })
+  assert.deepEqual(attempted, ['one', 'two'])
+  assert.deepEqual(result, { removed: 1, failed: 1 })
+  assert.deepEqual([...cache], ['two', 'added-later'])
+})
+
+test('sound planner diagnostic categories never expose provider error text', () => {
+  assert.equal(soundPlanErrorCategory({ status: 429, message: 'private scene text' }), 'provider rate limit (429)')
+  assert.equal(soundPlanErrorCategory({ statusCode: 503, message: 'secret' }), 'provider/server error (503)')
+  assert.equal(soundPlanErrorCategory({ name: 'AbortError' }), 'aborted')
+  assert.equal(soundPlanErrorCategory({ code: 'ETIMEDOUT' }), 'timeout')
+  assert.equal(soundPlanErrorCategory(new Error('private scene text')), 'unknown failure')
+  assert.equal(automaticSoundErrorCategory(new Error('Save a Freesound API key in settings')), 'missing Freesound API key')
+  assert.equal(automaticSoundErrorCategory(new Error('Freesound rate limit reached; try again later.')), 'Freesound rate limit')
+  assert.equal(automaticSoundErrorCategory(new Error('secret private scene text')), 'operation failed')
+})
+
+test('sound scene planning gets its own bounded deadline without changing library operations', () => {
+  assert.equal(soundRequestTimeoutMs('chat_voice_sound_scene_plan'), 60_000)
+  assert.equal(soundRequestTimeoutMs('chat_voice_sound_library_list'), 30_000)
+  assert.equal(soundRequestTimeoutMs('chat_voice_sound_library_read_chunk'), 30_000)
+})
+
+test('sound preview cache is bounded, expiring and least-recently-used', () => {
+  let now = 0
+  const cache = new SoundPreviewCache(5, 3, 100, () => now)
+  cache.put('one', new Uint8Array([1, 2]))
+  cache.put('two', new Uint8Array([3, 4]))
+  const copy = cache.get('one')!
+  copy[0] = 9
+  assert.equal(cache.get('one')![0], 1)
+  cache.put('three', new Uint8Array([5, 6]))
+  assert.equal(cache.get('two'), undefined)
+  assert.deepEqual([...cache.get('three')!], [5, 6])
+  cache.put('oversized', new Uint8Array(4))
+  assert.equal(cache.get('oversized'), undefined)
+  now = 100
+  assert.equal(cache.get('one'), undefined)
+  cache.clear()
+  assert.equal(cache.get('three'), undefined)
+})
+
+test('sound loading is bounded, deduplicated, prioritizes confirmed cues, and cancels queued work', async () => {
+  const queue = new SoundLoadQueue(2)
+  const started: string[] = []
+  const finish: Record<string, () => void> = {}
+  const task = (name: string) => () => new Promise<void>(resolve => { started.push(name); finish[name] = resolve })
+  const first = queue.enqueue('first', task('first'))
+  const second = queue.enqueue('second', task('second'))
+  const speculative = queue.enqueue('speculative', task('speculative'))
+  const confirmed = queue.enqueue('confirmed', task('confirmed'))
+  assert.equal(queue.enqueue('confirmed', task('duplicate'), true), confirmed)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(started, ['first', 'second'])
+  finish.first()
+  await first
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(started, ['first', 'second', 'confirmed'])
+  queue.cancel()
+  await speculative
+  finish.second(); finish.confirmed()
+  await Promise.all([second, confirmed])
+  assert.deepEqual(started, ['first', 'second', 'confirmed'])
+})
+
+test('missing sound suggestions require bounded safe searches and unique scene anchors', () => {
+  const message = 'Rain hits the window. The door opens. Rain hits the window.'
+  const output = JSON.stringify({ missing: [
+    { kind: 'event', query: 'wooden door creak', anchor: 'The door opens.' },
+    { kind: 'event', query: 'wooden door creak', anchor: 'The door opens.' },
+    { kind: 'ambience', query: 'rain', anchor: 'Rain hits the window.' },
+    { kind: 'event', query: 'https://evil.example', anchor: 'The door opens.' },
+    { kind: 'event', query: 'glass smash', anchor: 'not in the message' },
+  ] })
+  assert.deepEqual(parseMissingSoundSuggestions(output, message), [{ kind: 'event', query: 'wooden door creak', anchor: 'The door opens.' }])
+  assert.deepEqual(parseMissingSoundSuggestions('not json', message), [])
+})
+
+test('automatic lookup skips only overlapping cues with matching sound metadata', () => {
+  const message = 'Music plays while crickets chirp outside. Later rain begins.'
+  const cricket = { version: 1 as const, id: 'cricket', name: 'cricket chirping loop', description: '', tags: ['crickets'], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const piano = { ...cricket, id: 'piano', name: 'piano music', tags: ['piano'] }
+  const anchor = 'crickets chirp outside'
+  const cue = { kind: 'ambience' as const, action: 'play' as const, assetId: 'cricket', anchor, offset: message.indexOf(anchor), position: 'before' as const }
+  const suggestion = { kind: 'ambience' as const, query: 'crickets chirping', anchor }
+  assert.equal(missingSoundAlreadyCovered(suggestion, [cue], [cricket], message), true)
+  assert.equal(missingSoundAlreadyCovered(suggestion, [{ ...cue, assetId: 'piano' }], [piano], message), false)
+  assert.equal(missingSoundAlreadyCovered({ ...suggestion, anchor: 'Later rain begins' }, [cue], [cricket], message), false)
+  assert.equal(missingSoundAlreadyCovered(suggestion, [cue], [], message), false)
+})
+
+test('Freesound search results validate metadata and never trust remote URLs', () => {
+  const results = parseFreesoundSearch({ results: [
+    { id: 123, name: ' Creek ', username: 'artist', license: 'CC0', duration: 42, url: 'https://malicious.example/' },
+    { id: -1, name: 'bad', username: 'artist', license: 'CC0', duration: 1 },
+    { id: 124, name: 'missing license', username: 'artist', duration: 1 },
+  ] })
+  assert.deepEqual(results, [{ id: 123, name: 'Creek', username: 'artist', license: 'CC0', duration: 42, url: 'https://freesound.org/s/123/' }])
+  assert.throws(() => parseFreesoundSearch({ results: 'invalid' }), /Unexpected Freesound/)
+})
+
+test('Freesound preview URLs must use a known HTTPS host and matching sound ID', () => {
+  const valid = 'https://cdn.freesound.org/previews/382/382353_7119516-hq.mp3'
+  assert.equal(safeFreesoundPreviewUrl(valid, 382353), valid)
+  assert.equal(safeFreesoundPreviewUrl(valid, 382354), undefined)
+  assert.equal(safeFreesoundPreviewUrl('https://cdn.freesound.org.evil.example/previews/382/382353_7119516-hq.mp3', 382353), undefined)
+  assert.equal(safeFreesoundPreviewUrl(`${valid}?token=secret`, 382353), undefined)
+  assert.equal(safeFreesoundPreviewUrl('http://cdn.freesound.org/previews/382/382353_7119516-hq.mp3', 382353), undefined)
+  const parsed = parseFreesoundSearch({ results: [{ id: 382353, name: 'Stream', username: 'artist', license: 'CC0', duration: 3, previews: { 'preview-hq-mp3': valid } }] })
+  assert.equal(parsed[0].previewUrl, valid)
+})
+
+test('early Freesound imports accept CC0 and reject licenses requiring attribution', () => {
+  assert.equal(isFreesoundCc0('http://creativecommons.org/publicdomain/zero/1.0/'), true)
+  assert.equal(isFreesoundCc0('https://creativecommons.org/publicdomain/zero/1.0/'), true)
+  assert.equal(isFreesoundCc0('Creative Commons 0'), true)
+  assert.equal(isFreesoundCc0('https://creativecommons.org/licenses/by/4.0/'), false)
+  assert.equal(isFreesoundCc0('https://creativecommons.org/publicdomain/zero/1.0.evil/'), false)
+})
+
+test('sound favorites persist across library instances and stay isolated by user', async () => {
+  const storage = new FakeSoundStorage()
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  const original = new SoundLibrary(storage)
+  const favorite = await original.add({ name: ' Rain ', kind: 'ambience', mime: 'audio/wav', tags: [' rain '] }, wav, 'alice')
+  const reinstalled = new SoundLibrary(storage)
+  assert.deepEqual(await reinstalled.list('alice'), [favorite])
+  assert.equal(favorite.name, 'Rain')
+  assert.deepEqual(favorite.tags, ['rain'])
+  assert.deepEqual((await reinstalled.read(favorite.id, 'alice')).data, wav)
+  assert.deepEqual(await reinstalled.list('bob'), [])
+  await assert.rejects(() => reinstalled.read(favorite.id, 'bob'), /File not found/)
+  await assert.rejects(() => reinstalled.read('../other', 'alice'), /Invalid sound ID/)
+  const edited = await reinstalled.edit(favorite.id, { name: 'Rain on glass', description: 'Quiet rain', tags: ['window'], kind: 'ambience' }, 'alice')
+  assert.equal(edited.name, 'Rain on glass')
+  assert.deepEqual((await reinstalled.list('alice'))[0].tags, ['window'])
+  await assert.rejects(() => reinstalled.remove(favorite.id, 'bob'), /File not found/)
+  await reinstalled.remove(favorite.id, 'alice')
+  assert.deepEqual(await reinstalled.list('alice'), [])
+  assert.equal(storage.files.size, 0)
+})
+
+test('automatic Freesound results require relevant terms, allowed license, duration and safe preview', () => {
+  const result = { id: 42, name: 'wooden door opening', username: 'artist', license: 'https://creativecommons.org/publicdomain/zero/1.0/', duration: 3, url: 'https://freesound.org/s/42/', previewUrl: 'https://cdn.freesound.org/previews/0/42_123-hq.mp3', tags: ['door', 'open'] }
+  assert.deepEqual(rankAutomaticFreesoundResults('wooden door open', 'event', [result]), [result])
+  assert.deepEqual(rankAutomaticFreesoundResults('wooden door close', 'event', [result]), [])
+  assert.deepEqual(rankAutomaticFreesoundResults('wooden door open', 'event', [{ ...result, license: 'unsupported' }, { ...result, previewUrl: 'https://example.com/audio' }, { ...result, duration: 40 }]), [])
+  const chimes = { ...result, name: 'Wind Chimes in a Breeze', tags: ['wind', 'breeze', 'chimes'] }
+  assert.deepEqual(rankAutomaticFreesoundResults('wind breeze', 'ambience', [chimes]), [])
+  assert.deepEqual(rankAutomaticFreesoundResults('wind chimes', 'ambience', [chimes]), [chimes])
+})
+
+test('automatic lookup rejects explicitly unrequested sources but keeps matching sources and descriptors', () => {
+  for (const [query, name] of [
+    ['wind breeze', 'Wind and church bells'], ['rain', 'Rain with traffic'],
+    ['creek water', 'Stream with birds'], ['quiet room', 'Room with talking'],
+    ['forest', 'Forest with barking dogs'], ['ambient', 'Ambient piano music'],
+  ]) assert.equal(hasUnrequestedSoundSource(query, name), true, `${query}: ${name}`)
+  for (const [query, name] of [
+    ['wind chimes', 'Wind and church bells'], ['rain traffic', 'Rain with traffic'],
+    ['birds', 'Stream with sparrows'], ['crickets chirping', 'Cricket chirping loop'],
+    ['creek', 'Peaceful slow creek'], ['door', 'Heavy wooden door'],
+  ]) assert.equal(hasUnrequestedSoundSource(query, name), false, `${query}: ${name}`)
+})
+
+test('automatic cache persists independently of favorites and deduplicates by sound and category', async () => {
+  const storage = new FakeSoundStorage()
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  const favorite = await new SoundLibrary(storage).add({ name: 'Favorite', kind: 'event', mime: 'audio/wav' }, wav, 'alice')
+  const cache = new AutomaticSoundCache(storage)
+  const input = { name: 'Door', kind: 'event' as const, mime: 'audio/wav', provenance: { provider: 'freesound' as const, soundId: 42, creator: 'artist', license: 'https://creativecommons.org/publicdomain/zero/1.0/', sourceUrl: 'https://freesound.org/s/42/' } }
+  const [first, duplicate] = await Promise.all([cache.add(input, wav, 'alice'), cache.add(input, wav, 'alice')])
+  assert.equal(first.id, duplicate.id)
+  assert.deepEqual(await new AutomaticSoundCache(storage).list('alice'), [first])
+  assert.deepEqual(await cache.list('bob'), [])
+  assert.deepEqual(await new SoundLibrary(storage).list('alice'), [favorite])
+  assert.deepEqual((await cache.read(first.id, 'alice')).data, wav)
+  await cache.remove(first.id, 'alice')
+  assert.deepEqual(await new SoundLibrary(storage).list('alice'), [favorite])
+})
+
+test('sound provenance persists through edits and canonicalizes the source URL', async () => {
+  const library = new SoundLibrary(new FakeSoundStorage())
+  const audio = new TextEncoder().encode('RIFF0000WAVEaudio')
+  const favorite = await library.add({ name: 'Creek', kind: 'ambience', mime: 'audio/wav', provenance: { provider: 'freesound', soundId: 123, creator: 'artist', license: 'CC0', sourceUrl: 'https://evil.example/' } }, audio, 'alice')
+  assert.equal(favorite.provenance?.sourceUrl, 'https://freesound.org/s/123/')
+  const edited = await library.edit(favorite.id, { name: 'Stream', kind: 'ambience', tags: [] }, 'alice')
+  assert.deepEqual(edited.provenance, favorite.provenance)
+  assert.deepEqual((await library.read(favorite.id, 'alice')).record.provenance, favorite.provenance)
+  const licensed = await library.add({ name: 'Other', kind: 'event', mime: 'audio/wav', provenance: { provider: 'freesound', soundId: 124, creator: 'artist', title: 'Original title', license: 'https://creativecommons.org/licenses/by/4.0/', sourceUrl: 'https://freesound.org/s/124/' } }, audio, 'alice')
+  assert.equal((await library.read(licensed.id, 'alice')).record.provenance?.title, 'Original title')
+  await assert.rejects(() => library.add({ name: 'Other', kind: 'event', mime: 'audio/wav', provenance: { provider: 'freesound', soundId: 125, creator: 'artist', license: 'https://creativecommons.org/licenses/by-nc/4.0/', sourceUrl: 'https://freesound.org/s/125/' } }, audio, 'alice'), /Unsupported Freesound license/)
+})
+
+test('large sound uploads are ordered, bounded and isolated by frontend session', () => {
+  let now = 0
+  let sequence = 0
+  const uploads = new SoundUploadTransfers(() => `id-${++sequence}`, () => now)
+  const id = uploads.begin('alice/session-a', 5)
+  assert.throws(() => uploads.append('alice/session-b', id, 0, new Uint8Array([1])), /not found/)
+  assert.throws(() => uploads.take('alice/session-a', id), /incomplete/)
+  uploads.append('alice/session-a', id, 0, new Uint8Array([1, 2]))
+  assert.throws(() => uploads.append('alice/session-a', id, 0, new Uint8Array([3])), /chunk/)
+  uploads.append('alice/session-a', id, 2, new Uint8Array([3, 4, 5]))
+  assert.deepEqual([...uploads.take('alice/session-a', id)], [1, 2, 3, 4, 5])
+  uploads.cancel('alice/session-a', id)
+  assert.throws(() => uploads.begin('alice/session-a', 1), /already in progress/)
+  uploads.release('alice/session-a', id)
+  const stale = uploads.begin('alice/session-a', 1)
+  now = 120_001
+  assert.throws(() => uploads.take('alice/session-a', stale), /not found/)
+  assert.equal(MAX_FAVORITE_SOUND_BYTES, 48 * 1024 * 1024)
+  assert.throws(() => uploads.begin('alice/session-a', MAX_FAVORITE_SOUND_BYTES + 1), /Invalid upload/)
+})
+
+test('sound library accepts an ambience file larger than the old 24 MiB limit', async () => {
+  const storage = new FakeSoundStorage()
+  const audio = new Uint8Array(24 * 1024 * 1024 + 12)
+  audio.set(new TextEncoder().encode('RIFF'), 0)
+  audio.set(new TextEncoder().encode('WAVE'), 8)
+  const library = new SoundLibrary(storage)
+  const favorite = await library.add({ name: 'Creek', kind: 'ambience', mime: 'audio/wav' }, audio, 'alice')
+  assert.equal(favorite.bytes, audio.length)
+  assert.equal((await library.read(favorite.id, 'alice')).data.length, audio.length)
+})
+
+test('sound transfer reassembles a file larger than 24 MiB in 1 MiB chunks', () => {
+  const uploads = new SoundUploadTransfers(() => 'large')
+  const input = new Uint8Array(24 * 1024 * 1024 + 17)
+  input[0] = 3; input[1024 * 1024] = 7; input[input.length - 1] = 9
+  const id = uploads.begin('alice/session-a', input.length)
+  for (let offset = 0; offset < input.length; offset += 1024 * 1024) uploads.append('alice/session-a', id, offset, input.subarray(offset, offset + 1024 * 1024))
+  assert.deepEqual(uploads.take('alice/session-a', id), input)
+  uploads.release('alice/session-a', id)
+})
+
+test('large sound download snapshots are session-scoped, bounded and releasable', () => {
+  let now = 0
+  const transfers = new SoundDownloadTransfers(() => 'download-1', () => now)
+  const bytes = new Uint8Array(1024 * 1024 + 3)
+  bytes[0] = 7; bytes[bytes.length - 1] = 9
+  const record = { version: 1 as const, id: 'sound', name: 'Creek', description: '', tags: [], kind: 'ambience' as const, mime: 'audio/wav', bytes: bytes.length, createdAt: new Date().toISOString() }
+  const id = transfers.begin('alice/session-a', record, bytes)
+  assert.throws(() => transfers.chunk('alice/session-b', id, 0), /not found/)
+  assert.equal(transfers.chunk('alice/session-a', id, 0).data.length, 1024 * 1024)
+  assert.deepEqual([...transfers.chunk('alice/session-a', id, 1024 * 1024).data], [0, 0, 9])
+  transfers.release('alice/session-b', id)
+  assert.equal(transfers.chunk('alice/session-a', id, 0).data[0], 7)
+  now = 120_001
+  assert.throws(() => transfers.chunk('alice/session-a', id, 0), /expired/)
+})
+
+test('sound favorites validate inputs and clean up a failed record write', async () => {
+  const storage = new FakeSoundStorage()
+  const library = new SoundLibrary(storage)
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  await assert.rejects(() => library.add({ name: 'not audio', kind: 'event', mime: 'audio/wav' }, new Uint8Array([1, 2, 3]), 'alice'), /Invalid or oversized/)
+  await assert.rejects(() => library.add({ name: '', kind: 'event', mime: 'audio/wav' }, wav, 'alice'), /metadata/)
+  storage.failRecordWrite = true
+  await assert.rejects(() => library.add({ name: 'Knock', kind: 'event', mime: 'audio/wav' }, wav, 'alice'), /Disk full/)
+  assert.equal(storage.files.size, 0)
+})
+
+test('sound library accepts concurrent independent additions without a shared index', async () => {
+  const storage = new FakeSoundStorage()
+  const library = new SoundLibrary(storage)
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  await Promise.all(['Rain', 'Door', 'Wind'].map(name => library.add({ name, kind: 'event', mime: 'audio/wav' }, wav, 'alice')))
+  assert.deepEqual((await new SoundLibrary(storage).list('alice')).map(record => record.name), ['Door', 'Rain', 'Wind'])
+})
+
+test('sound library lists records with bounded concurrent reads and stable sorting', async () => {
+  const storage = new FakeSoundStorage()
+  const library = new SoundLibrary(storage)
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  for (let index = 11; index >= 0; index--) await library.add({ name: `Sound ${String(index).padStart(2, '0')}`, kind: 'ambience', mime: 'audio/wav' }, wav, 'alice')
+  const read = storage.read.bind(storage)
+  let active = 0
+  let peak = 0
+  storage.read = async (path, userId) => {
+    active++
+    peak = Math.max(peak, active)
+    try { await new Promise(resolve => setTimeout(resolve, 2)); return await read(path, userId) }
+    finally { active-- }
+  }
+  const records = await library.list('alice')
+  assert.equal(records.length, 12)
+  assert.deepEqual(records.map(record => record.name), Array.from({ length: 12 }, (_, index) => `Sound ${String(index).padStart(2, '0')}`))
+  assert.equal(peak, 8)
+  assert.deepEqual(await library.list('bob'), [])
+})
+
+test('sound library ignores corrupt records without erasing them and reports storage errors', async () => {
+  const storage = new FakeSoundStorage()
+  const id = '00000000-0000-7000-8000-000000000000'
+  const path = `alice/sound-effects/v1/favorites/${id}.json`
+  storage.files.set(path, '{invalid')
+  const library = new SoundLibrary(storage)
+  assert.deepEqual(await library.list('alice'), [])
+  assert.equal(storage.files.get(path), '{invalid')
+  storage.read = async () => { throw new Error('Storage unavailable') }
+  await assert.rejects(() => library.list('alice'), /Storage unavailable/)
+})
+
+test('sound scene plans require unique source anchors and known compatible assets', async () => {
+  const storage = new FakeSoundStorage()
+  const library = new SoundLibrary(storage)
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  const door = await library.add({ name: 'Door', kind: 'event', mime: 'audio/wav' }, wav, 'alice')
+  const rain = await library.add({ name: 'Rain', kind: 'ambience', mime: 'audio/wav' }, wav, 'alice')
+  const message = 'Rain fell. The door shut. Rain fell.'
+  const data = JSON.stringify({ cues: [
+    { kind: 'event', action: 'play', assetId: door.id, anchor: 'The door shut.', position: 'after' },
+    { kind: 'event', action: 'play', assetId: rain.id, anchor: 'The door shut.', position: 'after' },
+    { kind: 'ambience', action: 'play', assetId: rain.id, anchor: 'Rain fell.', position: 'before' },
+    { kind: 'event', action: 'play', assetId: 'missing', anchor: 'The door shut.', position: 'before' },
+    { kind: 'ambience', action: 'stop', anchor: 'The door shut.', position: 'before' },
+  ] })
+  assert.deepEqual(parseSoundScenePlan(data, message, [door, rain]), [
+    { kind: 'event', action: 'play', assetId: door.id, anchor: 'The door shut.', position: 'after', offset: 11 },
+  ])
+  assert.deepEqual(parseSoundScenePlan('not JSON', message, [door]), [])
+})
+
+test('sound cues map only to whole clip boundaries using original source offsets', () => {
+  const cue = { kind: 'event' as const, action: 'play' as const, assetId: 'door', anchor: 'door', position: 'after' as const, offset: 4 }
+  assert.deepEqual(mapSoundCueBoundaries([cue], [{ start: 0, end: 9 }, { start: 10, end: 20 }], 20), [{ cue, boundary: 1 }])
+  assert.deepEqual(mapSoundCueBoundaries([{ ...cue, anchor: 'door opens' }], [{ start: 0, end: 9 }, { start: 10, end: 20 }], 20), [])
+  assert.throws(() => mapSoundCueBoundaries([cue], [{ start: 0, end: 9 }, { start: 8, end: 20 }], 20), /Invalid scene segment/)
+})
+
+test('opening sound excerpt is bounded and ends at a safe early boundary', () => {
+  const message = `${'Long scene introduction. '.repeat(10)}The door opens. ${'Further detail. '.repeat(30)}`
+  const opening = soundOpeningExcerpt(message)
+  assert.ok(opening.length <= 420)
+  assert.ok(opening.length >= 160)
+  assert.ok(message.startsWith(opening))
+  assert.match(opening, /[.!?]$/u)
+  assert.equal(soundOpeningExcerpt('Short scene.'), 'Short scene.')
+  const extended = soundOpeningExcerpt(message, 1000)
+  assert.ok(extended.length <= 1000)
+  assert.ok(extended.length > opening.length)
+  assert.ok(extended.includes('The door opens.'))
+})
+
+test('local opening ambience requires a unique active narrated match', () => {
+  const creek = { version: 1 as const, id: 'creek', name: 'Creek', description: '', tags: ['creek', 'brook'], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const message = 'The creek murmurs beyond the cabin. She opens the door.'
+  assert.deepEqual(localOpeningAmbience(message, [creek]), { kind: 'ambience', action: 'play', assetId: 'creek', anchor: 'creek', offset: 4, position: 'before' })
+  assert.equal(localOpeningAmbience('“The creek murmurs,” she says.', [creek]), null)
+  assert.equal(localOpeningAmbience('The creek is not murmuring today.', [creek]), null)
+  assert.equal(localOpeningAmbience('She remembered when the creek murmured.', [creek]), null)
+  assert.equal(localOpeningAmbience(message, [creek, { ...creek, id: 'other' }]), null)
+  assert.equal(localOpeningAmbience('The creek murmurs. The creek is lovely.', [creek]), null)
+  assert.equal(localOpeningAmbience(message, [{ ...creek, kind: 'event' }]), null)
+})
+
+test('opening and full sound plans deduplicate shared boundaries and retain distinct ambience', () => {
+  const segments = [{ start: 0, end: 10 }, { start: 10, end: 20 }, { start: 20, end: 30 }]
+  const event = { kind: 'event' as const, action: 'play' as const, assetId: 'door', anchor: 'door', offset: 2, position: 'after' as const }
+  const earlierAmbience = { kind: 'ambience' as const, action: 'play' as const, assetId: 'rain', anchor: 'rain', offset: 12, position: 'before' as const }
+  const fullEvent = { ...event, anchor: 'the door', offset: 0 }
+  const staleAmbience = { ...earlierAmbience, assetId: 'crowd' }
+  const futureEvent = { ...event, assetId: 'other', offset: 22, anchor: 'bell' }
+  const merged = mergeOpeningSoundCues([event, earlierAmbience], [fullEvent, staleAmbience, futureEvent], segments, 30, 1)
+  assert.equal(merged.filter(cue => cue.kind === 'event' && cue.offset < 10).length, 1)
+  assert.ok(merged.includes(event))
+  assert.ok(merged.includes(earlierAmbience))
+  assert.ok(merged.includes(staleAmbience))
+  assert.ok(merged.includes(futureEvent))
+  const before = mergeOpeningSoundCues([event], [fullEvent], segments, 30, -1)
+  assert.deepEqual(before, [fullEvent])
+  assert.deepEqual(mergeOpeningSoundCues([], [fullEvent], segments, 30, 1), [fullEvent])
+})
+
+test('an earlier event candidate is not displaced by another recording at the same moment', () => {
+  const early = { kind: 'event' as const, action: 'play' as const, assetId: 'early-door', anchor: 'door opens', offset: 10, position: 'after' as const }
+  const later = { ...early, assetId: 'other-door' }
+  const spans = [{ start: 0, end: 10 }, { start: 10, end: 20 }]
+  assert.deepEqual(mergeOpeningSoundCues([early], [later], spans, 20, -1), [early])
+})
+
+test('sound source alignment handles whitespace without guessing repeated or missing clips', () => {
+  const message = 'First   sentence.\n\nDoor shuts.\nYes. Yes.'
+  const clips = ['First sentence.', 'missing', 'Door shuts.', 'Yes.']
+  const spans = alignSoundSourceSegments(message, clips)
+  assert.equal(message.slice(spans[0]!.start, spans[0]!.end), 'First   sentence.')
+  assert.equal(spans[1], null)
+  assert.equal(message.slice(spans[2]!.start, spans[2]!.end), 'Door shuts.')
+  assert.equal(spans[3], null)
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'Door shuts.', offset: message.indexOf('Door shuts.'), position: 'after' as const }
+  assert.deepEqual(mapSoundCueBoundaries([cue], spans, message.length), [{ cue, boundary: 3 }])
+  assert.deepEqual(alignSoundSourceSegments('Hello there.', ['Hello', 'Hello there.']), [null, null])
+  assert.deepEqual(alignSoundSourceSegments('Alpha. Beta.', ['Beta.', 'Alpha.']), [null, null])
+})
+
+test('sound alignment removes generated custom voice directions but preserves user-authored brackets', () => {
+  const message = 'The refrigerator hummed. She smiled. "Home."'
+  const plan = [
+    { text: 'The refrigerator hummed.', voice: 'narrator' },
+    { text: 'She smiled.', voice: 'narrator' },
+    { text: '[warm, settled, gently contented] Home.', voice: 'maya', originalSpeech: 'Home.' },
+  ]
+  const spans = alignSoundSourceSegments(message, plan.map(soundAlignmentText))
+  const stop = { kind: 'ambience' as const, action: 'stop' as const, anchor: 'Home.', offset: message.indexOf('Home.'), position: 'before' as const }
+  assert.deepEqual(mapSoundCueBoundaries([stop], spans, message.length).map(item => item.boundary), [2])
+  const authored = { text: '[mysterious] hello', voice: 'speaker', originalSpeech: '[mysterious] hello' }
+  assert.equal(soundAlignmentText(authored), authored.text)
+  const repeated = { text: '[warm] Hello. [warm] Again.', voice: 'speaker', originalSpeech: 'Hello. Again.' }
+  assert.equal(soundAlignmentText(repeated).replace(/\s+/gu, ' ').trim(), 'Hello. Again.')
+})
+
+test('sound Decision review targets overlapping competing cues, not distinct nearby actions', () => {
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'door', position: 'after' as const, offset: 0 }
+  assert.deepEqual(competingSoundCueIndexes([cue, { ...cue, offset: 2 }, { ...cue, offset: 40 }, { ...cue, kind: 'ambience', offset: 1 }]), [0, 1])
+  assert.deepEqual(competingSoundCueIndexes([cue]), [])
+})
+
+test('saved sound events retain the same boundary ordering as voice playback', () => {
+  assert.deepEqual(interleaveSoundEvents(['voice 1', 'voice 2'], new Map([[0, ['first']], [1, ['middle']], [2, ['last']]])), ['first', 'voice 1', 'middle', 'voice 2', 'last'])
+  assert.deepEqual(interleaveSoundEvents(['voice'], new Map([[9, ['outside']]])), ['voice'])
+})
+
+test('ready boundary events play before a delayed voice becomes ready', async () => {
+  let resolveVoice!: (value: string) => void
+  const voice = new Promise<string>(resolve => { resolveVoice = resolve })
+  const played: string[] = []
+  const result = playBoundaryThenWaitForVoice(['door', 'steps'], async event => { played.push(event) }, voice)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(played, ['door', 'steps'])
+  resolveVoice('voice')
+  assert.equal(await result, 'voice')
+})
+
+test('event mode adds natural narration boundaries but leaves dialogue intact', () => {
+  const text = 'Test received: the door opened, then closed again. What would you like to do next?'
+  const narration = splitNarrationForSoundEvents([{ text, voice: 'voice' }])
+  assert.deepEqual(narration.map(item => item.text), ['Test received: the door opened,', 'then closed again.', 'What would you like to do next?'])
+  assert.equal(splitNarrationForSoundEvents([{ text, voice: 'voice', originalSpeech: text }]).length, 1)
+  const spans = alignSoundSourceSegments(text, narration.map(item => item.text))
+  const cues = [
+    { kind: 'event' as const, action: 'play' as const, anchor: 'door opened', offset: text.indexOf('door opened'), position: 'after' as const },
+    { kind: 'event' as const, action: 'play' as const, anchor: 'closed again', offset: text.indexOf('closed again'), position: 'after' as const },
+  ]
+  assert.deepEqual(mapSoundCueBoundaries(cues, spans, text.length).map(item => item.boundary), [1, 2])
+})
+
+test('short narration fragments do not prevent splitting the rest of a sound-rich scene', () => {
+  const text = 'Maya opened the cabin door. Inside, the refrigerator hummed steadily in the quiet kitchen. She closed the door and set her keys on the counter.'
+  const plan = splitNarrationForSoundEvents([{ text, voice: 'narrator' }])
+  assert.deepEqual(plan.map(item => item.text), ['Maya opened the cabin door.', 'Inside, the refrigerator hummed steadily in the quiet kitchen.', 'She closed the door and set her keys on the counter.'])
+  const spans = alignSoundSourceSegments(text, plan.map(item => item.text))
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'closed the door', offset: text.indexOf('closed the door'), position: 'after' as const }
+  assert.equal(mapSoundCueBoundaries([cue], spans, text.length)[0].boundary, 3)
+  const many = Array.from({ length: 15 }, (_, index) => `Sentence number ${index}.`).join(' ')
+  const bounded = splitNarrationForSoundEvents([{ text: many, voice: 'narrator' }])
+  assert.equal(bounded.length, 12)
+  assert.equal(bounded.map(item => item.text).join(' '), many)
+  const abbreviation = 'Dr. Marsh opened the door. She walked inside.'
+  assert.deepEqual(splitNarrationForSoundEvents([{ text: abbreviation, voice: 'narrator' }]).map(item => item.text), ['Dr. Marsh opened the door.', 'She walked inside.'])
+})
+
+test('event-aware splitting reduces the sample scene jobs while preserving door boundaries', () => {
+  const sounds = [
+    { version: 1 as const, id: 'door', name: 'door open close', description: '', tags: ['door open', 'door close'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() },
+    { version: 1 as const, id: 'steps', name: 'Foot step', description: '', tags: ['footsteps'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() },
+  ]
+  const segments = [
+    { voice: 'narrator', text: 'The following is a test message:' },
+    { voice: 'narrator', text: 'The restaurant door opened, and a wave of conversation spilled into the street. Inside, people chatted over dinner while dishes clinked in the crowded room.' },
+    { voice: 'maya', text: 'This place is louder than I expected,', originalSpeech: 'This place is louder than I expected,' },
+    { voice: 'narrator', text: 'Maya said. She stepped back outside, and the door closed behind her. Her footsteps crossed the pavement toward the park. In the park, a creek burbled beside the path. The afternoon was sunny, and Maya paused on a bench to listen to the water.' },
+    { voice: 'maya', text: 'Much better.', originalSpeech: 'Much better.' },
+    { voice: 'narrator', text: 'By the time she reached the cabin, darkness had settled over the trees. Crickets chirped in the grass, and a coyote called in the distance. Maya opened the cabin door. Inside, the refrigerator hummed steadily in the quiet kitchen. She closed the door and set her keys on the counter.' },
+  ]
+  const previous = splitNarrationForSoundEvents(segments)
+  const optimized = splitNarrationForSoundEvents(segments, { eventSounds: sounds })
+  assert.ok(previous.length > 18)
+  assert.ok(optimized.length <= 18, `expected at most 18 jobs, got ${optimized.length}`)
+  assert.ok(optimized.some(item => item.text === 'The restaurant door opened,'))
+  assert.ok(optimized.some(item => item.text === 'Maya opened the cabin door.'))
+  assert.ok(optimized.some(item => item.text.includes('She closed the door')))
+  assert.equal(optimized.filter(item => item.originalSpeech !== undefined).length, 2)
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'stepped back outside', offset: 0, position: 'after' as const }
+  const cueProtected = splitNarrationForSoundEvents([{ voice: 'narrator', text: 'She stepped back outside, and the door closed behind her.' }], { eventSounds: sounds, cues: [cue] })
+  assert.equal(cueProtected.length, 2)
+})
+
+test('sound splitting uses available budget only where cue boundaries are safe to merge', () => {
+  const sound = { version: 1 as const, id: 'door', name: 'door', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const narration = { voice: 'narrator', text: 'The sky was gray. She paused a moment. She opened the door. The room was empty. The air was cold.' }
+  const optimized = splitNarrationForSoundEvents([narration], { eventSounds: [sound], maxJobs: 3 })
+  assert.ok(optimized.length <= 3)
+  assert.ok(optimized.some(item => item.text === 'She opened the door.'))
+  assert.equal(optimized.map(item => item.text).join(' '), narration.text)
+  const protectedCue = { kind: 'ambience' as const, action: 'play' as const, anchor: 'The air was cold.', offset: 0, position: 'before' as const }
+  const protectedPlan = splitNarrationForSoundEvents([narration], { eventSounds: [sound], cues: [protectedCue], maxJobs: 1 })
+  assert.ok(protectedPlan.length > 1)
+  assert.ok(protectedPlan.some(item => item.text === 'The air was cold.'))
+})
+
+test('missing sound metadata does not split short phrases or ignore the request budget', () => {
+  const text = 'The calm, atmospheric piano continued. For a while neither of us spoke. The slow, peaceful music filled the silence.'
+  const plan = splitNarrationForSoundEvents([{ voice: 'narrator', text }], { eventSounds: [], maxJobs: 1 })
+  assert.deepEqual(plan.map(item => item.text), [text])
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'piano continued.', offset: text.indexOf('piano continued.'), position: 'after' as const }
+  const protectedPlan = splitNarrationForSoundEvents([{ voice: 'narrator', text }], { eventSounds: [], cues: [cue], maxJobs: 1 })
+  assert.ok(protectedPlan.length > 1)
+})
+
+test('scene ambience layers sounds, preserves duplicates and stops only the requested asset', () => {
+  const piano = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'piano', offset: 0, position: 'before' as const }
+  const rain = { ...piano, assetId: 'rain', anchor: 'rain', offset: 20 }
+  const wind = { ...piano, assetId: 'wind', anchor: 'wind', offset: 40 }
+  const repeat = { ...piano, anchor: 'piano continued', offset: 50 }
+  const stop = { kind: 'ambience' as const, action: 'stop' as const, assetId: 'rain', anchor: 'rain stopped', offset: 60, position: 'after' as const }
+  const scene = { kind: 'ambience' as const, action: 'scene' as const, anchor: 'the next morning', offset: 80, position: 'before' as const }
+  const mapped = [{ cue: piano, boundary: 0 }, { cue: rain, boundary: 3 }, { cue: wind, boundary: 5 }, { cue: repeat, boundary: 6 }, { cue: stop, boundary: 8 }, { cue: scene, boundary: 10 }]
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 5).map(item => item.assetId), ['piano', 'rain', 'wind'])
+  assert.equal(ambienceInstructionsAtBoundary(mapped, 6)[0].key, ambienceInstructionsAtBoundary(mapped, 0)[0].key)
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 8).map(item => item.assetId), ['piano', 'wind'])
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 10), [])
+  assert.equal(isClearSceneChangeAnchor('she looked outside'), false)
+  assert.equal(isClearSceneChangeAnchor('the next morning'), true)
+  const rate = 8000
+  const tracks = [
+    { channels: [new Float32Array([0.1])], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 4 / rate, loop: true },
+    { channels: [new Float32Array([0.2])], sampleRate: rate, gain: 1, startSeconds: 2 / rate, endSeconds: 4 / rate, loop: true },
+  ]
+  const rendered = renderPlaybackTimeline(tracks, 4 / rate, rate)[0]
+  assert.ok(Math.abs(rendered[0] - 0.1) < 0.00001)
+  assert.ok(Math.abs(rendered[2] - 0.3) < 0.00001)
+})
+
+test('scene sound parser rejects unscoped stops and unsupported scene-change anchors', () => {
+  const sound = { version: 1 as const, id: 'piano', name: 'piano', description: '', tags: [], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const message = 'Piano played. She looked outside. The piano stopped. The next morning she arrived at the station.'
+  const make = (action: string, anchor: string, assetId?: string) => ({ kind: 'ambience', action, anchor, position: 'before', ...(assetId ? { assetId } : {}) })
+  const cues = parseSoundScenePlan(JSON.stringify({ cues: [make('play', 'Piano played', 'piano'), make('stop', 'She looked outside'), make('scene', 'She looked outside'), make('stop', 'The piano stopped', 'piano'), make('scene', 'The next morning')] }), message, [sound])
+  assert.deepEqual(cues.map(cue => [cue.action, cue.assetId]), [['play', 'piano'], ['stop', 'piano'], ['scene', undefined]])
+  const dialogue = '“The next morning we should leave,” she said.'
+  assert.deepEqual(parseSoundScenePlan(JSON.stringify({ cues: [make('scene', 'The next morning')] }), dialogue, [sound]), [])
+})
+
+test('opening and full plans retain distinct ambience assets at the same anchor', () => {
+  const first = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'music and rain', offset: 0, position: 'before' as const }
+  const second = { ...first, assetId: 'rain' }
+  const merged = mergeOpeningSoundCues([first], [second], [{ start: 0, end: 14 }], 14, -1)
+  assert.deepEqual(merged.map(cue => cue.assetId), ['piano', 'rain'])
+})
+
+test('early ambience, opening, and full plans merge in either arrival order without duplicating sound', () => {
+  const piano = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'piano', offset: 0, position: 'before' as const }
+  const creek = { ...piano, assetId: 'cached-creek', anchor: 'creek', offset: 10 }
+  const pianoFull = { ...piano }
+  const creekFull = { ...creek }
+  const segments = [{ start: 0, end: 10 }, { start: 10, end: 20 }]
+  const earlyFirst = mergeOpeningSoundCues([piano], [creek], segments, 20, 0)
+  const merged = mergeOpeningSoundCues(earlyFirst, [pianoFull, creekFull], segments, 20, 0)
+  assert.deepEqual(merged.map(cue => cue.assetId), ['piano', 'cached-creek'])
+  const earlyAfterFull = mergeOpeningSoundCues([piano, creek], [pianoFull, creekFull], segments, 20, 1)
+  assert.deepEqual(earlyAfterFull.map(cue => cue.assetId), ['piano', 'cached-creek'])
+})
+
+test('sound budget does not merge footsteps narration with a distinct creek ambience', () => {
+  const metadata = [
+    { version: 1 as const, id: 'steps', name: 'Foot step', description: '', tags: ['footsteps'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() },
+    { version: 1 as const, id: 'creek', name: 'creek', description: '', tags: ['creek', 'brook', 'stream'], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() },
+  ]
+  const source = 'Her footsteps carried her toward the park. A creek burbled beside the path. She sat beside the water.'
+  const plan = splitNarrationForSoundEvents([{ voice: 'narrator', text: source }], { eventSounds: metadata, maxJobs: 1 })
+  assert.ok(plan.length > 1)
+  assert.ok(plan.some(item => item.text === 'A creek burbled beside the path.'))
+  assert.equal(plan.map(item => item.text).join(' '), source)
+})
+
+test('sound prefetch shortlist matches metadata without selecting the cue', () => {
+  const sound = { version: 1 as const, id: 'door', name: 'door close', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  assert.deepEqual(shortlistSoundAssets('The door opened.', [sound]).map(item => item.id), ['door'])
+  assert.deepEqual(shortlistSoundAssets('The bell rang.', [sound]), [])
+  const creek = { ...sound, id: 'creek', name: 'creek water', tags: ['stream'], kind: 'ambience' as const }
+  assert.deepEqual(shortlistSoundAssets('A creek flows.', [sound, creek]).map(item => item.id), ['creek'])
+  assert.deepEqual(shortlistSoundAssets('A creek flows.', [creek], 8, ['event']), [])
+})
+
+test('planner keeps small libraries intact and bounds large libraries with category exploration', () => {
+  const sounds = Array.from({ length: 50 }, (_, index) => ({ version: 1 as const, id: String(index), name: index === 45 ? 'creek stream' : `sound ${index}`, description: '', tags: [], kind: (index % 2 ? 'event' : 'ambience') as 'event' | 'ambience', mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }))
+  assert.deepEqual(shortlistSoundPlannerAssets('nothing', sounds.slice(0, 10)), sounds.slice(0, 10))
+  const result = shortlistSoundPlannerAssets('The creek flows.', sounds)
+  assert.equal(result.length, 32)
+  assert.equal(result[0].id, '45')
+  assert.ok(result.some(sound => sound.kind === 'event'))
+  assert.ok(result.some(sound => sound.kind === 'ambience'))
+  assert.equal(new Set(result.map(sound => sound.id)).size, result.length)
+})
+
+test('sound scene parser accepts up to sixteen distinct cues', () => {
+  const sound = { version: 1 as const, id: 'door', name: 'door', description: '', tags: [], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const phrases = Array.from({ length: 20 }, (_, index) => `Door number ${index} opened.`)
+  const message = phrases.join(' ')
+  const cues = phrases.map(anchor => ({ kind: 'event', action: 'play', assetId: 'door', anchor, position: 'after' }))
+  assert.equal(parseSoundScenePlan(JSON.stringify({ cues }), message, [sound]).length, 16)
+})
+
+test('late ambience starts at a later boundary but not after its stop', () => {
+  const start = { kind: 'ambience' as const, action: 'play' as const, assetId: 'creek', anchor: 'creek', offset: 0, position: 'before' as const }
+  const stop = { kind: 'ambience' as const, action: 'stop' as const, anchor: 'leaves', offset: 30, position: 'after' as const }
+  const mapped = [{ cue: start, boundary: 0 }, { cue: stop, boundary: 3 }]
+  assert.equal(ambienceInstructionAtBoundary(mapped, 0)?.assetId, 'creek')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 2)?.assetId, 'creek')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 3), null)
+  assert.equal(ambienceInstructionAtBoundary(mapped, 5), null)
+})
+
+test('late ambience can start throughout its active scene', () => {
+  assert.equal(ambienceStartIsRelevant(4, 4), true)
+  assert.equal(ambienceStartIsRelevant(4, 6), true)
+  assert.equal(ambienceStartIsRelevant(4, 100), true)
+  assert.equal(ambienceStartIsRelevant(4, 3), false)
+})
+
+test('late merged ambience stays layered unless stopped or superseded by a scene change', () => {
+  const piano = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'piano', offset: 0, position: 'before' as const }
+  const creek = { ...piano, assetId: 'creek', anchor: 'creek', offset: 10 }
+  const duplicate = { ...piano }
+  const stop = { ...creek, action: 'stop' as const, anchor: 'creek stopped', offset: 30 }
+  const scene = { kind: 'ambience' as const, action: 'scene' as const, anchor: 'the next morning', offset: 40, position: 'before' as const }
+  const segments = Array.from({ length: 5 }, (_, index) => ({ start: index * 10, end: index * 10 + 10 }))
+  const merged = mergeOpeningSoundCues([piano], [duplicate, creek, stop, scene], segments, 50, 2)
+  assert.equal(merged.filter(cue => cue.assetId === 'piano').length, 1)
+  assert.ok(merged.includes(creek))
+  assert.ok(merged.includes(stop))
+  assert.ok(merged.includes(scene))
+  const mapped = merged.map(cue => ({ cue, boundary: cue.offset / 10 }))
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 2).map(item => item.assetId), ['piano', 'creek'])
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 3).map(item => item.assetId), ['piano'])
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 4), [])
+})
+
+test('ambience start and stop at the same boundary cover the introducing clip only', () => {
+  const message = 'Crickets chirped in the grass. Maya opened the cabin door.'
+  const clips = ['Crickets chirped in the grass.', 'Maya opened the cabin door.']
+  const segments = alignSoundSourceSegments(message, clips)
+  const start = { kind: 'ambience' as const, action: 'play' as const, assetId: 'crickets', anchor: 'Crickets chirped', offset: message.indexOf('Crickets chirped'), position: 'after' as const }
+  const stop = { kind: 'ambience' as const, action: 'stop' as const, anchor: 'Maya opened', offset: message.indexOf('Maya opened'), position: 'before' as const }
+  const mapped = mapSoundCueBoundaries([start, stop], segments, message.length)
+  assert.deepEqual(mapped.map(item => item.boundary), [0, 1])
+  assert.equal(mapped[0].adjustment, 'ambience-start-before-source-clip')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 0)?.assetId, 'crickets')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 1), null)
+  assert.equal(ambienceInstructionAtBoundary(mapped, 2), null)
+  const ambiguous = mapSoundCueBoundaries([start, stop, { ...stop, anchor: 'cabin door', offset: message.indexOf('cabin door') }], segments, message.length)
+  assert.deepEqual(ambiguous.map(item => item.boundary), [0, 1, 1])
+  const sameClip = { ...stop, anchor: 'grass', offset: message.indexOf('grass') }
+  assert.deepEqual(mapSoundCueBoundaries([start, sameClip], segments, message.length).map(item => item.boundary), [0, 0])
+  assert.equal(ambienceInstructionAtBoundary(mapSoundCueBoundaries([start, sameClip], segments, message.length), 0), null)
+})
+
+test('ambience starts under its source clip but event and stop after positions remain unchanged', () => {
+  const message = 'Crickets chirped. Maya opened the door. The refrigerator hummed.'
+  const clips = ['Crickets chirped.', 'Maya opened the door.', 'The refrigerator hummed.']
+  const spans = alignSoundSourceSegments(message, clips)
+  const start = { kind: 'ambience' as const, action: 'play' as const, assetId: 'crickets', anchor: 'Crickets chirped.', offset: 0, position: 'after' as const }
+  const stop = { kind: 'ambience' as const, action: 'stop' as const, anchor: 'Maya opened the door.', offset: message.indexOf('Maya opened'), position: 'after' as const }
+  const event = { kind: 'event' as const, action: 'play' as const, assetId: 'door', anchor: 'Maya opened the door.', offset: message.indexOf('Maya opened'), position: 'after' as const }
+  const mapped = mapSoundCueBoundaries([start, stop, event], spans, message.length)
+  assert.deepEqual(mapped.map(item => item.boundary), [0, 2, 2])
+  assert.equal(mapped[0].adjustment, 'ambience-start-before-source-clip')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 0)?.assetId, 'crickets')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 1)?.assetId, 'crickets')
+  assert.equal(ambienceInstructionAtBoundary(mapped, 2), null)
+  assert.equal(ambienceInstructionAtBoundary(mapped, 3), null)
+  const before = { ...start, position: 'before' as const }
+  assert.equal(mapSoundCueBoundaries([before], spans, message.length)[0].adjustment, undefined)
+})
+
+test('local sound mix permits ambience under speech and events but prohibits event/voice overlap', () => {
+  const mono = (values: number[]) => [new Float32Array(values)]
+  const tracks = [
+    { kind: 'voice' as const, startFrame: 0, endFrame: 2, channels: mono([0.4, 0.4]), gain: 1 },
+    { kind: 'event' as const, startFrame: 2, endFrame: 4, channels: mono([0.6, 0.6]), gain: 1 },
+    { kind: 'ambience' as const, startFrame: 0, endFrame: 4, channels: mono([0.1]), gain: 1, loop: true },
+  ]
+  const mix = renderSoundMix(tracks, 4, 1)
+  assert.ok(Math.abs(mix.channels[0][0] - 0.5) < 0.001)
+  assert.ok(Math.abs(mix.channels[0][2] - 0.7) < 0.001)
+  assert.throws(() => renderSoundMix([...tracks, { ...tracks[1], startFrame: 1, endFrame: 3 }], 4), /overlaps voice/)
+  assert.throws(() => renderSoundMix(tracks, 50_000_000), /limits/)
+})
+
+test('sound normalization uses category targets and limits boost and peaks', () => {
+  const audio = [new Float32Array([0.1, -0.1])]
+  assert.ok(Math.abs(soundCategoryGain(audio, 'ambience') - 0.5) < 0.00001)
+  assert.ok(Math.abs(soundCategoryGain(audio, 'event') - 1.25) < 0.00001)
+  assert.equal(soundCategoryGain([new Float32Array([0, 0])], 'event'), 1)
+  assert.equal(soundCategoryGain([new Float32Array([0.001, -0.001])], 'event'), 4)
+  assert.equal(soundCategoryGain([new Float32Array([0.001, -0.001])], 'ambience'), 1)
+  assert.ok(soundCategoryGain([new Float32Array([1, 0, 0, 0])], 'event') <= 0.98)
+  assert.throws(() => soundCategoryGain([new Float32Array([NaN])], 'event'), /Invalid audio sample/)
+})
+
+test('sound volume settings default safely and clamp to the valid range', () => {
+  assert.equal(readSoundVolume(undefined, DEFAULT_AMBIENCE_VOLUME), 0.25)
+  assert.equal(readSoundVolume(null, DEFAULT_EVENT_VOLUME), 0.8)
+  assert.equal(readSoundVolume(2, DEFAULT_EVENT_VOLUME), 1)
+  assert.equal(readSoundVolume(-1, DEFAULT_AMBIENCE_VOLUME), 0)
+  assert.equal(readSoundVolume(NaN, DEFAULT_AMBIENCE_VOLUME), 0.25)
+})
+
+test('ambience mixes under consecutive clips with a continuous loop and fade', () => {
+  const ambience = { channels: [new Float32Array([0.1, 0.2, 0.3, 0.4])], sampleRate: 8000, gain: 1 }
+  const foreground = { channels: [new Float32Array([0.1, 0.1])], sampleRate: 8000, gain: 1 }
+  const first = mixAmbienceClip(foreground, ambience, 0, 0)
+  const second = mixAmbienceClip(foreground, ambience, first.elapsedSeconds, 0)
+  const combined = mixAmbienceClip({ ...foreground, channels: [new Float32Array([0.1, 0.1, 0.1, 0.1])] }, ambience, 0, 0)
+  assert.deepEqual([...first.channels[0], ...second.channels[0]], [...combined.channels[0]])
+  const faded = mixAmbienceClip(foreground, ambience, 0, 1)
+  assert.ok(Math.abs(faded.channels[0][0] - 0.1) < 0.00001)
+  assert.throws(() => mixAmbienceClip(foreground, { ...ambience, channels: [new Float32Array([NaN])] }, 0), /Invalid audio sample/)
+})
+
+test('captured playback timeline keeps ambience continuous through speech gaps', () => {
+  const rate = 8000
+  const ambient = new Float32Array([0.1, 0.2, 0.3, 0.4])
+  const voice = new Float32Array([0.5, 0.5])
+  const tracks = [
+    { channels: [ambient], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 8 / rate, loop: true },
+    { channels: [voice], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 2 / rate },
+    { channels: [voice], sampleRate: rate, gain: 1, startSeconds: 6 / rate, endSeconds: 8 / rate },
+  ]
+  const rendered = renderPlaybackTimeline(tracks, 8 / rate, rate)
+  const expected = [0.6, 0.7, 0.3, 0.4, 0.1, 0.2, 0.8, 0.9]
+  for (let i = 0; i < expected.length; i++) assert.ok(Math.abs(rendered[0][i] - expected[i]) < 0.00001)
+  assert.deepEqual(rendered[0], rendered[1])
+  assert.throws(() => renderPlaybackTimeline(tracks, 999999, rate), /exceeds/)
+})
+
+test('saved ambience fade matches live fade when the scene ends during fade-in', () => {
+  const rate = 8000
+  const track = { channels: [new Float32Array([1])], sampleRate: rate, gain: 1, startSeconds: 0, endSeconds: 0.375, loop: true, fadeInSeconds: 0.25, fadeOutSeconds: 0.25 }
+  const rendered = renderPlaybackTimeline([track], track.endSeconds, rate)[0]
+  assert.equal(ambienceFadeInLevel(0, 0.125, 0.25), 0.5)
+  assert.ok(Math.abs(rendered[1000] - 0.5) < 0.001)
+  assert.ok(Math.abs(rendered[2000] - 0.25) < 0.001)
+  assert.ok(rendered.at(-1)! < 0.001)
+})
+
+test('timeline channel snapshots survive source buffer detachment', () => {
+  const source = new Float32Array([0.1, 0.2, 0.3])
+  const captured = copyPlaybackChannels([source])
+  structuredClone(source.buffer, { transfer: [source.buffer] })
+  assert.equal(source.length, 0)
+  const mixed = renderPlaybackTimeline([{ channels: captured, sampleRate: 8000, gain: 1, startSeconds: 0, endSeconds: 3 / 8000 }], 3 / 8000, 8000)
+  assert.ok(Math.abs(mixed[0][1] - 0.2) < 0.00001)
+})
+
+test('timeline sampling tolerates floating-point error at a source start boundary', () => {
+  const rate = 48000
+  const start = 0.0004791666666666667
+  assert.equal(Math.ceil(start * rate), 23)
+  assert.ok(23 / rate - start < 0)
+  const source = new Float32Array([0.25, 0.5])
+  for (const loop of [false, true]) {
+    const rendered = renderPlaybackTimeline([{ channels: [source], sampleRate: rate, gain: 1, startSeconds: start, endSeconds: 25 / rate, loop }], 25 / rate, rate)
+    assert.equal(rendered[0][23], 0.25)
+    assert.ok(rendered[0].every(Number.isFinite))
+  }
+})
+
+test('ambience-mixed clips encode with the same sample order for saving', () => {
+  const ambience = { channels: [new Float32Array([0.1, 0.2, 0.3, 0.4])], sampleRate: 8000, gain: 1 }
+  const foreground = { channels: [new Float32Array([0.1, 0.1])], sampleRate: 8000, gain: 1 }
+  const first = mixAmbienceClip(foreground, ambience, 0, 0)
+  const second = mixAmbienceClip(foreground, ambience, first.elapsedSeconds, 0)
+  const wav = encodeConcatenatedWav([{ sampleRate: 8000, channels: first.channels }, { sampleRate: 8000, channels: second.channels }])
+  const view = new DataView(wav)
+  for (let i = 0; i < 4; i++) {
+    const sample = i < 2 ? first.channels[0][i] : second.channels[0][i - 2]
+    assert.ok(Math.abs(view.getInt16(44 + i * 4, true) / 32767 - sample) < 0.0001)
+  }
+})
+
+test('sound timeline injects events, blends ambience and skips unavailable assets', () => {
+  const clip = (length: number) => [new Float32Array(length).fill(0.1)]
+  const assets = new Map([
+    ['rain', { kind: 'ambience' as const, channels: clip(80) }],
+    ['door', { kind: 'event' as const, channels: clip(40) }],
+  ])
+  const timeline = buildSoundTimeline([{ channels: clip(100), gain: 1 }, { channels: clip(100), gain: 1 }], [
+    { boundary: 0, kind: 'ambience', action: 'play', assetId: 'rain' },
+    { boundary: 1, kind: 'event', action: 'play', assetId: 'door' },
+    { boundary: 1, kind: 'event', action: 'play', assetId: 'missing' },
+    { boundary: 2, kind: 'ambience', action: 'stop' },
+  ], assets, 8000, { ambience: 0.5, event: 1 })
+  assert.equal(timeline.totalFrames, 240)
+  assert.deepEqual(timeline.tracks.filter(track => track.kind === 'voice').map(track => [track.startFrame, track.endFrame]), [[0, 100], [140, 240]])
+  assert.deepEqual(timeline.tracks.filter(track => track.kind === 'event').map(track => [track.startFrame, track.endFrame]), [[100, 140]])
+  assert.deepEqual(timeline.tracks.filter(track => track.kind === 'ambience').map(track => [track.startFrame, track.endFrame]), [[0, 240]])
+  assert.equal(renderSoundMix(timeline.tracks, timeline.totalFrames, 1).channels[0].length, 240)
+})
+
+test('sound timeline resamples decoded clips and encodes one mixed WAV', () => {
+  const source = { channels: [new Float32Array([0, 0.5, 1, 0.5])], gain: 1, sampleRate: 8000 }
+  const resampled = resampleSoundClip(source, 16000)
+  assert.equal(resampled.channels[0].length, 8)
+  assert.equal(resampled.channels[0][1], 0.25)
+  const timeline = buildSoundTimeline([resampled], [], new Map(), 16000, { event: 1, ambience: 1 })
+  const result = encodeSoundTimelineWav(timeline, 16000)
+  const view = new DataView(result)
+  assert.equal(view.getUint32(24, true), 16000)
+  assert.equal(view.getUint16(22, true), 2)
+  assert.equal(view.getUint32(40, true), 8 * 2 * 2)
+  assert.equal(view.getInt16(44 + 2 * 2, true), 8191)
+  assert.throws(() => resampleSoundClip({ ...source, sampleRate: 0 }, 16000), /Invalid sampled sound/)
+})
+
+test('sound preparation never waits for a late asset or replays an elapsed boundary', async () => {
+  let resolve!: (asset: { kind: 'event'; channels: Float32Array[] }) => void
+  let calls = 0
+  const cue = { kind: 'event' as const, action: 'play' as const, assetId: 'door', anchor: 'door', position: 'after' as const, offset: 0 }
+  const preparation = new SoundCuePreparation([{ cue, boundary: 1 }, { cue, boundary: 2 }], () => {
+    calls++
+    return new Promise(done => { resolve = done })
+  })
+  preparation.start(); preparation.start()
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  assert.deepEqual(preparation.take(1), [])
+  resolve({ kind: 'event', channels: [new Float32Array([0.1])] })
+  await new Promise<void>(resolveTurn => setTimeout(resolveTurn, 0))
+  assert.deepEqual(preparation.take(1), [])
+  assert.equal(preparation.take(2).length, 1)
+  assert.deepEqual(preparation.take(2), [])
+  preparation.cancel()
+  assert.deepEqual(preparation.take(3), [])
+})
 import {
   adaptiveGenerationConcurrency,
   addScannedFirstNameAliases,
@@ -25,6 +1036,7 @@ import {
   applyCustomTtsEmotionCues,
   applyCustomTtsEmotionCuesWithModulation,
   applyLeadingTtsCues,
+  expandSpokenTitles,
   applyTtsSpeakerContinuity,
   applyTtsTagSelections,
   assessSpeakerDiscourseEscalation,
@@ -171,6 +1183,7 @@ import {
   withRelationshipAliases,
   speakerAliasIdLookup,
   speakerIdMatchingCardTitle,
+  singleCharacterCardPrior,
   speakerReviewQuoteIndexes,
   speakersForMessageRole,
   shouldPersistMessageAudio,
@@ -1415,6 +2428,18 @@ test('leaves ordinary synthesis jobs unchanged', () => {
   )
 })
 
+test('keeps titles with names across synthesis splitting and Fish cue rendering', () => {
+  const text = `${'word '.repeat(15)}Dr. Malcolm arrived. Mr. Adam followed.`
+  const chunks = splitLargeVoicePlanSegments([{ text, voice: 'narrator' }], 80)
+  assert.ok(chunks.length > 1)
+  assert.ok(chunks.every(chunk => !/\b(?:Dr|Mr)\.$/u.test(chunk.text)))
+  assert.equal(chunks.map(chunk => chunk.text).join(' '), text)
+  assert.equal(applyLeadingTtsCues('Hello Dr. Malcolm. Welcome Mr. Adam.', ['calm'], [], 'fish'), '[calm] Hello Dr. Malcolm. [calm] Welcome Mr. Adam.')
+  assert.equal(expandSpokenTitles('Dr. Malcolm met Mr. Adam. The story ends.'), 'Doctor Malcolm met Mister Adam. The story ends.')
+  assert.equal(expandSpokenTitles('Dr. arrived. An ordinary sentence.'), 'Dr. arrived. An ordinary sentence.')
+  assert.equal(expandSpokenTitles('[Dr. Adam] Dr. Adam'), '[Dr. Adam] Doctor Adam')
+})
+
 test('builds emotion, sound, and pause questions per speech', () => {
   const content = ['Narration.', '', '"Wait. You heard that too?"'].join('\n')
   const plan = buildSpeakerDecisionPlan(content, [{ id: 'alice', name: 'Alice' }], false)
@@ -2056,6 +3081,18 @@ test('parses comma-separated tracker tag names and removes their contents before
       { text: 'Narration remains.', speakerId: null },
     ],
   )
+})
+
+test('a namespace prefix skips each matching state tag and its content', () => {
+  const text = 'Before <state:story_notes>hidden "speech"</state:story_notes> middle <STATE:inv id="x">items <state:other>nested</state:other></STATE:inv> after <state:flag/> end <stateful:inv>keep</stateful:inv>.'
+  assert.deepEqual(parseSkippedTrackerTags('state:, tracker'), ['state:', 'tracker'])
+  assert.equal(stripSkippedTrackerBlocks(text, 'state:'), 'Before   middle   after   end <stateful:inv>keep</stateful:inv>.')
+  assert.equal(stripSkippedTrackerBlocks('A &lt;state:inv&gt;secret&lt;/state:inv&gt; B', 'STATE:'), 'A   B')
+  assert.equal(stripSkippedTrackerBlocks('A <state:inv>unfinished B', 'state:'), 'A <state:inv>unfinished B')
+  assert.equal(stripSkippedTrackerBlocks('A <state:inv>body</state:other> B', 'state:'), 'A <state:inv>body</state:other> B')
+  assert.deepEqual(parseRosterVoiceSegments('Narration. <state:story_notes>"Do not speak."</state:story_notes> "Keep this."', 'alice', [{ id: 'alice', name: 'Alice' }], 'state:'), [
+    { text: 'Narration.', speakerId: null }, { text: 'Keep this.', speakerId: 'alice' },
+  ])
 })
 
 test('skips whitespace-delimited text containing configured literal prefixes', () => {
@@ -2894,6 +3931,22 @@ test('rejects an established ghost whose stored voice is incompatible with the e
     identity_g0: confidentDecision('ghost_0'),
   }, [unknown], [], 'current', '', ['previous'], () => 0.99)
   assert.deepEqual(accepted.map(match => match.voiceId), ['unknown-voice'])
+})
+
+test('checks an existing ghost against full voice metadata even when its voice is reserved from new choices', () => {
+  const groups = collectUncastVoiceGroups([{ text: 'Sit down.', speakerId: UNCAST_SPEAKER_ID }])
+  const all = readFavoriteVoices([{ id: 'male-voice', category: 'male' }, { id: 'female-voice', category: 'female' }])
+  const available = all.filter(voice => voice.id !== 'male-voice')
+  const ghost = { id: 'garrick', speakerId: UNCAST_SPEAKER_ID, voiceId: 'male-voice', context: '', occurrenceKeys: [], lastSeenMessageId: 'previous' }
+  const answers = { gender_g0: confidentDecision('female'), identity_g0: confidentDecision('ghost_0'), voice_g0: confidentDecision('voice_0') }
+  const result = resolveUncastVoiceDecisions(groups, available, answers, [ghost], [], 'current', '', ['previous'], () => 0, [], all)
+  assert.equal(result[0]?.ghostId, 'garrick')
+  assert.equal(result[0]?.voiceId, 'female-voice')
+  assert.equal(result[0]?.replaceVoiceId, 'male-voice')
+  const unknown = readFavoriteVoices([{ id: 'male-voice', category: 'unspecified' }, { id: 'female-voice', category: 'female' }])
+  const unchanged = resolveUncastVoiceDecisions(groups, available, answers, [ghost], [], 'current', '', ['previous'], () => 0, [], unknown)
+  assert.equal(unchanged[0]?.voiceId, 'male-voice')
+  assert.equal(unchanged[0]?.replaceVoiceId, undefined)
 })
 
 test('keeps ghost voices for the configured count of assistant messages and never links weak identities', () => {
@@ -4951,6 +6004,27 @@ test('autoplay delay defaults to zero and clamps invalid and excessive values', 
   assert.equal(readAutoplayDelaySeconds(5000), 3600)
 })
 
+test('debug report download includes the full log and cleans up the temporary URL', async () => {
+  let blob: Blob | undefined
+  let revoked = ''
+  let clicked = false
+  let removed = false
+  let cleanup: (() => void) | undefined
+  const link = { href: '', download: '', hidden: false, click: () => { clicked = true }, remove: () => { removed = true } }
+  const doc = { createElement: () => link, body: { appendChild: () => undefined } } as unknown as Document
+  const urls = { createObjectURL: (value: Blob | MediaSource) => { blob = value as Blob; return 'blob:report' }, revokeObjectURL: (value: string) => { revoked = value } }
+  assert.equal(downloadDebugReport('  ', doc, urls), false)
+  const report = `First line\n${'x'.repeat(100_000)}\nLast line`
+  assert.equal(downloadDebugReport(report, doc, urls, callback => { cleanup = callback }), true)
+  assert.equal(await blob!.text(), report)
+  assert.equal(link.download, 'chat-voice-debug-report.txt')
+  assert.equal(clicked, true)
+  assert.equal(removed, true)
+  assert.equal(revoked, '')
+  cleanup!()
+  assert.equal(revoked, 'blob:report')
+})
+
 test('autoplay deadline waits and can be cancelled without blocking the queue', async () => {
   const alreadyAborted = new AbortController()
   alreadyAborted.abort()
@@ -4961,6 +6035,26 @@ test('autoplay deadline waits and can be cancelled without blocking the queue', 
   pending.abort()
   assert.equal(await waiting, false)
   assert.equal(await waitForAutoplayDeadline(Date.now() + 5, new AbortController().signal), true)
+})
+
+test('autoplay waits for the generated message without imposing a fixed delay', async () => {
+  let attempts = 0
+  const signal = new AbortController().signal
+  const result = await waitForAutoplayMessage(async () => {
+    attempts++
+    if (attempts === 1) throw new Error('The message is no longer available.')
+    return attempts === 2 ? '' : 'Ready'
+  }, value => !!value, signal, 3, 1)
+  assert.equal(result, 'Ready')
+  assert.equal(attempts, 3)
+  attempts = 0
+  assert.equal(await waitForAutoplayMessage(async () => { attempts++; return 'Ready' }, Boolean, signal), 'Ready')
+  assert.equal(attempts, 1)
+  const controller = new AbortController()
+  const pending = waitForAutoplayMessage(async () => '', Boolean, controller.signal, 10, 10000)
+  controller.abort()
+  assert.equal(await pending, null)
+  await assert.rejects(waitForAutoplayMessage(async () => '', Boolean, signal, 1, 1), /not ready/)
 })
 
 test('new rerolls supersede the same message without cancelling other messages', async () => {
@@ -5280,6 +6374,31 @@ test('cast candidates require independent scene or lookback evidence, not their 
   const groundedGhosts = independentlyGroundedSpeakerIds(plan, ghostContext)
   assert.ok(groundedGhosts.has('ghost:active'))
   assert.equal(groundedGhosts.has('ghost:stale'), false)
+})
+
+test('a single named card stays grounded when the cast includes a separate NPC', () => {
+  const card = { id: 'card:monica', name: 'Monica' }
+  const speakers = [{ id: card.id, name: 'Monica' }, { id: 'npc:mrs. kwan', name: 'Mrs. Kwan' }, { id: USER_SPEAKER_ID, name: 'Ken' }]
+  const prior = singleCharacterCardPrior(card, 1, speakers, new Set(), false)
+  assert.equal(prior, card.id)
+  const text = 'She closes her hand around his neck. "You had one job," she said. "Ten minutes."'
+  const plan = buildSpeakerDecisionPlan(text, speakers, false)
+  const context = { previousMessages: [{ id: 'prior', role: 'user' as const, text: 'I kiss her forehead. "I always want you."' }], ghosts: [] }
+  const answers: Record<string, SpeakerDecisionChoice> = { speech_s0: confidentDecision('known_0'), speech_s1: confidentDecision('known_0') }
+  suppressUngroundedSpeakerChoices(plan, answers, context, prior)
+  assert.equal(answers.speech_s0.choice, 'known_0')
+  assert.equal(answers.speech_s1.choice, 'known_0')
+  const segments = resolveSpeakerDecisionSegments(text, plan, answers, speakers, { isUserMessage: false, cardSpeakerId: prior, historicalSpeakerId: null, evidenceOnly: true })
+  assert.deepEqual(segments.filter(segment => segment.speakerId !== null).map(segment => segment.speakerId), [card.id, card.id])
+  assert.equal(singleCharacterCardPrior(card, 2, speakers, new Set(), false), null)
+  assert.equal(singleCharacterCardPrior(card, 1, speakers, new Set([card.id]), false), null)
+  assert.equal(singleCharacterCardPrior(card, 1, speakers, new Set(), true), null)
+  assert.equal(singleCharacterCardPrior({ ...card, name: 'Free Use World / Monica' }, 1, speakers, new Set(), false), null)
+  assert.equal(singleCharacterCardPrior({ ...card, name: 'Monica and Mrs. Kwan' }, 1, speakers, new Set(), false), null)
+  assert.equal(singleCharacterCardPrior({ ...card, name: 'Mrs. Kwan' }, 1, speakers, new Set(), false), null)
+  const npcAnswers: Record<string, SpeakerDecisionChoice> = { speech_s0: confidentDecision('known_1') }
+  suppressUngroundedSpeakerChoices(plan, npcAnswers, context, prior)
+  assert.equal(npcAnswers.speech_s0.choice, 'no_clear_identity')
 })
 
 test('verified self-introduction reconciles earlier uncertain identities without crossing scene changes or explicit speakers', () => {
@@ -5654,6 +6773,14 @@ test('replaces a saved swipe record and expires the oldest recordings', () => {
   })
   assert.deepEqual(history.map(record => record.audioId), ['two', 'new-one'])
   assert.deepEqual(expiredSavedAudioRecords(history, 1).map(record => record.audioId), ['two'])
+})
+
+test('recording credits survive history reads and stay with their swipe', () => {
+  const credit = { title: 'Market', creator: 'artist', soundId: 42, license: 'https://creativecommons.org/licenses/by/4.0/' }
+  const original = readSavedAudioHistory([{ chatId: 'chat', messageId: 'one', audioId: 'one', swipeId: 0, savedAt: 1, soundCredits: [credit] }, { chatId: 'chat', messageId: 'one', audioId: 'two', swipeId: 1, savedAt: 2, soundCredits: [credit] }])
+  assert.deepEqual(original[0].soundCredits, [credit])
+  const updated = upsertSavedAudioRecord(original, { chatId: 'chat', messageId: 'one', audioId: 'three', swipeId: 0, savedAt: 3 })
+  assert.deepEqual(readSavedAudioHistory(updated).map(record => record.soundCredits), [[credit], undefined])
 })
 
 test('detects recent assistant speakers and ignores user messages', () => {
