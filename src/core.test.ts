@@ -17,6 +17,7 @@ import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
+import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -33,6 +34,37 @@ test('late vocal placements update only unsplit, undispatched speech with unchan
   assert.equal(plan[1].text, '[soft] Please stay.')
   assert.equal(applyLateTagPlacement([...plan, { ...plan[1] }], 'second', '[sad] Please stay.', dispatched), 'missing-or-split')
   assert.equal(applyLateTagPlacement([{ ...plan[1], text: '<whisper>Please stay.</whisper>' }], 'second', '[sad] Please stay.', new Set()), 'authored-scope')
+})
+
+test('placement queue includes pending opening request in its concurrency limit', async () => {
+  let releaseOpening!: () => void
+  const opening = new Promise<void>(resolve => { releaseOpening = resolve })
+  const releases: Array<() => void> = []
+  const started: number[] = []
+  let active = 1
+  let maximum = 1
+  const done = runTagPlacementQueue([0, 1, 2], opening.then(() => { active-- }), async item => {
+    started.push(item)
+    active++
+    maximum = Math.max(maximum, active)
+    await new Promise<void>(resolve => releases.push(resolve))
+    active--
+  }, () => false)
+  assert.deepEqual(started, [0])
+  releaseOpening()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(started, [0, 1])
+  releases[0]()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(started, [0, 1, 2])
+  releases[1]()
+  releases[2]()
+  await done
+  assert.equal(maximum, 2)
+})
+
+test('vocal cue diagnostics omit dialogue and preserve scoped cues', () => {
+  assert.deepEqual(vocalCueDiagnostics('[calm] Hello <whisper>secret words</whisper>.'), ['[calm]', '<whisper>', '</whisper>'])
 })
 
 class FakeSoundStorage implements SoundUserStorage {

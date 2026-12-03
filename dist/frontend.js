@@ -2918,6 +2918,22 @@ function applyLateTagPlacement(plan, id, text, dispatched) {
   return "applied";
 }
 
+// src/tag-placement-queue.ts
+async function runTagPlacementQueue(items, opening, run, stopped) {
+  let next = 0;
+  const worker = async () => {
+    while (!stopped()) {
+      const index = next++;
+      if (index >= items.length) return;
+      await run(items[index], index);
+    }
+  };
+  await Promise.all([worker(), opening.catch(() => void 0).then(worker)]);
+}
+function vocalCueDiagnostics(text) {
+  return text.match(/\[[^\]\r\n]{1,255}\]|<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/giu) ?? [];
+}
+
 // src/explicit-speaker-tags.ts
 var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
@@ -8114,7 +8130,7 @@ function setup(ctx) {
             if (synthesisPlanFrozen) {
               const outcome = playback.controller.signal.aborted || soundWorkClosed ? "playback-stopped" : applyLateTagPlacement(plan, placement.id, normalizeSpeechBoundaryDashes(placement.text), dispatchedTagIndexes);
               appendSpeakerDebugLog(
-                `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; ` + (outcome === "applied" ? "applied to the undispatched speech and cached." : `not applied (${outcome}); cached for the next playback.`)
+                `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; ` + (outcome === "applied" ? `applied to undispatched synthesis [${plan.findIndex((entry) => entry.tagId === placement.id) + 1}] and cached; vocal-cues=${JSON.stringify(vocalCueDiagnostics(placement.text))}.` : `not applied (${outcome}); cached for the next playback.`)
               );
               continue;
             }
@@ -8206,40 +8222,31 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                 "TTS tag placement chunk 1 is still pending after 8s; starting playback with deterministic Jev placement for unresolved segments."
               );
             }
-            void (async () => {
-              let chunkNumber = 2;
-              for (const chunk of chunks.slice(1)) {
-                if (playback.controller.signal.aborted) {
-                  appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} skipped because playback stopped.`
-                  );
-                  return;
-                }
-                appendSpeakerDebugLog(
-                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`
+            void runTagPlacementQueue(chunks.slice(1), firstPlacement, async (chunk, index) => {
+              const chunkNumber = index + 2;
+              appendSpeakerDebugLog(
+                `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`
+              );
+              const chunkStarted = Date.now();
+              try {
+                const placements = await requestTagPlacements(
+                  preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+                  placementStyle,
+                  preferences.tagLlmConnectionId,
+                  preferences.tagLlmModel,
+                  chunk
                 );
-                const chunkStarted = Date.now();
-                try {
-                  const placements = await requestTagPlacements(
-                    preparePlaybackContent(message.content, preferences.skippedTrackerTags),
-                    placementStyle,
-                    preferences.tagLlmConnectionId,
-                    preferences.tagLlmModel,
-                    chunk
-                  );
-                  appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with ${placements.length}/${chunk.length} placements in ${Date.now() - chunkStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`
-                  );
-                  applyTagPlacements(placements, "llm");
-                } catch (error) {
-                  appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} failed; deterministic Jev placement remains: ${error instanceof Error ? error.message : String(error)}`
-                  );
-                  console.warn("[Chat Voice] Vocal tag placement chunk failed.", error);
-                }
-                chunkNumber += 1;
+                appendSpeakerDebugLog(
+                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with ${placements.length}/${chunk.length} placements in ${Date.now() - chunkStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`
+                );
+                applyTagPlacements(placements, "llm");
+              } catch (error) {
+                appendSpeakerDebugLog(
+                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} failed; deterministic Jev placement remains: ${error instanceof Error ? error.message : String(error)}`
+                );
+                console.warn("[Chat Voice] Vocal tag placement chunk failed.", error);
               }
-            })();
+            }, () => playback.controller.signal.aborted || soundWorkClosed);
           }
         }
         if (uncastGroups.length) setStatus("Matching uncast characters to favorite voices\u2026");
@@ -8327,7 +8334,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               const text = plan[index].text;
               const voice = plan[index].voice;
               appendSpeakerDebugLog(
-                `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || "<connection default>")}, textHash=${hashMessageContent(text)}, chars=${text.length}.`
+                `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || "<connection default>")}, textHash=${hashMessageContent(text)}, chars=${text.length}, vocal-cues=${JSON.stringify(vocalCueDiagnostics(text))}.`
               );
               return synthesizeVoiceSegment(
                 connectionId,

@@ -7,6 +7,7 @@ import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
+import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -5005,7 +5006,7 @@ export function setup(ctx: SpindleFrontendContext) {
             appendSpeakerDebugLog(
               `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; `
                 + (outcome === 'applied'
-                  ? 'applied to the undispatched speech and cached.'
+                  ? `applied to undispatched synthesis [${plan.findIndex(entry => entry.tagId === placement.id) + 1}] and cached; vocal-cues=${JSON.stringify(vocalCueDiagnostics(placement.text))}.`
                   : `not applied (${outcome}); cached for the next playback.`),
             )
             continue
@@ -5164,15 +5165,8 @@ export function setup(ctx: SpindleFrontendContext) {
                 + 'starting playback with deterministic Jev placement for unresolved segments.',
             )
           }
-          void (async () => {
-            let chunkNumber = 2
-            for (const chunk of chunks.slice(1)) {
-              if (playback.controller.signal.aborted) {
-                appendSpeakerDebugLog(
-                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} skipped because playback stopped.`,
-                )
-                return
-              }
+          void runTagPlacementQueue(chunks.slice(1), firstPlacement, async (chunk, index) => {
+              const chunkNumber = index + 2
               appendSpeakerDebugLog(
                 `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`,
               )
@@ -5198,9 +5192,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 )
                 console.warn('[Chat Voice] Vocal tag placement chunk failed.', error)
               }
-              chunkNumber += 1
-            }
-          })()
+          }, () => playback.controller.signal.aborted || soundWorkClosed)
         }
       }
       if (uncastGroups.length) setStatus('Matching uncast characters to favorite voices…')
@@ -5303,7 +5295,8 @@ export function setup(ctx: SpindleFrontendContext) {
             const voice = plan[index].voice
             appendSpeakerDebugLog(
               `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || '<connection default>')}, `
-                + `textHash=${hashMessageContent(text)}, chars=${text.length}.`,
+                + `textHash=${hashMessageContent(text)}, chars=${text.length}, `
+                + `vocal-cues=${JSON.stringify(vocalCueDiagnostics(text))}.`,
             )
             return synthesizeVoiceSegment(
               connectionId,
