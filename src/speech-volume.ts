@@ -1,5 +1,5 @@
 export function readSpeechVolume(value: unknown, fallback = 1): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : fallback
 }
 
 export function readSpeechVolumes(value: unknown): Record<string, number> {

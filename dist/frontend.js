@@ -3032,7 +3032,7 @@ function speechSpeedKey(chatId, speakerId) {
 
 // src/speech-volume.ts
 function readSpeechVolume(value, fallback = 1) {
-  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : fallback;
 }
 function readSpeechVolumes(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -3288,7 +3288,7 @@ var MAX_MIX_BYTES = 128 * 1024 * 1024;
 var DEFAULT_EVENT_VOLUME = 0.8;
 var DEFAULT_AMBIENCE_VOLUME = 0.25;
 function readSoundVolume(value, fallback) {
-  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : fallback;
 }
 var SoundLevelAccumulator = class {
   sum = 0;
@@ -5024,24 +5024,6 @@ function setup(ctx) {
   const missingSoundsHint = document.createElement("div");
   missingSoundsHint.className = "chat-voice-hint";
   missingSoundsHint.textContent = "When sound effects are enabled, the scene planner may suggest search terms for sounds missing from favorites. Suggestions appear in Library \u2192 Freesound; Freesound is contacted only when you search.";
-  function makeSoundVolume(label, initial) {
-    const container = document.createElement("label");
-    container.className = "chat-voice-advanced";
-    const value = document.createElement("span");
-    value.textContent = `${label}: ${Math.round(initial * 100)}%`;
-    const input = document.createElement("input");
-    input.type = "range";
-    input.min = "0";
-    input.max = "100";
-    input.step = "1";
-    input.value = String(Math.round(initial * 100));
-    input.setAttribute("aria-label", label);
-    container.append(value, input);
-    return { container, input, value };
-  }
-  const eventSoundVolumeControl = makeSoundVolume("Event volume", DEFAULT_EVENT_VOLUME);
-  const ambienceSoundVolumeControl = makeSoundVolume("Ambience volume", DEFAULT_AMBIENCE_VOLUME);
-  const globalSpeechVolumeControl = makeSoundVolume("Global speech volume", 1);
   function makeSpeechSpeedControl(label) {
     const container = document.createElement("label");
     container.className = "chat-voice-advanced";
@@ -5057,10 +5039,20 @@ function setup(ctx) {
     container.append(value, input);
     return { container, input, value };
   }
+  function makeSpeechVolumeControl(label) {
+    const control = makeSpeechSpeedControl(label);
+    control.input.min = "-100";
+    control.input.max = "100";
+    control.input.step = "5";
+    return control;
+  }
+  const globalSpeechVolumeControl = makeSpeechVolumeControl("Global speech volume");
+  const eventSoundVolumeControl = makeSpeechVolumeControl("Event volume");
+  const ambienceSoundVolumeControl = makeSpeechVolumeControl("Ambience volume");
   const globalSpeechSpeedControl = makeSpeechSpeedControl("Global speech speed");
   const volumeHint = document.createElement("div");
   volumeHint.className = "chat-voice-hint";
-  volumeHint.textContent = "Global speech volume combines with each voice\u2019s volume. Changes apply to previews and newly generated audio; saved recordings are unchanged until regenerated.";
+  volumeHint.textContent = "Global and individual voice adjustments combine. Above 0% amplifies speech and may cause distortion. Changes affect previews and newly generated audio; saved recordings are unchanged until regenerated.";
   const speedHint = document.createElement("div");
   speedHint.className = "chat-voice-hint";
   speedHint.textContent = "Speech speed combines the global adjustment with each voice\u2019s adjustment. Changes apply to previews and newly generated audio; saved recordings are unchanged.";
@@ -5569,6 +5561,7 @@ function setup(ctx) {
   let communityAutoSeeded = false;
   let previewController = null;
   let previewAudio = null;
+  let voicePreviewContext = null;
   let previewUrl = null;
   const favoritePickers = /* @__PURE__ */ new Set();
   const favoritePickerViews = /* @__PURE__ */ new WeakMap();
@@ -5788,8 +5781,9 @@ function setup(ctx) {
     }).catch((error) => setStatus(error instanceof Error ? error.message : "Could not save speech speed.", "error"));
   });
   function updateSoundVolumeControl(control, label, volume) {
-    control.input.value = String(Math.round(volume * 100));
-    control.value.textContent = `${label}: ${Math.round(volume * 100)}%`;
+    const offset = Math.round((volume - 1) * 100);
+    control.input.value = String(offset);
+    control.value.textContent = `${label}: ${offset > 0 ? "+" : ""}${offset}%`;
   }
   function individualSpeechVolume(chatId, id) {
     return speechVolumes[speechSpeedKey(chatId, id)] ?? (id === "@narrator" ? narratorVolume : characterVolume);
@@ -5801,7 +5795,7 @@ function setup(ctx) {
     }
   }
   function makeIndividualVolumeControl(id, label, role = false) {
-    const control = makeSoundVolume("Voice volume", 1);
+    const control = makeSpeechVolumeControl("Voice volume");
     control.input.setAttribute("aria-label", `${label} volume`);
     const chatId = activeChat?.id ?? "";
     const getChatId = () => role ? activeChat?.id ?? "" : chatId;
@@ -5809,7 +5803,7 @@ function setup(ctx) {
     updateSoundVolumeControl(control, "Voice volume", individualSpeechVolume(getChatId(), id));
     if (role) roleVolumeControls.set(id, control);
     control.input.addEventListener("input", () => {
-      const value = readSpeechVolume(control.input.valueAsNumber / 100);
+      const value = readSpeechVolume(1 + control.input.valueAsNumber / 100);
       speechVolumes[speechSpeedKey(getChatId(), id)] = value;
       volumeSettingsDirty = true;
       volumeSettingsRevision++;
@@ -5826,7 +5820,7 @@ function setup(ctx) {
     return control.container;
   }
   globalSpeechVolumeControl.input.addEventListener("input", () => {
-    globalSpeechVolume = readSpeechVolume(globalSpeechVolumeControl.input.valueAsNumber / 100);
+    globalSpeechVolume = readSpeechVolume(1 + globalSpeechVolumeControl.input.valueAsNumber / 100);
     volumeSettingsDirty = true;
     volumeSettingsRevision++;
     updateSoundVolumeControl(globalSpeechVolumeControl, "Global speech volume", globalSpeechVolume);
@@ -5843,7 +5837,7 @@ function setup(ctx) {
     [ambienceSoundVolumeControl, "ambience", "Ambience volume"]
   ]) {
     control.input.addEventListener("input", () => {
-      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === "event" ? DEFAULT_EVENT_VOLUME : kind === "ambience" ? DEFAULT_AMBIENCE_VOLUME : 1);
+      const volume = readSoundVolume(1 + control.input.valueAsNumber / 100, kind === "event" ? DEFAULT_EVENT_VOLUME : DEFAULT_AMBIENCE_VOLUME);
       if (kind === "event") eventSoundVolume = volume;
       else if (kind === "ambience") ambienceSoundVolume = volume;
       updateSoundVolumeControl(control, label, volume);
@@ -6457,7 +6451,7 @@ function setup(ctx) {
             const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index));
             const source = context2.createBufferSource();
             const gain = context2.createGain();
-            gain.gain.value = soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === "ambience" ? ambienceSoundVolume : eventSoundVolume);
+            gain.gain.value = Math.min(4, soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === "ambience" ? ambienceSoundVolume : eventSoundVolume));
             source.buffer = decoded;
             source.connect(gain);
             gain.connect(context2.destination);
@@ -8000,7 +7994,7 @@ function setup(ctx) {
               soundAssetKinds.set(id, "ambience");
               soundAssetNames.set(id, favorite.name);
               partialAmbience.add(id);
-              eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels2, "ambience") * preferences.ambienceSoundVolume });
+              eventAssets.set(id, { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: buffer, normalizationGain: Math.min(4, soundCategoryGain(channels2, "ambience") * preferences.ambienceSoundVolume) });
               onSoundAssetReady(id);
             }, (channels2, startFrame, sampleRate) => {
               if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels2, startFrame, sampleRate)) {
@@ -8026,7 +8020,7 @@ function setup(ctx) {
             const provenance = asset.favorite.provenance;
             if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? "https://creativecommons.org/publicdomain/zero/1.0/" : provenance.license });
             const categoryVolume = asset.favorite.kind === "ambience" ? preferences.ambienceSoundVolume : preferences.eventSoundVolume;
-            const complete = { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume };
+            const complete = { data: new ArrayBuffer(0), mime: "audio/wav", decodedBuffer: cropped, normalizationGain: Math.min(4, (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume) };
             eventAssets.set(id, complete);
             partialAmbience.delete(id);
             progressiveBacklog.take(id);
@@ -8807,7 +8801,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             if (synthesisController.signal.aborted) return { ok: false, error: new DOMException("Playback stopped.", "AbortError") };
             const decodedBuffer = result.segment.decodedBuffer;
             const voiceKey = plan[index].voice.trim().toLowerCase() || "__connection-default__";
-            const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles) * (plan[index].volume ?? 1);
+            const normalizationGain = Math.min(4, normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles) * (plan[index].volume ?? 1));
             return {
               ok: true,
               segment: { ...result.segment, decodedBuffer, normalizationGain }
@@ -9434,6 +9428,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       previewAudio.load();
       previewAudio = null;
     }
+    if (voicePreviewContext) void voicePreviewContext.close().catch(() => void 0);
+    voicePreviewContext = null;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = null;
   }
@@ -9472,7 +9468,15 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       if (controller.signal.aborted || previewController !== controller) return;
       previewUrl = URL.createObjectURL(new Blob([segment.data], { type: segment.mime }));
       const audio = new Audio(previewUrl);
-      audio.volume = combinedSpeechVolume(globalSpeechVolume, speakerId && activeChat ? individualSpeechVolume(activeChat.id, speakerId) : 1);
+      const contextClass = window.AudioContext ?? window.webkitAudioContext;
+      if (!contextClass) throw new Error("Web Audio is unavailable in this browser.");
+      const context2 = new contextClass();
+      voicePreviewContext = context2;
+      const source = context2.createMediaElementSource(audio);
+      const gain = context2.createGain();
+      gain.gain.value = combinedSpeechVolume(globalSpeechVolume, speakerId && activeChat ? individualSpeechVolume(activeChat.id, speakerId) : 1);
+      source.connect(gain);
+      gain.connect(context2.destination);
       previewAudio = audio;
       audio.onended = () => {
         if (previewAudio === audio) {
@@ -9480,6 +9484,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           setStatus("Voice preview finished.", "saved");
         }
       };
+      await context2.resume();
+      if (controller.signal.aborted || previewController !== controller) return;
       await audio.play();
       if (previewController === controller) setStatus(`Playing preview for ${voiceLabel}.`);
     } catch (error) {

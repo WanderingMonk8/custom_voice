@@ -1912,20 +1912,6 @@ export function setup(ctx: SpindleFrontendContext) {
   autoSoundLookupHint.textContent = 'Sends short sound search terms to Freesound and downloads matching previews. Sounds are cached separately from favorites. Requires a Freesound API key.'
   const missingSoundsHint = document.createElement('div'); missingSoundsHint.className = 'chat-voice-hint'
   missingSoundsHint.textContent = 'When sound effects are enabled, the scene planner may suggest search terms for sounds missing from favorites. Suggestions appear in Library → Freesound; Freesound is contacted only when you search.'
-  function makeSoundVolume(label: string, initial: number): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
-    const container = document.createElement('label')
-    container.className = 'chat-voice-advanced'
-    const value = document.createElement('span')
-    value.textContent = `${label}: ${Math.round(initial * 100)}%`
-    const input = document.createElement('input')
-    input.type = 'range'; input.min = '0'; input.max = '100'; input.step = '1'; input.value = String(Math.round(initial * 100))
-    input.setAttribute('aria-label', label)
-    container.append(value, input)
-    return { container, input, value }
-  }
-  const eventSoundVolumeControl = makeSoundVolume('Event volume', DEFAULT_EVENT_VOLUME)
-  const ambienceSoundVolumeControl = makeSoundVolume('Ambience volume', DEFAULT_AMBIENCE_VOLUME)
-  const globalSpeechVolumeControl = makeSoundVolume('Global speech volume', 1)
   function makeSpeechSpeedControl(label: string): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
     const container = document.createElement('label')
     container.className = 'chat-voice-advanced'
@@ -1937,10 +1923,18 @@ export function setup(ctx: SpindleFrontendContext) {
     container.append(value, input)
     return { container, input, value }
   }
+  function makeSpeechVolumeControl(label: string): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
+    const control = makeSpeechSpeedControl(label)
+    control.input.min = '-100'; control.input.max = '100'; control.input.step = '5'
+    return control
+  }
+  const globalSpeechVolumeControl = makeSpeechVolumeControl('Global speech volume')
+  const eventSoundVolumeControl = makeSpeechVolumeControl('Event volume')
+  const ambienceSoundVolumeControl = makeSpeechVolumeControl('Ambience volume')
   const globalSpeechSpeedControl = makeSpeechSpeedControl('Global speech speed')
   const volumeHint = document.createElement('div')
   volumeHint.className = 'chat-voice-hint'
-  volumeHint.textContent = 'Global speech volume combines with each voice’s volume. Changes apply to previews and newly generated audio; saved recordings are unchanged until regenerated.'
+  volumeHint.textContent = 'Global and individual voice adjustments combine. Above 0% amplifies speech and may cause distortion. Changes affect previews and newly generated audio; saved recordings are unchanged until regenerated.'
   const speedHint = document.createElement('div')
   speedHint.className = 'chat-voice-hint'
   speedHint.textContent = 'Speech speed combines the global adjustment with each voice’s adjustment. Changes apply to previews and newly generated audio; saved recordings are unchanged.'
@@ -2374,6 +2368,7 @@ export function setup(ctx: SpindleFrontendContext) {
   let communityAutoSeeded = false
   let previewController: AbortController | null = null
   let previewAudio: HTMLAudioElement | null = null
+  let voicePreviewContext: AudioContext | null = null
   let previewUrl: string | null = null
   const favoritePickers = new Set<HTMLSelectElement>()
   const favoritePickerViews = new WeakMap<HTMLSelectElement, { details: HTMLDetailsElement; summary: HTMLElement; options: HTMLDivElement }>()
@@ -2590,7 +2585,7 @@ export function setup(ctx: SpindleFrontendContext) {
   let speechVolumes: Record<string, number> = {}
   let volumeSettingsDirty = false
   let volumeSettingsRevision = 0
-  const roleVolumeControls = new Map<string, ReturnType<typeof makeSoundVolume>>()
+  const roleVolumeControls = new Map<string, ReturnType<typeof makeSpeechVolumeControl>>()
   let globalSpeechSpeed = 0
   let speechSpeedOffsets: Record<string, number> = {}
   let previewBaseSpeed = 1
@@ -2648,8 +2643,9 @@ export function setup(ctx: SpindleFrontendContext) {
       .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save speech speed.', 'error'))
   })
   function updateSoundVolumeControl(control: { input: HTMLInputElement; value: HTMLElement }, label: string, volume: number): void {
-    control.input.value = String(Math.round(volume * 100))
-    control.value.textContent = `${label}: ${Math.round(volume * 100)}%`
+    const offset = Math.round((volume - 1) * 100)
+    control.input.value = String(offset)
+    control.value.textContent = `${label}: ${offset > 0 ? '+' : ''}${offset}%`
   }
   function individualSpeechVolume(chatId: string, id: string): number {
     return speechVolumes[speechSpeedKey(chatId, id)] ?? (id === '@narrator' ? narratorVolume : characterVolume)
@@ -2661,7 +2657,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
   function makeIndividualVolumeControl(id: string, label: string, role = false): HTMLElement {
-    const control = makeSoundVolume('Voice volume', 1)
+    const control = makeSpeechVolumeControl('Voice volume')
     control.input.setAttribute('aria-label', `${label} volume`)
     const chatId = activeChat?.id ?? ''
     const getChatId = () => role ? activeChat?.id ?? '' : chatId
@@ -2669,7 +2665,7 @@ export function setup(ctx: SpindleFrontendContext) {
     updateSoundVolumeControl(control, 'Voice volume', individualSpeechVolume(getChatId(), id))
     if (role) roleVolumeControls.set(id, control)
     control.input.addEventListener('input', () => {
-      const value = readSpeechVolume(control.input.valueAsNumber / 100)
+      const value = readSpeechVolume(1 + control.input.valueAsNumber / 100)
       speechVolumes[speechSpeedKey(getChatId(), id)] = value
       volumeSettingsDirty = true
       volumeSettingsRevision++
@@ -2686,7 +2682,7 @@ export function setup(ctx: SpindleFrontendContext) {
     return control.container
   }
   globalSpeechVolumeControl.input.addEventListener('input', () => {
-    globalSpeechVolume = readSpeechVolume(globalSpeechVolumeControl.input.valueAsNumber / 100)
+    globalSpeechVolume = readSpeechVolume(1 + globalSpeechVolumeControl.input.valueAsNumber / 100)
     volumeSettingsDirty = true
     volumeSettingsRevision++
     updateSoundVolumeControl(globalSpeechVolumeControl, 'Global speech volume', globalSpeechVolume)
@@ -2703,7 +2699,7 @@ export function setup(ctx: SpindleFrontendContext) {
     [ambienceSoundVolumeControl, 'ambience', 'Ambience volume'],
   ] as const) {
     control.input.addEventListener('input', () => {
-      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : kind === 'ambience' ? DEFAULT_AMBIENCE_VOLUME : 1)
+      const volume = readSoundVolume(1 + control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : DEFAULT_AMBIENCE_VOLUME)
       if (kind === 'event') eventSoundVolume = volume
       else if (kind === 'ambience') ambienceSoundVolume = volume
       updateSoundVolumeControl(control, label, volume)
@@ -3123,7 +3119,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index))
           const source = context.createBufferSource()
           const gain = context.createGain()
-          gain.gain.value = soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === 'ambience' ? ambienceSoundVolume : eventSoundVolume)
+          gain.gain.value = Math.min(4, soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === 'ambience' ? ambienceSoundVolume : eventSoundVolume))
           source.buffer = decoded; source.connect(gain); gain.connect(context.destination)
           soundPreviewSource = source
           source.onended = () => { if (generation === soundPreviewGeneration) stopSoundPreview() }
@@ -4774,7 +4770,7 @@ export function setup(ctx: SpindleFrontendContext) {
             soundAssetKinds.set(id, 'ambience')
             soundAssetNames.set(id, favorite.name)
             partialAmbience.add(id)
-            eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume })
+            eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: Math.min(4, soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume) })
             onSoundAssetReady(id)
           }, (channels, startFrame, sampleRate) => {
             if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels, startFrame, sampleRate)) {
@@ -4800,7 +4796,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const provenance = asset.favorite.provenance
           if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
           const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
-          const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume }
+          const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: Math.min(4, (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume) }
           eventAssets.set(id, complete)
           partialAmbience.delete(id)
           progressiveBacklog.take(id)
@@ -5667,8 +5663,8 @@ export function setup(ctx: SpindleFrontendContext) {
           if (synthesisController.signal.aborted) return { ok: false, error: new DOMException('Playback stopped.', 'AbortError') }
           const decodedBuffer = result.segment.decodedBuffer!
           const voiceKey = plan[index].voice.trim().toLowerCase() || '__connection-default__'
-          const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
-            * (plan[index].volume ?? 1)
+          const normalizationGain = Math.min(4, normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
+            * (plan[index].volume ?? 1))
           return {
             ok: true,
             segment: { ...result.segment, decodedBuffer, normalizationGain },
@@ -6306,6 +6302,8 @@ export function setup(ctx: SpindleFrontendContext) {
       previewAudio.load()
       previewAudio = null
     }
+    if (voicePreviewContext) void voicePreviewContext.close().catch(() => undefined)
+    voicePreviewContext = null
     if (previewUrl) URL.revokeObjectURL(previewUrl)
     previewUrl = null
   }
@@ -6338,7 +6336,14 @@ export function setup(ctx: SpindleFrontendContext) {
       if (controller.signal.aborted || previewController !== controller) return
       previewUrl = URL.createObjectURL(new Blob([segment.data], { type: segment.mime }))
       const audio = new Audio(previewUrl)
-      audio.volume = combinedSpeechVolume(globalSpeechVolume, speakerId && activeChat ? individualSpeechVolume(activeChat.id, speakerId) : 1)
+      const contextClass = window.AudioContext ?? (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!contextClass) throw new Error('Web Audio is unavailable in this browser.')
+      const context = new contextClass()
+      voicePreviewContext = context
+      const source = context.createMediaElementSource(audio)
+      const gain = context.createGain()
+      gain.gain.value = combinedSpeechVolume(globalSpeechVolume, speakerId && activeChat ? individualSpeechVolume(activeChat.id, speakerId) : 1)
+      source.connect(gain); gain.connect(context.destination)
       previewAudio = audio
       audio.onended = () => {
         if (previewAudio === audio) {
@@ -6346,6 +6351,8 @@ export function setup(ctx: SpindleFrontendContext) {
           setStatus('Voice preview finished.', 'saved')
         }
       }
+      await context.resume()
+      if (controller.signal.aborted || previewController !== controller) return
       await audio.play()
       if (previewController === controller) setStatus(`Playing preview for ${voiceLabel}.`)
     } catch (error) {
