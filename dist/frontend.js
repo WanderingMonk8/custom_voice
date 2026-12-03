@@ -2700,6 +2700,8 @@ function splitNarrationForSoundEvents(segments, options) {
   const wordForms = (text) => (text.toLocaleLowerCase().match(/[\p{L}]{4,}/gu) ?? []).map((word) => word.endsWith("s") && word.length > 4 ? word.slice(0, -1) : word).filter((word) => !ignored.has(word));
   const eventTerms = new Set((options?.eventSounds ?? []).filter((sound) => sound.kind === "event").flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
   const soundTerms = new Set((options?.eventSounds ?? []).flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
+  const likelyEvent = (text) => wordForms(text).some((word) => eventTerms.has(word)) || /\b(?:open(?:s|ed|ing)?|clos(?:e|es|ed|ing)|slam(?:s|med|ming)?|knock(?:s|ed|ing)?|footsteps?|steps?|rings?|rang|rang out|crash(?:es|ed|ing)?|shatter(?:s|ed|ing)?)\b/iu.test(text);
+  const confirmedBoundary = (left, right) => (options?.cues ?? []).some((cue) => cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor));
   for (const [group, segment] of segments.entries()) {
     if (segment.originalSpeech !== void 0 || segment.tagId || /[\[\]<>]/u.test(segment.text)) {
       result.push(segment);
@@ -2734,15 +2736,19 @@ function splitNarrationForSoundEvents(segments, options) {
         const left = parts[i];
         const right = parts[i + 1];
         const commaBoundary = /[,;]["'”’)]*$/u.test(left);
-        const eventNearby = wordForms(left).some((word) => eventTerms.has(word));
+        const eventNearby = likelyEvent(left);
         const knownCueEdge = (options.cues ?? []).some((cue) => cue.kind === "event" && cue.action === "play" && (cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor)));
         if (commaBoundary && !eventNearby && !knownCueEdge) parts.splice(i, 2, `${left} ${right}`);
         else i++;
       }
     }
     while (parts.length > 12) {
-      let shortest = 0;
-      for (let i = 1; i < parts.length - 1; i++) if (parts[i].length + parts[i + 1].length < parts[shortest].length + parts[shortest + 1].length) shortest = i;
+      let shortest = -1;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (options && (likelyEvent(parts[i]) || confirmedBoundary(parts[i], parts[i + 1]))) continue;
+        if (shortest < 0 || parts[i].length + parts[i + 1].length < parts[shortest].length + parts[shortest + 1].length) shortest = i;
+      }
+      if (shortest < 0) break;
       parts.splice(shortest, 2, `${parts[shortest]} ${parts[shortest + 1]}`);
     }
     if (parts.length < 2) {
@@ -2764,8 +2770,8 @@ function splitNarrationForSoundEvents(segments, options) {
         if (groupIds[i] !== groupIds[i + 1] || left.originalSpeech !== void 0 || right.originalSpeech !== void 0 || left.tagId || right.tagId || left.voice !== right.voice) continue;
         const length = left.text.length + 1 + right.text.length;
         if (length > DEFAULT_MAX_TTS_SEGMENT_CHARS) continue;
-        const knownCue = (options?.cues ?? []).some((cue) => cue.position === "after" && left.text.includes(cue.anchor) || cue.position === "before" && right.text.includes(cue.anchor));
-        if (knownCue || !options.tightBudget && (wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word)))) continue;
+        const knownCue = confirmedBoundary(left.text, right.text);
+        if (knownCue || likelyEvent(left.text) || !options.tightBudget && (wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word)))) continue;
         if (length < bestLength) {
           selected = i;
           bestLength = length;

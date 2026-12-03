@@ -736,15 +736,30 @@ test('sound splitting uses available budget only where cue boundaries are safe t
   assert.ok(protectedPlan.some(item => item.text === 'The air was cold.'))
 })
 
-test('tight sound budget removes speculative but not confirmed event boundaries', () => {
+test('tight sound budget preserves likely and confirmed event boundaries', () => {
   const sound = { version: 1 as const, id: 'door', name: 'door', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
   const text = 'She opened the door. She crossed the room. She paused by the window.'
   const narration = [{ voice: 'narrator', text }]
-  assert.deepEqual(splitNarrationForSoundEvents(narration, { eventSounds: [sound], maxJobs: 1, tightBudget: true }).map(item => item.text), [text])
+  const speculative = splitNarrationForSoundEvents(narration, { eventSounds: [sound], maxJobs: 1, tightBudget: true })
+  assert.ok(speculative.length > 1)
+  assert.equal(speculative[0].text, 'She opened the door.')
   const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'She opened the door.', offset: 0, position: 'after' as const }
   const plan = splitNarrationForSoundEvents(narration, { eventSounds: [sound], cues: [cue], maxJobs: 1, tightBudget: true })
   assert.ok(plan.length > 1)
   assert.equal(plan[0].text, 'She opened the door.')
+})
+
+test('late door cues map to distinct boundaries under a tight budget', () => {
+  const text = 'Eli nodded. He opened the door, set his bag just outside, and closed the door again.'
+  const sounds = [{ version: 1 as const, id: 'door', name: 'door opening and closing', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }]
+  for (const eventSounds of [sounds, []]) {
+    const plan = splitNarrationForSoundEvents([{ voice: 'narrator', text }], { eventSounds, cues: [], maxJobs: 1, tightBudget: true })
+    const spans = alignSoundSourceSegments(text, plan.map(soundAlignmentText))
+    const cues = ['opened the door', 'closed the door'].map(anchor => ({ kind: 'event' as const, action: 'play' as const, anchor, offset: text.indexOf(anchor), position: 'after' as const }))
+    const mapped = mapSoundCueBoundaries(cues, spans, text.length)
+    assert.equal(mapped.length, 2)
+    assert.ok(mapped[0].boundary < mapped[1].boundary, JSON.stringify({ plan, mapped }))
+  }
 })
 
 test('missing sound metadata does not split short phrases or ignore the request budget', () => {
