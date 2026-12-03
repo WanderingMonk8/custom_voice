@@ -2656,6 +2656,297 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
   );
 }
 
+// src/sound-scene.ts
+function soundAlignmentText(segment) {
+  if (segment.originalSpeech === void 0) return stripTtsTags(segment.text);
+  const source = segment.originalSpeech;
+  return segment.text.replace(/\[[^\]\r\n]{1,255}\]|<[^>\r\n]{1,255}>/gu, (token) => source.includes(token) ? token : "");
+}
+function missingSoundAlreadyCovered(suggestion, cues, assets, message) {
+  const offset = message.indexOf(suggestion.anchor);
+  if (offset < 0) return false;
+  const terms = (text) => (text.toLocaleLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []).map((word) => word.replace(/(?:ing|es|s)$/u, ""));
+  const query = new Set(terms(suggestion.query));
+  if (!query.size) return false;
+  return cues.some((cue) => {
+    if (cue.kind !== suggestion.kind || cue.action !== "play" || cue.offset >= offset + suggestion.anchor.length || offset >= cue.offset + cue.anchor.length) return false;
+    const asset = assets.find((item) => item.id === cue.assetId && item.kind === suggestion.kind);
+    return !!asset && terms([asset.name, asset.description, ...asset.tags].join(" ")).some((term) => query.has(term));
+  });
+}
+function mergeOpeningSoundCues(opening, full, segments, messageLength, lastBoundary) {
+  if (!opening.length) return [...full];
+  const all = [...opening, ...full];
+  const mapped = segments.length ? mapSoundCueBoundaries(all, segments, messageLength) : [];
+  const boundaries = new Map(mapped.map((item) => [item.cue, item.boundary]));
+  const overlap = (left, right) => left.offset < right.offset + right.anchor.length && right.offset < left.offset + left.anchor.length;
+  const sameLocation = (left, right) => {
+    if (left.kind === "ambience" && (left.action === "play" || left.action === "stop") && left.assetId !== right.assetId) return false;
+    const a = boundaries.get(left);
+    const b = boundaries.get(right);
+    if (overlap(left, right)) return true;
+    return a !== void 0 && b !== void 0 && a === b && !!left.assetId && left.assetId === right.assetId && Math.abs(left.offset - right.offset) <= 100;
+  };
+  const keepOpening = opening.filter((cue) => !full.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate) && !(cue.kind === "event" && cue.action === "play" && cue.assetId !== candidate.assetId) && (boundaries.get(cue) ?? Infinity) > lastBoundary));
+  const keepFull = full.filter((cue) => {
+    return !keepOpening.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(candidate, cue));
+  });
+  return [...keepOpening, ...keepFull].sort((a, b) => a.offset - b.offset);
+}
+function splitNarrationForSoundEvents(segments, options) {
+  const result = [];
+  const groupIds = [];
+  const ignored = /* @__PURE__ */ new Set(["the", "and", "sound", "audio", "with", "from", "this", "that", "short", "effect", "recording", "mp3", "wav"]);
+  const wordForms = (text) => (text.toLocaleLowerCase().match(/[\p{L}]{4,}/gu) ?? []).map((word) => word.endsWith("s") && word.length > 4 ? word.slice(0, -1) : word).filter((word) => !ignored.has(word));
+  const eventTerms = new Set((options?.eventSounds ?? []).filter((sound) => sound.kind === "event").flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
+  const soundTerms = new Set((options?.eventSounds ?? []).flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
+  const likelyEvent = (text) => wordForms(text).some((word) => eventTerms.has(word)) || /\b(?:open(?:s|ed|ing)?|clos(?:e|es|ed|ing)|slam(?:s|med|ming)?|knock(?:s|ed|ing)?|footsteps?|steps?|rings?|rang|rang out|crash(?:es|ed|ing)?|shatter(?:s|ed|ing)?)\b/iu.test(text);
+  const confirmedBoundary = (left, right) => (options?.cues ?? []).some((cue) => cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor));
+  for (const [group, segment] of segments.entries()) {
+    if (segment.originalSpeech !== void 0 || segment.tagId || /[\[\]<>]/u.test(segment.text)) {
+      result.push(segment);
+      groupIds.push(group);
+      continue;
+    }
+    const fragments = [];
+    let fragmentStart = 0;
+    for (const match of segment.text.matchAll(/[,;.!?]+["'”’)]*/gu)) {
+      const index = match.index;
+      if (isSpokenTitlePeriod(segment.text, index) || match[0] === "." && /\d/u.test(segment.text[index - 1] ?? "") && /\d/u.test(segment.text[index + 1] ?? "")) continue;
+      if (match[0] === "." && /(?:^|[^\p{L}])(?:vs|etc)\.$/iu.test(segment.text.slice(0, index + 1))) continue;
+      fragments.push(segment.text.slice(fragmentStart, index + match[0].length).trim());
+      fragmentStart = index + match[0].length;
+    }
+    fragments.push(segment.text.slice(fragmentStart).trim());
+    const parts = [];
+    let pending = "";
+    for (const fragment of fragments) {
+      pending = pending ? `${pending} ${fragment}` : fragment;
+      if (pending.length >= 8) {
+        parts.push(pending);
+        pending = "";
+      }
+    }
+    if (pending) {
+      if (parts.length) parts[parts.length - 1] += ` ${pending}`;
+      else parts.push(pending);
+    }
+    if (options) {
+      for (let i = 0; i < parts.length - 1; ) {
+        const left = parts[i];
+        const right = parts[i + 1];
+        const commaBoundary = /[,;]["'”’)]*$/u.test(left);
+        const eventNearby = likelyEvent(left);
+        const knownCueEdge = (options.cues ?? []).some((cue) => cue.kind === "event" && cue.action === "play" && (cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor)));
+        if (commaBoundary && !eventNearby && !knownCueEdge) parts.splice(i, 2, `${left} ${right}`);
+        else i++;
+      }
+    }
+    while (parts.length > 12) {
+      let shortest = -1;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (options && (likelyEvent(parts[i]) || confirmedBoundary(parts[i], parts[i + 1]))) continue;
+        if (shortest < 0 || parts[i].length + parts[i + 1].length < parts[shortest].length + parts[shortest + 1].length) shortest = i;
+      }
+      if (shortest < 0) break;
+      parts.splice(shortest, 2, `${parts[shortest]} ${parts[shortest + 1]}`);
+    }
+    if (parts.length < 2) {
+      result.push(segment);
+      groupIds.push(group);
+    } else for (const text of parts) {
+      result.push({ ...segment, text });
+      groupIds.push(group);
+    }
+  }
+  const maxJobs = options?.maxJobs;
+  if (Number.isSafeInteger(maxJobs) && maxJobs > 0 && options) {
+    while (result.length > maxJobs) {
+      let selected = -1;
+      let bestLength = Infinity;
+      for (let i = 0; i < result.length - 1; i++) {
+        const left = result[i];
+        const right = result[i + 1];
+        if (groupIds[i] !== groupIds[i + 1] || left.originalSpeech !== void 0 || right.originalSpeech !== void 0 || left.tagId || right.tagId || left.voice !== right.voice) continue;
+        const length = left.text.length + 1 + right.text.length;
+        if (length > DEFAULT_MAX_TTS_SEGMENT_CHARS) continue;
+        const knownCue = confirmedBoundary(left.text, right.text);
+        if (knownCue || likelyEvent(left.text) || !options.tightBudget && (wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word)))) continue;
+        if (length < bestLength) {
+          selected = i;
+          bestLength = length;
+        }
+      }
+      if (selected < 0) break;
+      result[selected] = { ...result[selected], text: `${result[selected].text} ${result[selected + 1].text}` };
+      result.splice(selected + 1, 1);
+      groupIds.splice(selected + 1, 1);
+    }
+  }
+  return result;
+}
+function shortlistSoundAssets(message, favorites, limit = 8, kinds = ["event", "ambience"]) {
+  const words = new Set(message.toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+  return favorites.filter((sound) => kinds.includes(sound.kind)).map((sound, order) => {
+    const terms = new Set([sound.name, sound.description, ...sound.tags].join(" ").toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+    let score = 0;
+    for (const term of terms) if (words.has(term)) score++;
+    return { sound, score, order };
+  }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.order - b.order).slice(0, Math.max(0, Math.min(8, Math.floor(limit)))).map((item) => item.sound);
+}
+function localOpeningAmbience(message, favorites) {
+  const opening = message.split(/\n\s*\n/u, 1)[0]?.split(/[.!?\n]/u, 1)[0] ?? "";
+  if (!opening || opening.length > 300 || /["“”‘’]/u.test(opening) || /\b(?:not|no|never|without|silent|quiet|stopped|stops|ceased|imagined|remembered|remember|would|could|might|if|before|until|once|yesterday|formerly)\b/iu.test(opening) || !/\b(?:flows?|flowing|murmurs?|murmuring|babbles?|bubbling|rushes|rushing|hums?|humming|rains?|raining|chirps?|chirping|buzzes|buzzing|roars?|roaring|rustles?|rustling|crackles?|crackling)\b/iu.test(opening)) return null;
+  const matches = [];
+  for (const sound2 of favorites) {
+    if (sound2.kind !== "ambience") continue;
+    for (const tag of sound2.tags) {
+      const term = tag.trim();
+      if (term.length < 4 || term.length > 40 || !/^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u.test(term)) continue;
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const match = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").exec(opening);
+      if (!match || message.indexOf(match[0]) !== message.lastIndexOf(match[0])) continue;
+      matches.push({ sound: sound2, anchor: match[0], offset: match.index });
+      break;
+    }
+  }
+  if (matches.length !== 1) return null;
+  const { sound, anchor, offset } = matches[0];
+  return { kind: "ambience", action: "play", assetId: sound.id, anchor, offset, position: "before" };
+}
+var MAX_SCENE_AMBIENCE = 5;
+function ambienceInstructionsAtBoundary(mapped, boundary) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
+    if (cue.kind !== "ambience" || at > boundary) continue;
+    if (cue.action === "scene") {
+      latest.clear();
+      continue;
+    }
+    if (cue.action === "stop") {
+      if (cue.assetId) latest.delete(cue.assetId);
+      continue;
+    }
+    if (cue.assetId && !latest.has(cue.assetId)) latest.set(cue.assetId, { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at });
+  }
+  return [...latest.values()];
+}
+function ambienceStartIsRelevant(startBoundary, currentBoundary) {
+  return currentBoundary >= startBoundary;
+}
+function interleaveSoundEvents(voices, events) {
+  const result = [];
+  for (let index = 0; index <= voices.length; index++) {
+    result.push(...events.get(index) ?? []);
+    if (index < voices.length) result.push(voices[index]);
+  }
+  return result;
+}
+async function playBoundaryThenWaitForVoice(events, play, voice) {
+  for (const event of events) await play(event);
+  return voice;
+}
+function alignSoundSourceSegments(message, clipTexts) {
+  const normalize = (input) => {
+    let text = "";
+    const offsets = [];
+    for (let i = 0; i < input.length; i++) {
+      const char = input[i];
+      if (/\s/u.test(char)) {
+        if (!text || text.endsWith(" ")) continue;
+        text += " ";
+        offsets.push(i);
+      } else {
+        text += char;
+        offsets.push(i);
+      }
+    }
+    if (text.endsWith(" ")) {
+      text = text.slice(0, -1);
+      offsets.pop();
+    }
+    return { text, offsets };
+  };
+  const source = normalize(message);
+  const matches = clipTexts.map((clip) => {
+    const text = normalize(clip).text;
+    if (!text) return null;
+    const start = source.text.indexOf(text);
+    if (start < 0 || source.text.lastIndexOf(text) !== start) return null;
+    return { start: source.offsets[start], end: source.offsets[start + text.length - 1] + 1 };
+  });
+  const invalid = /* @__PURE__ */ new Set();
+  for (let i = 0; i < matches.length; i++) {
+    for (let j = i + 1; j < matches.length; j++) {
+      if (matches[i] && matches[j] && matches[i].end > matches[j].start) {
+        invalid.add(i);
+        invalid.add(j);
+      }
+    }
+  }
+  return matches.map((match, index) => invalid.has(index) ? null : match);
+}
+function mapSoundCueBoundaries(cues, segments, messageLength) {
+  let lastEnd = 0;
+  for (const segment of segments) {
+    if (!segment) continue;
+    if (!Number.isSafeInteger(segment.start) || !Number.isSafeInteger(segment.end) || segment.start < lastEnd || segment.end <= segment.start || segment.end > messageLength) throw new Error("Invalid scene segment boundaries.");
+    lastEnd = segment.end;
+  }
+  const mapped = [];
+  for (const cue of cues) {
+    const end = cue.offset + cue.anchor.length;
+    const index = segments.findIndex((segment) => segment !== null && cue.offset >= segment.start && end <= segment.end);
+    if (index < 0) continue;
+    const ambienceStart = cue.kind === "ambience" && cue.action === "play" && cue.position === "after";
+    mapped.push({
+      cue,
+      boundary: ambienceStart || cue.position === "before" ? index : index + 1,
+      ...ambienceStart ? { adjustment: "ambience-start-before-source-clip" } : {}
+    });
+  }
+  return mapped;
+}
+
+// src/late-tag-placement.ts
+function applyLateTagPlacement(plan, id, text, dispatched) {
+  const indexes = plan.flatMap((entry, index2) => entry.tagId === id ? [index2] : []);
+  if (indexes.length !== 1) return "missing-or-split";
+  const index = indexes[0];
+  if (dispatched.has(index)) return "dispatched";
+  const current = plan[index];
+  if (/<(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/u.test(current.text)) return "authored-scope";
+  const candidate = { ...current, text };
+  if (splitLargeVoicePlanSegments([candidate]).length !== 1) return "would-split";
+  const alignment = (entry) => soundAlignmentText(entry).replace(/\s+/gu, " ").trim();
+  if (alignment(current) !== alignment(candidate)) return "changed-text";
+  plan[index] = candidate;
+  return "applied";
+}
+
+// src/tag-placement-queue.ts
+async function runTagPlacementQueue(items, opening, run, stopped) {
+  let next = 0;
+  const worker = async () => {
+    while (!stopped()) {
+      const index = next++;
+      if (index >= items.length) return;
+      await run(items[index], index);
+    }
+  };
+  await Promise.all([worker(), opening.catch(() => void 0).then(worker)]);
+}
+function vocalCueDiagnostics(text) {
+  return text.match(/\[[^\]\r\n]{1,255}\]|<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/giu) ?? [];
+}
+
+// src/tts-rate-limit.ts
+function isTtsRateLimited(status, body) {
+  if (status === 429) return true;
+  if (status !== 502 && status !== 503) return false;
+  return /\b(?:openrouter|upstream|provider)\b[^\r\n]{0,300}\b(?:429|too many requests)\b/iu.test(body) || /\b(?:openrouter|upstream|provider)\b[^\r\n]{0,300}\brate limit exceeded\b/iu.test(body);
+}
+
 // src/explicit-speaker-tags.ts
 var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
@@ -2895,252 +3186,6 @@ function automaticSoundErrorCategory(error) {
   if (message.startsWith("The preview exceeds")) return "preview too large";
   if (message.startsWith("Sound library is full")) return "cache full";
   return "operation failed";
-}
-
-// src/sound-scene.ts
-function soundAlignmentText(segment) {
-  if (segment.originalSpeech === void 0) return stripTtsTags(segment.text);
-  const source = segment.originalSpeech;
-  return segment.text.replace(/\[[^\]\r\n]{1,255}\]|<[^>\r\n]{1,255}>/gu, (token) => source.includes(token) ? token : "");
-}
-function missingSoundAlreadyCovered(suggestion, cues, assets, message) {
-  const offset = message.indexOf(suggestion.anchor);
-  if (offset < 0) return false;
-  const terms = (text) => (text.toLocaleLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []).map((word) => word.replace(/(?:ing|es|s)$/u, ""));
-  const query = new Set(terms(suggestion.query));
-  if (!query.size) return false;
-  return cues.some((cue) => {
-    if (cue.kind !== suggestion.kind || cue.action !== "play" || cue.offset >= offset + suggestion.anchor.length || offset >= cue.offset + cue.anchor.length) return false;
-    const asset = assets.find((item) => item.id === cue.assetId && item.kind === suggestion.kind);
-    return !!asset && terms([asset.name, asset.description, ...asset.tags].join(" ")).some((term) => query.has(term));
-  });
-}
-function mergeOpeningSoundCues(opening, full, segments, messageLength, lastBoundary) {
-  if (!opening.length) return [...full];
-  const all = [...opening, ...full];
-  const mapped = segments.length ? mapSoundCueBoundaries(all, segments, messageLength) : [];
-  const boundaries = new Map(mapped.map((item) => [item.cue, item.boundary]));
-  const overlap = (left, right) => left.offset < right.offset + right.anchor.length && right.offset < left.offset + left.anchor.length;
-  const sameLocation = (left, right) => {
-    if (left.kind === "ambience" && (left.action === "play" || left.action === "stop") && left.assetId !== right.assetId) return false;
-    const a = boundaries.get(left);
-    const b = boundaries.get(right);
-    if (overlap(left, right)) return true;
-    return a !== void 0 && b !== void 0 && a === b && !!left.assetId && left.assetId === right.assetId && Math.abs(left.offset - right.offset) <= 100;
-  };
-  const keepOpening = opening.filter((cue) => !full.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate) && !(cue.kind === "event" && cue.action === "play" && cue.assetId !== candidate.assetId) && (boundaries.get(cue) ?? Infinity) > lastBoundary));
-  const keepFull = full.filter((cue) => {
-    return !keepOpening.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(candidate, cue));
-  });
-  return [...keepOpening, ...keepFull].sort((a, b) => a.offset - b.offset);
-}
-function splitNarrationForSoundEvents(segments, options) {
-  const result = [];
-  const groupIds = [];
-  const ignored = /* @__PURE__ */ new Set(["the", "and", "sound", "audio", "with", "from", "this", "that", "short", "effect", "recording", "mp3", "wav"]);
-  const wordForms = (text) => (text.toLocaleLowerCase().match(/[\p{L}]{4,}/gu) ?? []).map((word) => word.endsWith("s") && word.length > 4 ? word.slice(0, -1) : word).filter((word) => !ignored.has(word));
-  const eventTerms = new Set((options?.eventSounds ?? []).filter((sound) => sound.kind === "event").flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
-  const soundTerms = new Set((options?.eventSounds ?? []).flatMap((sound) => wordForms([sound.name, ...sound.tags].join(" "))));
-  for (const [group, segment] of segments.entries()) {
-    if (segment.originalSpeech !== void 0 || segment.tagId || /[\[\]<>]/u.test(segment.text)) {
-      result.push(segment);
-      groupIds.push(group);
-      continue;
-    }
-    const fragments = [];
-    let fragmentStart = 0;
-    for (const match of segment.text.matchAll(/[,;.!?]+["'”’)]*/gu)) {
-      const index = match.index;
-      if (isSpokenTitlePeriod(segment.text, index) || match[0] === "." && /\d/u.test(segment.text[index - 1] ?? "") && /\d/u.test(segment.text[index + 1] ?? "")) continue;
-      if (match[0] === "." && /(?:^|[^\p{L}])(?:vs|etc)\.$/iu.test(segment.text.slice(0, index + 1))) continue;
-      fragments.push(segment.text.slice(fragmentStart, index + match[0].length).trim());
-      fragmentStart = index + match[0].length;
-    }
-    fragments.push(segment.text.slice(fragmentStart).trim());
-    const parts = [];
-    let pending = "";
-    for (const fragment of fragments) {
-      pending = pending ? `${pending} ${fragment}` : fragment;
-      if (pending.length >= 8) {
-        parts.push(pending);
-        pending = "";
-      }
-    }
-    if (pending) {
-      if (parts.length) parts[parts.length - 1] += ` ${pending}`;
-      else parts.push(pending);
-    }
-    if (options) {
-      for (let i = 0; i < parts.length - 1; ) {
-        const left = parts[i];
-        const right = parts[i + 1];
-        const commaBoundary = /[,;]["'”’)]*$/u.test(left);
-        const eventNearby = wordForms(left).some((word) => eventTerms.has(word));
-        const knownCueEdge = (options.cues ?? []).some((cue) => cue.kind === "event" && cue.action === "play" && (cue.position === "after" && left.includes(cue.anchor) || cue.position === "before" && right.includes(cue.anchor)));
-        if (commaBoundary && !eventNearby && !knownCueEdge) parts.splice(i, 2, `${left} ${right}`);
-        else i++;
-      }
-    }
-    while (parts.length > 12) {
-      let shortest = 0;
-      for (let i = 1; i < parts.length - 1; i++) if (parts[i].length + parts[i + 1].length < parts[shortest].length + parts[shortest + 1].length) shortest = i;
-      parts.splice(shortest, 2, `${parts[shortest]} ${parts[shortest + 1]}`);
-    }
-    if (parts.length < 2) {
-      result.push(segment);
-      groupIds.push(group);
-    } else for (const text of parts) {
-      result.push({ ...segment, text });
-      groupIds.push(group);
-    }
-  }
-  const maxJobs = options?.maxJobs;
-  if (Number.isSafeInteger(maxJobs) && maxJobs > 0 && options) {
-    while (result.length > maxJobs) {
-      let selected = -1;
-      let bestLength = Infinity;
-      for (let i = 0; i < result.length - 1; i++) {
-        const left = result[i];
-        const right = result[i + 1];
-        if (groupIds[i] !== groupIds[i + 1] || left.originalSpeech !== void 0 || right.originalSpeech !== void 0 || left.tagId || right.tagId || left.voice !== right.voice) continue;
-        const length = left.text.length + 1 + right.text.length;
-        if (length > DEFAULT_MAX_TTS_SEGMENT_CHARS) continue;
-        const knownCue = (options?.cues ?? []).some((cue) => cue.position === "after" && left.text.includes(cue.anchor) || cue.position === "before" && right.text.includes(cue.anchor));
-        if (knownCue || wordForms(left.text).some((word) => soundTerms.has(word)) || wordForms(right.text).some((word) => soundTerms.has(word))) continue;
-        if (length < bestLength) {
-          selected = i;
-          bestLength = length;
-        }
-      }
-      if (selected < 0) break;
-      result[selected] = { ...result[selected], text: `${result[selected].text} ${result[selected + 1].text}` };
-      result.splice(selected + 1, 1);
-      groupIds.splice(selected + 1, 1);
-    }
-  }
-  return result;
-}
-function shortlistSoundAssets(message, favorites, limit = 8, kinds = ["event", "ambience"]) {
-  const words = new Set(message.toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
-  return favorites.filter((sound) => kinds.includes(sound.kind)).map((sound, order) => {
-    const terms = new Set([sound.name, sound.description, ...sound.tags].join(" ").toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
-    let score = 0;
-    for (const term of terms) if (words.has(term)) score++;
-    return { sound, score, order };
-  }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.order - b.order).slice(0, Math.max(0, Math.min(8, Math.floor(limit)))).map((item) => item.sound);
-}
-function localOpeningAmbience(message, favorites) {
-  const opening = message.split(/\n\s*\n/u, 1)[0]?.split(/[.!?\n]/u, 1)[0] ?? "";
-  if (!opening || opening.length > 300 || /["“”‘’]/u.test(opening) || /\b(?:not|no|never|without|silent|quiet|stopped|stops|ceased|imagined|remembered|remember|would|could|might|if|before|until|once|yesterday|formerly)\b/iu.test(opening) || !/\b(?:flows?|flowing|murmurs?|murmuring|babbles?|bubbling|rushes|rushing|hums?|humming|rains?|raining|chirps?|chirping|buzzes|buzzing|roars?|roaring|rustles?|rustling|crackles?|crackling)\b/iu.test(opening)) return null;
-  const matches = [];
-  for (const sound2 of favorites) {
-    if (sound2.kind !== "ambience") continue;
-    for (const tag of sound2.tags) {
-      const term = tag.trim();
-      if (term.length < 4 || term.length > 40 || !/^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u.test(term)) continue;
-      const escaped = term.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-      const match = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").exec(opening);
-      if (!match || message.indexOf(match[0]) !== message.lastIndexOf(match[0])) continue;
-      matches.push({ sound: sound2, anchor: match[0], offset: match.index });
-      break;
-    }
-  }
-  if (matches.length !== 1) return null;
-  const { sound, anchor, offset } = matches[0];
-  return { kind: "ambience", action: "play", assetId: sound.id, anchor, offset, position: "before" };
-}
-var MAX_SCENE_AMBIENCE = 5;
-function ambienceInstructionsAtBoundary(mapped, boundary) {
-  const latest = /* @__PURE__ */ new Map();
-  for (const { cue, boundary: at } of mapped.map((item, index) => ({ ...item, index })).sort((a, b) => a.boundary - b.boundary || a.index - b.index)) {
-    if (cue.kind !== "ambience" || at > boundary) continue;
-    if (cue.action === "scene") {
-      latest.clear();
-      continue;
-    }
-    if (cue.action === "stop") {
-      if (cue.assetId) latest.delete(cue.assetId);
-      continue;
-    }
-    if (cue.assetId && !latest.has(cue.assetId)) latest.set(cue.assetId, { key: `${cue.offset}:${cue.position}:${cue.assetId}`, assetId: cue.assetId, boundary: at });
-  }
-  return [...latest.values()];
-}
-function ambienceStartIsRelevant(startBoundary, currentBoundary) {
-  return currentBoundary >= startBoundary;
-}
-function interleaveSoundEvents(voices, events) {
-  const result = [];
-  for (let index = 0; index <= voices.length; index++) {
-    result.push(...events.get(index) ?? []);
-    if (index < voices.length) result.push(voices[index]);
-  }
-  return result;
-}
-async function playBoundaryThenWaitForVoice(events, play, voice) {
-  for (const event of events) await play(event);
-  return voice;
-}
-function alignSoundSourceSegments(message, clipTexts) {
-  const normalize = (input) => {
-    let text = "";
-    const offsets = [];
-    for (let i = 0; i < input.length; i++) {
-      const char = input[i];
-      if (/\s/u.test(char)) {
-        if (!text || text.endsWith(" ")) continue;
-        text += " ";
-        offsets.push(i);
-      } else {
-        text += char;
-        offsets.push(i);
-      }
-    }
-    if (text.endsWith(" ")) {
-      text = text.slice(0, -1);
-      offsets.pop();
-    }
-    return { text, offsets };
-  };
-  const source = normalize(message);
-  const matches = clipTexts.map((clip) => {
-    const text = normalize(clip).text;
-    if (!text) return null;
-    const start = source.text.indexOf(text);
-    if (start < 0 || source.text.lastIndexOf(text) !== start) return null;
-    return { start: source.offsets[start], end: source.offsets[start + text.length - 1] + 1 };
-  });
-  const invalid = /* @__PURE__ */ new Set();
-  for (let i = 0; i < matches.length; i++) {
-    for (let j = i + 1; j < matches.length; j++) {
-      if (matches[i] && matches[j] && matches[i].end > matches[j].start) {
-        invalid.add(i);
-        invalid.add(j);
-      }
-    }
-  }
-  return matches.map((match, index) => invalid.has(index) ? null : match);
-}
-function mapSoundCueBoundaries(cues, segments, messageLength) {
-  let lastEnd = 0;
-  for (const segment of segments) {
-    if (!segment) continue;
-    if (!Number.isSafeInteger(segment.start) || !Number.isSafeInteger(segment.end) || segment.start < lastEnd || segment.end <= segment.start || segment.end > messageLength) throw new Error("Invalid scene segment boundaries.");
-    lastEnd = segment.end;
-  }
-  const mapped = [];
-  for (const cue of cues) {
-    const end = cue.offset + cue.anchor.length;
-    const index = segments.findIndex((segment) => segment !== null && cue.offset >= segment.start && end <= segment.end);
-    if (index < 0) continue;
-    const ambienceStart = cue.kind === "ambience" && cue.action === "play" && cue.position === "after";
-    mapped.push({
-      cue,
-      boundary: ambienceStart || cue.position === "before" ? index : index + 1,
-      ...ambienceStart ? { adjustment: "ambience-start-before-source-clip" } : {}
-    });
-  }
-  return mapped;
 }
 
 // src/sound-mix.ts
@@ -3949,7 +3994,8 @@ async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, 
         fingerprint: fingerprintAudio(audioData)
       };
     }
-    if (response.status === 429) {
+    const detail = await response.text().catch(() => "");
+    if (isTtsRateLimited(response.status, detail)) {
       rateLimitBudget.recovering = true;
       const now = Date.now();
       pacer.windowRequestLimit = reducedRequestWindowLimit(
@@ -3983,7 +4029,6 @@ async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, 
       onRateLimit(retryDelay, rateLimitBudget.cumulativeWaitMs);
       continue;
     }
-    const detail = await response.text().catch(() => "");
     throw new Error(detail || `TTS synthesis failed (${response.status}).`);
   }
 }
@@ -7228,7 +7273,7 @@ function setup(ctx) {
     return options;
   }
   function updateTtsTagControls() {
-    ttsTagHint.textContent = ttsTagStyle === "gemini38" ? "Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose." : ttsTagStyle === "fish3" && ttsTagPlacement === "llm" ? "Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues." : ttsTagStyle === "fish" && ttsTagPlacement === "llm" ? "Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request." : "Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.";
+    ttsTagHint.textContent = ttsTagStyle === "gemini38" ? "Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose." : ttsTagStyle === "fish3" && ttsTagPlacement === "llm" ? "Uses Fish cues and may add delivery shifts or scoped phrase cues where the speech calls for them. These share the existing LLM request; Jev placement uses standard Fish cues." : ttsTagStyle === "fish" && ttsTagPlacement === "llm" ? "Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request." : "Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.";
     const tagEnabled = ttsTagStyle !== "off";
     const llmEnabled = tagEnabled && ttsTagPlacement === "llm";
     ttsTagPlacementPicker.update({
@@ -8070,6 +8115,7 @@ function setup(ctx) {
         });
         const tagSources = /* @__PURE__ */ new Map();
         let synthesisPlanFrozen = false;
+        const dispatchedTagIndexes = /* @__PURE__ */ new Set();
         for (const segment of segments) {
           if (segment.ttsTag && (preferences.ttsTagStyle === "fish" || preferences.ttsTagStyle === "fish3" || segment.ttsTag.sounds.length > 0 || segment.ttsTag.pauses.length > 0) && !/\n\s*\n/u.test(segment.text.trim())) {
             tagSources.set(segment.ttsTag.id, {
@@ -8095,8 +8141,9 @@ function setup(ctx) {
               placement.text
             );
             if (synthesisPlanFrozen) {
+              const outcome = playback.controller.signal.aborted || soundWorkClosed ? "playback-stopped" : applyLateTagPlacement(plan, placement.id, normalizeSpeechBoundaryDashes(placement.text), dispatchedTagIndexes);
               appendSpeakerDebugLog(
-                `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; cached for the next playback without changing the active plan.`
+                `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; ` + (outcome === "applied" ? `applied to undispatched synthesis [${plan.findIndex((entry) => entry.tagId === placement.id) + 1}] and cached; vocal-cues=${JSON.stringify(vocalCueDiagnostics(placement.text))}.` : `not applied (${outcome}); cached for the next playback.`)
               );
               continue;
             }
@@ -8153,6 +8200,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               `TTS tag placement chunks: ${chunks.length} pending (first chunk ${chunks[0].length} speeches, later chunks of up to 4).`
             );
             let firstSettled = false;
+            const firstPlacementStarted = Date.now();
             appendSpeakerDebugLog(
               `TTS tag placement chunk 1/${chunks.length} started with ${chunks[0].length} speeches.`
             );
@@ -8165,7 +8213,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             ).then((placements) => {
               firstSettled = true;
               appendSpeakerDebugLog(
-                `TTS tag placement chunk 1/${chunks.length} resolved with ${placements.length}/${chunks[0].length} placements.`
+                `TTS tag placement chunk 1/${chunks.length} resolved with ${placements.length}/${chunks[0].length} placements in ${Date.now() - firstPlacementStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`
               );
               applyTagPlacements(placements, "llm");
               return placements;
@@ -8187,39 +8235,31 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                 "TTS tag placement chunk 1 is still pending after 8s; starting playback with deterministic Jev placement for unresolved segments."
               );
             }
-            void (async () => {
-              let chunkNumber = 2;
-              for (const chunk of chunks.slice(1)) {
-                if (playback.controller.signal.aborted) {
-                  appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} skipped because playback stopped.`
-                  );
-                  return;
-                }
-                appendSpeakerDebugLog(
-                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`
+            void runTagPlacementQueue(chunks.slice(1), firstPlacement, async (chunk, index) => {
+              const chunkNumber = index + 2;
+              appendSpeakerDebugLog(
+                `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`
+              );
+              const chunkStarted = Date.now();
+              try {
+                const placements = await requestTagPlacements(
+                  preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+                  placementStyle,
+                  preferences.tagLlmConnectionId,
+                  preferences.tagLlmModel,
+                  chunk
                 );
-                try {
-                  const placements = await requestTagPlacements(
-                    preparePlaybackContent(message.content, preferences.skippedTrackerTags),
-                    placementStyle,
-                    preferences.tagLlmConnectionId,
-                    preferences.tagLlmModel,
-                    chunk
-                  );
-                  appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with ${placements.length}/${chunk.length} placements.`
-                  );
-                  applyTagPlacements(placements, "llm");
-                } catch (error) {
-                  appendSpeakerDebugLog(
-                    `TTS tag placement chunk ${chunkNumber}/${chunks.length} failed; deterministic Jev placement remains: ${error instanceof Error ? error.message : String(error)}`
-                  );
-                  console.warn("[Chat Voice] Vocal tag placement chunk failed.", error);
-                }
-                chunkNumber += 1;
+                appendSpeakerDebugLog(
+                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with ${placements.length}/${chunk.length} placements in ${Date.now() - chunkStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`
+                );
+                applyTagPlacements(placements, "llm");
+              } catch (error) {
+                appendSpeakerDebugLog(
+                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} failed; deterministic Jev placement remains: ${error instanceof Error ? error.message : String(error)}`
+                );
+                console.warn("[Chat Voice] Vocal tag placement chunk failed.", error);
               }
-            })();
+            }, () => playback.controller.signal.aborted || soundWorkClosed);
           }
         }
         if (uncastGroups.length) setStatus("Matching uncast characters to favorite voices\u2026");
@@ -8245,9 +8285,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         if (preferences.eventSounds) {
           const recentStarts = sharedSynthesisPacer.recentStarts.filter((start) => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length;
           const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts);
-          const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget });
+          const tightBudget = remainingBudget <= plan.length;
+          const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget, tightBudget });
           if (narrationPlan.length !== plan.length) {
-            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`);
+            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`);
             plan.splice(0, plan.length, ...narrationPlan);
           }
         }
@@ -8303,10 +8344,11 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             );
             const segment = await runSynthesisTask(() => {
               dispatchedAt = Date.now();
+              dispatchedTagIndexes.add(index);
               const text = plan[index].text;
               const voice = plan[index].voice;
               appendSpeakerDebugLog(
-                `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || "<connection default>")}, textHash=${hashMessageContent(text)}, chars=${text.length}.`
+                `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || "<connection default>")}, textHash=${hashMessageContent(text)}, chars=${text.length}, vocal-cues=${JSON.stringify(vocalCueDiagnostics(text))}.`
               );
               return synthesizeVoiceSegment(
                 connectionId,

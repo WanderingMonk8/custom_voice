@@ -6423,6 +6423,51 @@ export function applyFishScopedCue(text: string, cue: unknown): string {
   return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`
 }
 
+/** Apply optional, validated Fish 3 delivery beats without rewriting dialogue. */
+export function applyFishSpeechBeats(text: string, beats: unknown, existingModulation: boolean): string {
+  if (!Array.isArray(beats)) return text
+  const spoken = text.replace(/\[[^\]]*\]|<[^>]*>/gu, ' ')
+  const wordCount = (spoken.match(/[\p{L}\p{N}]+/gu) ?? []).length
+  const maximum = Math.max(0, (wordCount >= 55 ? 3 : wordCount >= 24 ? 2 : 1) - (existingModulation ? 1 : 0) - 1)
+  const chosen: Array<{ index: number; tag: string }> = []
+  for (const beat of beats.slice(0, 8)) {
+    if (!beat || typeof beat !== 'object' || Array.isArray(beat)) continue
+    const { anchor, delivery } = beat as { anchor?: unknown; delivery?: unknown }
+    if (typeof anchor !== 'string' || anchor.length < 3 || anchor.length > 100 || /[<>\[\]\r\n]/u.test(anchor)) continue
+    if (typeof delivery !== 'string') continue
+    const tag = normalizeCustomTtsEmotionTag(delivery)
+    if (!tag || /[<>]/u.test(tag)) continue
+    const index = text.indexOf(anchor)
+    if (index < 0 || text.indexOf(anchor, index + 1) !== -1) continue
+    const before = text.slice(0, index)
+    if (before.lastIndexOf('[') > before.lastIndexOf(']') || before.lastIndexOf('<') > before.lastIndexOf('>')) continue
+    if (index > 0 && /[\p{L}\p{N}]/u.test(text[index - 1])) continue
+    const wordsBefore = (before.replace(/\[[^\]]*\]|<[^>]*>/gu, ' ').match(/[\p{L}\p{N}]+/gu) ?? []).length
+    if (wordsBefore < 6 || chosen.some(item => Math.abs(item.index - index) < 30)) continue
+    if (/<(whisper|emphasis|soft|fast|slow|stress|forceful)>[^<]*$/u.test(before)) continue
+    chosen.push({ index, tag })
+    if (chosen.length >= maximum) break
+  }
+  if (!maximum) return text
+  let result = text
+  for (const beat of chosen.sort((a, b) => b.index - a.index)) result = `${result.slice(0, beat.index)}[${beat.tag}] ${result.slice(beat.index)}`
+  return result
+}
+
+export function applyFishScopedCues(text: string, cues: unknown): string {
+  if (!Array.isArray(cues)) return text
+  const count = (text.replace(/\[[^\]]*\]|<[^>]*>/gu, ' ').match(/[\p{L}\p{N}]+/gu) ?? []).length
+  let result = text
+  let used = 0
+  for (const cue of cues.slice(0, 6)) {
+    const next = applyFishScopedCue(result, cue)
+    if (next !== result) used++
+    result = next
+    if (used >= (count >= 55 ? 2 : 1)) break
+  }
+  return result
+}
+
 /** Restore authored Fish scopes only when their full text maps to one job. */
 export function restoreFishScopedCues<T extends { text: string }>(plan: T[], content: string, skippedTags: string): void {
   const visible = stripSkippedTrackerBlocks(content, skippedTags)

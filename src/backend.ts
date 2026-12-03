@@ -21,7 +21,8 @@ import {
   applyTtsSpeakerContinuity,
   assessSpeakerDiscourseEscalation,
   applyTtsTagSelections,
-  applyFishScopedCue,
+  applyFishSpeechBeats,
+  applyFishScopedCues,
   buildSpeakerDecisionPlan,
   snapshotSpeakerFirstPass,
   buildAssistantUserSpeakerReview,
@@ -788,7 +789,7 @@ async function placeTtsTags(
     ...(payload.style === 'fish' || payload.style === 'fish3'
       ? [TTS_CUSTOM_EMOTION_PROMPT, ...(hasModulation ? [TTS_MODULATION_PROMPT] : [])]
       : []),
-    ...(payload.style === 'fish3' ? ['Optionally add scopedCue to a speech as {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}. Choose at most one brief phrase only when the context clearly supports a local delivery change. Copy the phrase exactly, without cues or markup. Do not insert scoped tags into text. Omit scopedCue if unsure.'] : []),
+    ...(payload.style === 'fish3' ? ['Optionally return speechBeats as an array of {"anchor":"exact words beginning the new beat","delivery":"brief natural-language delivery"} for clear sustained delivery changes beyond any existing modulation marker. Short stable lines need none; use at most one for a speech of 24-54 words or two for 55+ words, and fewer when an existing modulation already applies. Also optionally return scopedCues as an array of {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}, at most one on short lines and two on long lines. Use scoped cues for brief localized changes and speech beats for sustained changes. Use dialogue and nearby narration as evidence, not an obligation to add cues. Copy anchors and phrases exactly without cues or markup. Never place these additions in text. Omit either array if unsure.'] : []),
   ].join('\n')
   // Never rely on bare routing: installs without a Lumiverse generation
   // default fail bare calls even when profiles exist. Resolve an explicit
@@ -856,6 +857,8 @@ async function placeTtsTags(
     emotionTag?: string
     modulationTag?: string
     scopedCue?: unknown
+    scopedCues?: unknown
+    speechBeats?: unknown
   }>()
   for (const speech of speeches as Array<{
     id?: unknown
@@ -863,6 +866,8 @@ async function placeTtsTags(
     emotionTag?: unknown
     modulationTag?: unknown
     scopedCue?: unknown
+    scopedCues?: unknown
+    speechBeats?: unknown
   }>) {
     if (!speech || typeof speech.id !== 'string' || typeof speech.text !== 'string') continue
     outputs.set(speech.id, {
@@ -872,6 +877,8 @@ async function placeTtsTags(
         ? { modulationTag: speech.modulationTag }
         : {}),
       ...(speech.scopedCue ? { scopedCue: speech.scopedCue } : {}),
+      ...(speech.scopedCues ? { scopedCues: speech.scopedCues } : {}),
+      ...(speech.speechBeats ? { speechBeats: speech.speechBeats } : {}),
     })
   }
   const placements: Array<{
@@ -920,7 +927,9 @@ async function placeTtsTags(
       : prepared
     placements.push({
       id: item.id,
-      text: payload.style === 'fish3' ? applyFishScopedCue(text, output.scopedCue) : text,
+      text: payload.style === 'fish3'
+        ? applyFishScopedCues(applyFishSpeechBeats(text, output.speechBeats, !!effectiveModulation), output.scopedCues ?? (output.scopedCue ? [output.scopedCue] : []))
+        : text,
       ...(customTag ? { emotionTag: customTag } : {}),
       ...(effectiveModulation ? { modulationTag: effectiveModulation } : {}),
     })

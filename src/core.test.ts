@@ -16,8 +16,65 @@ import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSo
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
+import { applyLateTagPlacement } from './late-tag-placement'
+import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
+import { isTtsRateLimited } from './tts-rate-limit'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
+
+test('late vocal placements update only unsplit, undispatched speech with unchanged sound alignment', () => {
+  const plan = [
+    { tagId: 'first', text: '[calm] Hello there.', originalSpeech: 'Hello there.', voice: 'a' },
+    { tagId: 'second', text: '[sad] Please stay.', originalSpeech: 'Please stay.', voice: 'a' },
+  ]
+  const dispatched = new Set([0])
+  assert.equal(applyLateTagPlacement(plan, 'first', '[happy] Hello there.', dispatched), 'dispatched')
+  assert.equal(applyLateTagPlacement(plan, 'second', '[soft] Please stay.', dispatched), 'applied')
+  assert.equal(plan[1].text, '[soft] Please stay.')
+  assert.equal(applyLateTagPlacement(plan, 'second', '[soft] Please leave.', dispatched), 'changed-text')
+  assert.equal(plan[1].text, '[soft] Please stay.')
+  assert.equal(applyLateTagPlacement([...plan, { ...plan[1] }], 'second', '[sad] Please stay.', dispatched), 'missing-or-split')
+  assert.equal(applyLateTagPlacement([{ ...plan[1], text: '<whisper>Please stay.</whisper>' }], 'second', '[sad] Please stay.', new Set()), 'authored-scope')
+})
+
+test('placement queue includes pending opening request in its concurrency limit', async () => {
+  let releaseOpening!: () => void
+  const opening = new Promise<void>(resolve => { releaseOpening = resolve })
+  const releases: Array<() => void> = []
+  const started: number[] = []
+  let active = 1
+  let maximum = 1
+  const done = runTagPlacementQueue([0, 1, 2], opening.then(() => { active-- }), async item => {
+    started.push(item)
+    active++
+    maximum = Math.max(maximum, active)
+    await new Promise<void>(resolve => releases.push(resolve))
+    active--
+  }, () => false)
+  assert.deepEqual(started, [0])
+  releaseOpening()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(started, [0, 1])
+  releases[0]()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(started, [0, 1, 2])
+  releases[1]()
+  releases[2]()
+  await done
+  assert.equal(maximum, 2)
+})
+
+test('vocal cue diagnostics omit dialogue and preserve scoped cues', () => {
+  assert.deepEqual(vocalCueDiagnostics('[calm] Hello <whisper>secret words</whisper>.'), ['[calm]', '<whisper>', '</whisper>'])
+})
+
+test('recognizes wrapped provider rate limits without retrying unrelated gateway errors', () => {
+  assert.equal(isTtsRateLimited(429, ''), true)
+  assert.equal(isTtsRateLimited(502, '{"error":"OpenRouter TTS tts synthesize failed (429): Rate limit exceeded: free-models-per-min."}'), true)
+  assert.equal(isTtsRateLimited(503, 'upstream returned too many requests'), true)
+  assert.equal(isTtsRateLimited(502, '{"error":"OpenRouter server is unavailable"}'), false)
+  assert.equal(isTtsRateLimited(400, 'OpenRouter returned 429'), false)
+})
 
 class FakeSoundStorage implements SoundUserStorage {
   readonly files = new Map<string, string | Uint8Array>()
@@ -679,6 +736,32 @@ test('sound splitting uses available budget only where cue boundaries are safe t
   assert.ok(protectedPlan.some(item => item.text === 'The air was cold.'))
 })
 
+test('tight sound budget preserves likely and confirmed event boundaries', () => {
+  const sound = { version: 1 as const, id: 'door', name: 'door', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const text = 'She opened the door. She crossed the room. She paused by the window.'
+  const narration = [{ voice: 'narrator', text }]
+  const speculative = splitNarrationForSoundEvents(narration, { eventSounds: [sound], maxJobs: 1, tightBudget: true })
+  assert.ok(speculative.length > 1)
+  assert.equal(speculative[0].text, 'She opened the door.')
+  const cue = { kind: 'event' as const, action: 'play' as const, anchor: 'She opened the door.', offset: 0, position: 'after' as const }
+  const plan = splitNarrationForSoundEvents(narration, { eventSounds: [sound], cues: [cue], maxJobs: 1, tightBudget: true })
+  assert.ok(plan.length > 1)
+  assert.equal(plan[0].text, 'She opened the door.')
+})
+
+test('late door cues map to distinct boundaries under a tight budget', () => {
+  const text = 'Eli nodded. He opened the door, set his bag just outside, and closed the door again.'
+  const sounds = [{ version: 1 as const, id: 'door', name: 'door opening and closing', description: '', tags: ['door'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }]
+  for (const eventSounds of [sounds, []]) {
+    const plan = splitNarrationForSoundEvents([{ voice: 'narrator', text }], { eventSounds, cues: [], maxJobs: 1, tightBudget: true })
+    const spans = alignSoundSourceSegments(text, plan.map(soundAlignmentText))
+    const cues = ['opened the door', 'closed the door'].map(anchor => ({ kind: 'event' as const, action: 'play' as const, anchor, offset: text.indexOf(anchor), position: 'after' as const }))
+    const mapped = mapSoundCueBoundaries(cues, spans, text.length)
+    assert.equal(mapped.length, 2)
+    assert.ok(mapped[0].boundary < mapped[1].boundary, JSON.stringify({ plan, mapped }))
+  }
+})
+
 test('missing sound metadata does not split short phrases or ignore the request budget', () => {
   const text = 'The calm, atmospheric piano continued. For a while neither of us spoke. The slow, peaceful music filled the silence.'
   const plan = splitNarrationForSoundEvents([{ voice: 'narrator', text }], { eventSounds: [], maxJobs: 1 })
@@ -1038,6 +1121,8 @@ import {
   applyCustomTtsEmotionCuesWithModulation,
   applyLeadingTtsCues,
   applyFishScopedCue,
+  applyFishScopedCues,
+  applyFishSpeechBeats,
   restoreFishScopedCues,
   expandSpokenTitles,
   applyTtsSpeakerContinuity,
@@ -2589,6 +2674,21 @@ test('scoped Fish cues require one safe, unambiguous exact phrase', () => {
     { tag: 'whisper', phrase: 'calm' },
   ]) assert.equal(applyFishScopedCue(text, cue), text)
   assert.equal(applyFishScopedCue('go go', { tag: 'soft', phrase: 'go' }), 'go go')
+})
+
+test('Fish 3 speech beats are length limited and preserve the original words', () => {
+  const text = '[calm] One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive.'
+  const beats = [{ anchor: 'eight nine', delivery: 'quietly frightened' }, { anchor: 'nineteen twenty', delivery: 'hopeful' }]
+  const result = applyFishSpeechBeats(text, beats, false)
+  assert.equal(result, text.replace('eight nine', '[quietly frightened] eight nine'))
+  assert.equal(applyFishSpeechBeats(text, beats, true), text)
+  assert.equal(applyFishSpeechBeats('One two three.', beats, false), 'One two three.')
+  assert.equal(applyFishSpeechBeats(text, [{ anchor: 'eight nine', delivery: '<bad>' }], false), text)
+})
+
+test('Fish 3 applies bounded, non-overlapping scoped cues', () => {
+  const text = 'Please tell me why you left and where you went.'
+  assert.equal(applyFishScopedCues(text, [{ tag: 'whisper', phrase: 'why you left' }, { tag: 'soft', phrase: 'where you went' }]), 'Please tell me <whisper>why you left</whisper> and where you went.')
 })
 
 test('splitting long speech keeps scoped Fish tags together', () => {

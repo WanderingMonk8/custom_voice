@@ -6,6 +6,9 @@ import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CH
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { downloadDebugReport } from './debug-report'
+import { applyLateTagPlacement } from './late-tag-placement'
+import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
+import { isTtsRateLimited } from './tts-rate-limit'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -1013,7 +1016,8 @@ async function synthesizeVoiceSegment(
         fingerprint: fingerprintAudio(audioData!),
       }
     }
-    if (response.status === 429) {
+    const detail = await response.text().catch(() => '')
+    if (isTtsRateLimited(response.status, detail)) {
       rateLimitBudget.recovering = true
       const now = Date.now()
       pacer.windowRequestLimit = reducedRequestWindowLimit(
@@ -1047,7 +1051,6 @@ async function synthesizeVoiceSegment(
       onRateLimit(retryDelay, rateLimitBudget.cumulativeWaitMs)
       continue
     }
-    const detail = await response.text().catch(() => '')
     throw new Error(detail || `TTS synthesis failed (${response.status}).`)
   }
 }
@@ -4109,7 +4112,7 @@ export function setup(ctx: SpindleFrontendContext) {
     ttsTagHint.textContent = ttsTagStyle === 'gemini38'
       ? 'Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose.'
       : ttsTagStyle === 'fish3' && ttsTagPlacement === 'llm'
-        ? 'Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues.'
+        ? 'Uses Fish cues and may add delivery shifts or scoped phrase cues where the speech calls for them. These share the existing LLM request; Jev placement uses standard Fish cues.'
       : ttsTagStyle === 'fish' && ttsTagPlacement === 'llm'
         ? 'Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request.'
         : 'Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.'
@@ -4944,6 +4947,7 @@ export function setup(ctx: SpindleFrontendContext) {
         narrativeAfter: string
       }>()
       let synthesisPlanFrozen = false
+      const dispatchedTagIndexes = new Set<number>()
       for (const segment of segments) {
         // Multi-paragraph speeches are split into separate TTS requests. Keep
         // the deterministic placement there so one speech-level placement
@@ -4997,9 +5001,14 @@ export function setup(ctx: SpindleFrontendContext) {
             placement.text,
           )
           if (synthesisPlanFrozen) {
+            const outcome = playback.controller.signal.aborted || soundWorkClosed
+              ? 'playback-stopped'
+              : applyLateTagPlacement(plan, placement.id, normalizeSpeechBoundaryDashes(placement.text), dispatchedTagIndexes)
             appendSpeakerDebugLog(
               `TTS tag placement [${placement.id}] arrived after synthesis-plan freeze; `
-                + 'cached for the next playback without changing the active plan.',
+                + (outcome === 'applied'
+                  ? `applied to undispatched synthesis [${plan.findIndex(entry => entry.tagId === placement.id) + 1}] and cached; vocal-cues=${JSON.stringify(vocalCueDiagnostics(placement.text))}.`
+                  : `not applied (${outcome}); cached for the next playback.`),
             )
             continue
           }
@@ -5118,6 +5127,7 @@ export function setup(ctx: SpindleFrontendContext) {
               + `(first chunk ${chunks[0].length} speeches, later chunks of up to 4).`,
           )
           let firstSettled = false
+          const firstPlacementStarted = Date.now()
           appendSpeakerDebugLog(
             `TTS tag placement chunk 1/${chunks.length} started with ${chunks[0].length} speeches.`,
           )
@@ -5131,7 +5141,7 @@ export function setup(ctx: SpindleFrontendContext) {
             firstSettled = true
             appendSpeakerDebugLog(
               `TTS tag placement chunk 1/${chunks.length} resolved with `
-                + `${placements.length}/${chunks[0].length} placements.`,
+                + `${placements.length}/${chunks[0].length} placements in ${Date.now() - firstPlacementStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`,
             )
             applyTagPlacements(placements, 'llm')
             return placements
@@ -5156,18 +5166,12 @@ export function setup(ctx: SpindleFrontendContext) {
                 + 'starting playback with deterministic Jev placement for unresolved segments.',
             )
           }
-          void (async () => {
-            let chunkNumber = 2
-            for (const chunk of chunks.slice(1)) {
-              if (playback.controller.signal.aborted) {
-                appendSpeakerDebugLog(
-                  `TTS tag placement chunk ${chunkNumber}/${chunks.length} skipped because playback stopped.`,
-                )
-                return
-              }
+          void runTagPlacementQueue(chunks.slice(1), firstPlacement, async (chunk, index) => {
+              const chunkNumber = index + 2
               appendSpeakerDebugLog(
                 `TTS tag placement chunk ${chunkNumber}/${chunks.length} started with ${chunk.length} speeches.`,
               )
+              const chunkStarted = Date.now()
               try {
                 const placements = await requestTagPlacements(
                   preparePlaybackContent(message.content, preferences.skippedTrackerTags),
@@ -5178,7 +5182,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 )
                 appendSpeakerDebugLog(
                   `TTS tag placement chunk ${chunkNumber}/${chunks.length} resolved with `
-                    + `${placements.length}/${chunk.length} placements.`,
+                    + `${placements.length}/${chunk.length} placements in ${Date.now() - chunkStarted}ms; sound planner=${eventPlanState}, opening=${openingPlanState}.`,
                 )
                 applyTagPlacements(placements, 'llm')
               } catch (error) {
@@ -5189,9 +5193,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 )
                 console.warn('[Chat Voice] Vocal tag placement chunk failed.', error)
               }
-              chunkNumber += 1
-            }
-          })()
+          }, () => playback.controller.signal.aborted || soundWorkClosed)
         }
       }
       if (uncastGroups.length) setStatus('Matching uncast characters to favorite voices…')
@@ -5220,9 +5222,10 @@ export function setup(ctx: SpindleFrontendContext) {
       if (preferences.eventSounds) {
         const recentStarts = sharedSynthesisPacer.recentStarts.filter(start => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length
         const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts)
-        const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget })
+        const tightBudget = remainingBudget <= plan.length
+        const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget, tightBudget })
         if (narrationPlan.length !== plan.length) {
-          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`)
+          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`)
           plan.splice(0, plan.length, ...narrationPlan)
         }
       }
@@ -5289,11 +5292,13 @@ export function setup(ctx: SpindleFrontendContext) {
           )
           const segment = await runSynthesisTask(() => {
             dispatchedAt = Date.now()
+            dispatchedTagIndexes.add(index)
             const text = plan[index].text
             const voice = plan[index].voice
             appendSpeakerDebugLog(
               `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || '<connection default>')}, `
-                + `textHash=${hashMessageContent(text)}, chars=${text.length}.`,
+                + `textHash=${hashMessageContent(text)}, chars=${text.length}, `
+                + `vocal-cues=${JSON.stringify(vocalCueDiagnostics(text))}.`,
             )
             return synthesizeVoiceSegment(
               connectionId,
