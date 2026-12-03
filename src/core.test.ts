@@ -419,6 +419,27 @@ test('sound library accepts concurrent independent additions without a shared in
   assert.deepEqual((await new SoundLibrary(storage).list('alice')).map(record => record.name), ['Door', 'Rain', 'Wind'])
 })
 
+test('sound library lists records with bounded concurrent reads and stable sorting', async () => {
+  const storage = new FakeSoundStorage()
+  const library = new SoundLibrary(storage)
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  for (let index = 11; index >= 0; index--) await library.add({ name: `Sound ${String(index).padStart(2, '0')}`, kind: 'ambience', mime: 'audio/wav' }, wav, 'alice')
+  const read = storage.read.bind(storage)
+  let active = 0
+  let peak = 0
+  storage.read = async (path, userId) => {
+    active++
+    peak = Math.max(peak, active)
+    try { await new Promise(resolve => setTimeout(resolve, 2)); return await read(path, userId) }
+    finally { active-- }
+  }
+  const records = await library.list('alice')
+  assert.equal(records.length, 12)
+  assert.deepEqual(records.map(record => record.name), Array.from({ length: 12 }, (_, index) => `Sound ${String(index).padStart(2, '0')}`))
+  assert.equal(peak, 8)
+  assert.deepEqual(await library.list('bob'), [])
+})
+
 test('sound library ignores corrupt records without erasing them and reports storage errors', async () => {
   const storage = new FakeSoundStorage()
   const id = '00000000-0000-7000-8000-000000000000'

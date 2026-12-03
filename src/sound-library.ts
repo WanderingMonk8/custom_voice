@@ -155,15 +155,18 @@ export class SoundLibrary {
   async list(userId?: string): Promise<FavoriteSound[]> {
     const entries = await this.storage.list(RECORDS, userId)
     const result: FavoriteSound[] = []
-    for (const entry of entries) {
-      const match = /^([a-f0-9-]+)\.json$/u.exec(entry)
-      if (!match || !ID_PATTERN.test(match[1])) continue
-      const raw = await this.storage.read(recordPath(match[1]), userId)
-      let parsed: unknown
-      try { parsed = JSON.parse(raw) } catch { continue }
-      const record = readRecord(parsed, match[1])
-      if (record && await this.storage.exists(audioPath(record.id), userId)) result.push(record)
-    }
+    const ids = entries.map(entry => /^([a-f0-9-]+)\.json$/u.exec(entry)?.[1]).filter((id): id is string => !!id && ID_PATTERN.test(id))
+    let next = 0
+    await Promise.all(Array.from({ length: Math.min(8, ids.length) }, async () => {
+      while (next < ids.length) {
+        const id = ids[next++]
+        const raw = await this.storage.read(recordPath(id), userId)
+        let parsed: unknown
+        try { parsed = JSON.parse(raw) } catch { continue }
+        const record = readRecord(parsed, id)
+        if (record && await this.storage.exists(audioPath(record.id), userId)) result.push(record)
+      }
+    }))
     return result.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   }
 
