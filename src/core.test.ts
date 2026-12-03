@@ -16,6 +16,7 @@ import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSo
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
+import { applyExplicitSpeakerTags, explicitSpeakerTagRules } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
 class FakeSoundStorage implements SoundUserStorage {
@@ -6023,6 +6024,21 @@ test('debug report download includes the full log and cleans up the temporary UR
   assert.equal(revoked, '')
   cleanup!()
   assert.equal(revoked, 'blob:report')
+})
+
+test('explicit speaker tag examples support named attributes and both closing forms', () => {
+  const settings = '<lumiaooc name="Example"> Hello world! <lumiaooc> : name, <aside speaker="X"> hi </aside> : speaker'
+  assert.deepEqual(explicitSpeakerTagRules(settings), [{ tag: 'lumiaooc', attribute: 'name' }, { tag: 'aside', attribute: 'speaker' }])
+  const raw = 'Before. <lumiaooc name="Lumia">Hello world!</lumiaooc> Middle. <aside speaker="Other">Hello world!</aside> After.'
+  const segments = [{ text: 'Before. Hello world! Middle. Hello world! After.', speakerId: null }]
+  const result = applyExplicitSpeakerTags(raw, '', settings, segments, [{ id: 'known', name: 'Lumia' }])
+  assert.deepEqual(result.map(item => [item.text, item.speakerId]), [['Before.', null], ['Hello world!', 'known'], ['Middle.', null], ['Hello world!', 'unconfigured:other'], ['After.', null]])
+  const repeated = applyExplicitSpeakerTags('<lumiaooc name="Lumia">Hello world!<lumiaooc>', '', settings, [{ text: 'Hello world!', speakerId: null }], [{ id: 'known', name: 'Lumia' }])
+  assert.equal(repeated[0].speakerId, 'known')
+  assert.deepEqual(applyExplicitSpeakerTags(raw, '', '', segments, []), segments)
+  assert.throws(() => applyExplicitSpeakerTags(raw, '', settings, [{ text: 'unrelated', speakerId: null }], []), /safely align/)
+  const filtered = applyExplicitSpeakerTags(raw, 'lumiaooc', settings, [{ text: 'Before. Middle. Hello world! After.', speakerId: null }], [])
+  assert.equal(filtered.filter(item => item.speakerId === 'unconfigured:other').length, 1)
 })
 
 test('autoplay deadline waits and can be cancelled without blocking the queue', async () => {

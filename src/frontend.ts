@@ -6,6 +6,7 @@ import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CH
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { downloadDebugReport } from './debug-report'
+import { applyExplicitSpeakerTags } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
@@ -442,6 +443,7 @@ interface PlaybackPreferences {
   saveGeneratedAudio: boolean
   savedAudioLimit: number
   skippedTrackerTags: string
+  explicitSpeakerTags: string
   speakerParsingMode: 'off' | 'ambiguous'
   ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish'
   ttsTagPlacement: 'jev' | 'llm'
@@ -532,6 +534,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     saveGeneratedAudio: true,
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: '',
+    explicitSpeakerTags: '',
     speakerParsingMode: 'ambiguous',
     ttsTagStyle: 'off',
     ttsTagPlacement: 'jev',
@@ -586,6 +589,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     skippedTrackerTags: typeof row.value?.chatVoiceSkippedTrackerTags === 'string'
       ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4_000)
       : '',
+    explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === 'string' ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4_000) : '',
     speakerParsingMode,
     ttsTagStyle,
     ttsTagPlacement,
@@ -1394,6 +1398,7 @@ export function setup(ctx: SpindleFrontendContext) {
   scanButton.disabled = true
   scanRow.append(scanButton)
   const skippedTagsField = createField('Skipped text and tags (global)')
+  const explicitSpeakerTagsField = createField('Explicit speaker tags (global)')
   const speakerParsingField = createField('Jev speaker assignment (global)')
   const ttsTagField = createField('TTS vocal tags (global)')
   const ttsTagPlacementField = createField('Vocal tag placement')
@@ -2071,6 +2076,7 @@ export function setup(ctx: SpindleFrontendContext) {
     connectionField.field,
     scanField.field,
     skippedTagsField.field,
+    explicitSpeakerTagsField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
@@ -2350,6 +2356,9 @@ export function setup(ctx: SpindleFrontendContext) {
   let skippedTrackerTagsDirty = false
   let savingSkippedTrackerTags = false
   let skippedTrackerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
+  let explicitSpeakerTags = ''
+  let explicitSpeakerTagsDirty = false
+  let explicitSpeakerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let speakerParsingMode: 'off' | 'ambiguous' = 'ambiguous'
   let ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' = 'off'
   let ttsTagPlacement: 'jev' | 'llm' = 'jev'
@@ -3234,6 +3243,27 @@ export function setup(ctx: SpindleFrontendContext) {
   skippedTagsHint.className = 'chat-voice-hint'
   skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
   skippedTagsField.slot.append(skippedTagsHint)
+  const explicitSpeakerTagsInput = ctx.components.mountTextArea(explicitSpeakerTagsField.slot, {
+    value: '', placeholder: '<lumiaooc name="Example"> text </lumiaooc> : name', rows: 2,
+    ariaLabel: 'Explicit speaker tag examples and name attributes',
+    onChange: () => {
+      explicitSpeakerTags = explicitSpeakerTagsInput.getValue().slice(0, 4_000)
+      explicitSpeakerTagsDirty = true
+      if (explicitSpeakerTagsSaveTimer) clearTimeout(explicitSpeakerTagsSaveTimer)
+      explicitSpeakerTagsSaveTimer = setTimeout(() => { explicitSpeakerTagsSaveTimer = null; void saveExplicitSpeakerTags(explicitSpeakerTags) }, 500)
+    },
+  })
+  const explicitSpeakerTagsHint = document.createElement('div')
+  explicitSpeakerTagsHint.className = 'chat-voice-hint'
+  explicitSpeakerTagsHint.textContent = 'Enter a tag example followed by a colon and the attribute containing the speaker name. Separate entries with commas. Supports </tag> or a repeated <tag> as the closing marker.'
+  explicitSpeakerTagsField.slot.append(explicitSpeakerTagsHint)
+  async function saveExplicitSpeakerTags(value: string): Promise<void> {
+    try {
+      await updateVoiceSettings(current => ({ ...current, chatVoiceExplicitSpeakerTags: value }))
+      if (explicitSpeakerTags === value) explicitSpeakerTagsDirty = false
+      setStatus('Explicit speaker tags saved.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save explicit speaker tags.', 'error') }
+  }
 
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
     value: 'ambiguous',
@@ -4296,6 +4326,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const config = collectConfig()
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
+    if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
     if (!ownsStartup()) return
     if (savingSoundVolumes) {
       preferences.eventSoundVolume = eventSoundVolume
@@ -4730,7 +4761,7 @@ export function setup(ctx: SpindleFrontendContext) {
         review = { segments: localSegments, usedLlm: null, failed: true }
         setStatus('Historical speaker lookup unavailable; using the message-local parser.')
       }
-      const reviewedSegments = review.segments
+      const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers)
       updateSpeakerDebugLog(
         messageId,
         message.is_user,
@@ -7194,6 +7225,10 @@ export function setup(ctx: SpindleFrontendContext) {
         skippedTrackerTags = preferences.skippedTrackerTags
         skippedTrackerTagsInput.update({ value: skippedTrackerTags })
       }
+      if (!explicitSpeakerTagsDirty) {
+        explicitSpeakerTags = preferences.explicitSpeakerTags
+        explicitSpeakerTagsInput.update({ value: explicitSpeakerTags })
+      }
       if (!savingLlmSettings && !llmSettingsSaveTimer) {
         speakerParsingMode = preferences.speakerParsingMode
         ttsTagStyle = preferences.ttsTagStyle
@@ -8045,6 +8080,7 @@ export function setup(ctx: SpindleFrontendContext) {
       clearTimeout(skippedTrackerTagsSaveTimer)
       void saveSkippedTrackerTagsPreference(skippedTrackerTags)
     }
+    if (explicitSpeakerTagsSaveTimer) { clearTimeout(explicitSpeakerTagsSaveTimer); void saveExplicitSpeakerTags(explicitSpeakerTags) }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer)
       void saveLlmParsingPreferences(speakerParsingMode)
@@ -8068,6 +8104,7 @@ export function setup(ctx: SpindleFrontendContext) {
       )
     }
     skippedTrackerTagsInput.destroy()
+    explicitSpeakerTagsInput.destroy()
     speakerParsingPicker.destroy()
     ttsTagPicker.destroy()
     ttsTagPlacementPicker.destroy()
