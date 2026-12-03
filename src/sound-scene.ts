@@ -78,12 +78,9 @@ export function mergeOpeningSoundCues(opening: readonly SoundSceneCue[], full: r
     // merely because they map to the same place.
     return a !== undefined && b !== undefined && a === b && !!left.assetId && left.assetId === right.assetId && Math.abs(left.offset - right.offset) <= 100
   }
-  const openingEstablishedAmbience = opening.some(cue => cue.kind === 'ambience' && (boundaries.get(cue) ?? Infinity) <= lastBoundary)
   const keepOpening = opening.filter(cue => !full.some(candidate => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate)
     && (boundaries.get(cue) ?? Infinity) > lastBoundary))
   const keepFull = full.filter(cue => {
-    const boundary = boundaries.get(cue)
-    if (cue.kind === 'ambience' && openingEstablishedAmbience && boundary !== undefined && boundary <= lastBoundary) return false
     return !keepOpening.some(candidate => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(candidate, cue))
   })
   return [...keepOpening, ...keepFull].sort((a, b) => a.offset - b.offset)
@@ -283,9 +280,9 @@ export function ambienceInstructionsAtBoundary(
   return [...latest.values()]
 }
 
-/** A late start may catch up briefly; an already playing ambience is not expired. */
-export function ambienceStartIsRelevant(startBoundary: number, currentBoundary: number, maxLateBoundaries = 2): boolean {
-  return currentBoundary >= startBoundary && currentBoundary - startBoundary <= maxLateBoundaries
+/** Scene and targeted-stop instructions determine whether a reached start remains active. */
+export function ambienceStartIsRelevant(startBoundary: number, currentBoundary: number): boolean {
+  return currentBoundary >= startBoundary
 }
 
 /** Insert events at voice boundaries, preserving both voice and event order. */

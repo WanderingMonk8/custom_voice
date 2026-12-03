@@ -480,7 +480,7 @@ test('local opening ambience requires a unique active narrated match', () => {
   assert.equal(localOpeningAmbience(message, [{ ...creek, kind: 'event' }]), null)
 })
 
-test('opening and full sound plans deduplicate shared boundaries and do not revive stale ambience', () => {
+test('opening and full sound plans deduplicate shared boundaries and retain distinct ambience', () => {
   const segments = [{ start: 0, end: 10 }, { start: 10, end: 20 }, { start: 20, end: 30 }]
   const event = { kind: 'event' as const, action: 'play' as const, assetId: 'door', anchor: 'door', offset: 2, position: 'after' as const }
   const earlierAmbience = { kind: 'ambience' as const, action: 'play' as const, assetId: 'rain', anchor: 'rain', offset: 12, position: 'before' as const }
@@ -491,7 +491,7 @@ test('opening and full sound plans deduplicate shared boundaries and do not revi
   assert.equal(merged.filter(cue => cue.kind === 'event' && cue.offset < 10).length, 1)
   assert.ok(merged.includes(event))
   assert.ok(merged.includes(earlierAmbience))
-  assert.ok(!merged.includes(staleAmbience))
+  assert.ok(merged.includes(staleAmbience))
   assert.ok(merged.includes(futureEvent))
   const before = mergeOpeningSoundCues([event], [fullEvent], segments, 30, -1)
   assert.deepEqual(before, [fullEvent])
@@ -717,11 +717,29 @@ test('late ambience starts at a later boundary but not after its stop', () => {
   assert.equal(ambienceInstructionAtBoundary(mapped, 5), null)
 })
 
-test('late ambience start is limited to two boundaries', () => {
+test('late ambience can start throughout its active scene', () => {
   assert.equal(ambienceStartIsRelevant(4, 4), true)
   assert.equal(ambienceStartIsRelevant(4, 6), true)
-  assert.equal(ambienceStartIsRelevant(4, 7), false)
+  assert.equal(ambienceStartIsRelevant(4, 100), true)
   assert.equal(ambienceStartIsRelevant(4, 3), false)
+})
+
+test('late merged ambience stays layered unless stopped or superseded by a scene change', () => {
+  const piano = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'piano', offset: 0, position: 'before' as const }
+  const creek = { ...piano, assetId: 'creek', anchor: 'creek', offset: 10 }
+  const duplicate = { ...piano }
+  const stop = { ...creek, action: 'stop' as const, anchor: 'creek stopped', offset: 30 }
+  const scene = { kind: 'ambience' as const, action: 'scene' as const, anchor: 'the next morning', offset: 40, position: 'before' as const }
+  const segments = Array.from({ length: 5 }, (_, index) => ({ start: index * 10, end: index * 10 + 10 }))
+  const merged = mergeOpeningSoundCues([piano], [duplicate, creek, stop, scene], segments, 50, 2)
+  assert.equal(merged.filter(cue => cue.assetId === 'piano').length, 1)
+  assert.ok(merged.includes(creek))
+  assert.ok(merged.includes(stop))
+  assert.ok(merged.includes(scene))
+  const mapped = merged.map(cue => ({ cue, boundary: cue.offset / 10 }))
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 2).map(item => item.assetId), ['piano', 'creek'])
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 3).map(item => item.assetId), ['piano'])
+  assert.deepEqual(ambienceInstructionsAtBoundary(mapped, 4), [])
 })
 
 test('ambience start and stop at the same boundary cover the introducing clip only', () => {

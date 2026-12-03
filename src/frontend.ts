@@ -4601,6 +4601,7 @@ export function setup(ctx: SpindleFrontendContext) {
           if (localOpeningCue) { openingCues = openingCues.filter(cue => cue !== localOpeningCue); localOpeningCue = null }
           for (const cue of fullCues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
           eventCues = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+          for (const cue of fullCues) appendSpeakerDebugLog(`Sound planner proposal: kind=${cue.kind}, action=${cue.action}, sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? '') ?? cue.assetId ?? '<none>')}, anchor-offset=${cue.offset}, merge=${eventCues.includes(cue) ? 'retained' : 'duplicate of opening cue'}.`)
           mergedPlan = eventSpans.length ? eventCues : null
           planReceivedAfterBoundary = lastReachedSoundBoundary
           eventPlanState = 'completed'
@@ -4647,7 +4648,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 fullCues.push(cue)
                 eventCues = mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
                 mergedPlan = eventSpans.length ? eventCues : null
-                logAutomaticSound(`${label}: cue added at playback boundary ${lastReachedSoundBoundary}; final cue outcome appears below.`)
+                logAutomaticSound(`${label}: cue ${eventCues.includes(cue) ? 'retained' : 'deduplicated'} at playback boundary ${lastReachedSoundBoundary}; final cue outcome appears below.`)
               } catch (error) { logAutomaticSound(`${label}: ${stage} failed (${automaticSoundErrorCategory(error)}); playback continues.`) }
             }))
           }
@@ -5560,7 +5561,6 @@ export function setup(ctx: SpindleFrontendContext) {
         current.partial = false
         appendSpeakerDebugLog(`Sound timing: progressive ambience handoff; gap=${Math.round(gap * 1000)}ms.`)
       }
-      const expiredAmbienceKeys = new Set<string>()
       const capacitySkippedAmbience = new Set<string>()
       const stopAmbienceLayer = (id: string, fade = false) => {
         const current = activeAmbience.get(id)
@@ -5628,10 +5628,6 @@ export function setup(ctx: SpindleFrontendContext) {
             continue
           }
           const asset = eventAssets.get(instruction.assetId)
-          if (!ambienceStartIsRelevant(instruction.boundary, boundary) && !expiredAmbienceKeys.has(instruction.key)) {
-            expiredAmbienceKeys.add(instruction.key)
-            appendSpeakerDebugLog(`Sound effects: skipped late ambience at boundary ${boundary}; cue was at boundary ${instruction.boundary}.`)
-          }
           if (ambienceStartIsRelevant(instruction.boundary, boundary) && asset?.decodedBuffer && soundAssetKinds.get(instruction.assetId) === 'ambience') {
             const buffer = asset.decodedBuffer
             const source = audioContext.createBufferSource()
@@ -5653,6 +5649,7 @@ export function setup(ctx: SpindleFrontendContext) {
               if (!appendPartialAmbience(instruction.assetId, chunk.channels, chunk.startFrame, chunk.sampleRate)) break
             }
             mixedAmbienceKeys.add(instruction.key)
+            if (boundary > instruction.boundary) appendSpeakerDebugLog(`Sound effects: late ambience ${JSON.stringify(soundAssetNames.get(instruction.assetId) ?? instruction.assetId)} started at boundary ${boundary}; cue was at boundary ${instruction.boundary}.`)
             const credit = soundCreditAssets.get(instruction.assetId)
             if (credit) usedSoundCredits.set(credit.soundId, credit)
           }
@@ -5748,7 +5745,8 @@ export function setup(ctx: SpindleFrontendContext) {
             : cue.action === 'stop' || cue.action === 'scene' ? (boundary <= lastReachedSoundBoundary ? `${cue.action} boundary reached` : 'boundary not reached')
             : cue.kind === 'event' && boundary <= (cueArrivalBoundary.get(cue) ?? planReceivedAfterBoundary) ? 'plan arrived after boundary'
             : boundary > lastReachedSoundBoundary ? 'boundary not reached'
-            : cue.kind === 'ambience' && eventAssets.has(cue.assetId ?? '') ? 'not mixed (replaced or no foreground clip)'
+            : cue.kind === 'ambience' && !ambienceInstructionsAtBoundary(mapped, lastReachedSoundBoundary).some(item => item.key === key) ? 'superseded by stop, scene change, or earlier play'
+            : cue.kind === 'ambience' && eventAssets.has(cue.assetId ?? '') ? 'not mixed (capacity limit or no foreground clip)'
             : cue.kind === 'event' && eventAssets.has(cue.assetId ?? '') ? 'not selected at boundary (asset may have arrived late)'
             : `asset not ready (${soundLoadStatus.get(cue.assetId ?? '') ?? 'not requested'})`
           appendSpeakerDebugLog(`Sound cue [${index + 1}]: kind=${cue.kind}, action=${cue.action}, origin=${automaticSoundIds.has(cue.assetId ?? '') ? 'automatic cache' : 'library'}, sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? '') ?? cue.assetId ?? '<none>')}, anchor-offset=${cue.offset}, anchor-length=${cue.anchor.length}, position=${cue.position}, boundary=${boundary ?? 'unaligned'}, adjustment=${mappedIndex < 0 ? 'none' : mapped[mappedIndex].adjustment ?? 'none'}, outcome=${state}.`)
