@@ -6029,6 +6029,7 @@ test('debug report download includes the full log and cleans up the temporary UR
 test('explicit speaker tag examples support named attributes and both closing forms', () => {
   const settings = '<lumiaooc name="Example"> Hello world! <lumiaooc> : name, <aside speaker="X"> hi </aside> : speaker'
   assert.deepEqual(explicitSpeakerTagRules(settings), [{ tag: 'lumiaooc', attribute: 'name' }, { tag: 'aside', attribute: 'speaker' }])
+  assert.deepEqual(explicitSpeakerTagRules('<lumiaooc> : name, <aside> : speaker'), [{ tag: 'lumiaooc', attribute: 'name' }, { tag: 'aside', attribute: 'speaker' }])
   const raw = 'Before. <lumiaooc name="Lumia">Hello world!</lumiaooc> Middle. <aside speaker="Other">Hello world!</aside> After.'
   const segments = [{ text: 'Before. Hello world! Middle. Hello world! After.', speakerId: null }]
   const result = applyExplicitSpeakerTags(raw, '', settings, segments, [{ id: 'known', name: 'Lumia' }])

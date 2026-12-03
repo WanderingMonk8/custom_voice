@@ -3244,7 +3244,7 @@ export function setup(ctx: SpindleFrontendContext) {
   skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
   skippedTagsField.slot.append(skippedTagsHint)
   const explicitSpeakerTagsInput = ctx.components.mountTextArea(explicitSpeakerTagsField.slot, {
-    value: '', placeholder: '<lumiaooc name="Example"> text </lumiaooc> : name', rows: 2,
+    value: '', placeholder: '<lumiaooc> : name', rows: 2,
     ariaLabel: 'Explicit speaker tag examples and name attributes',
     onChange: () => {
       explicitSpeakerTags = explicitSpeakerTagsInput.getValue().slice(0, 4_000)
@@ -3255,7 +3255,7 @@ export function setup(ctx: SpindleFrontendContext) {
   })
   const explicitSpeakerTagsHint = document.createElement('div')
   explicitSpeakerTagsHint.className = 'chat-voice-hint'
-  explicitSpeakerTagsHint.textContent = 'Enter a tag example followed by a colon and the attribute containing the speaker name. Separate entries with commas. Supports </tag> or a repeated <tag> as the closing marker.'
+  explicitSpeakerTagsHint.textContent = 'Enter <tag> : attribute for each speaker tag, separated by commas. The attribute holds the speaker name. Supports </tag> or a repeated <tag> as the closing marker.'
   explicitSpeakerTagsField.slot.append(explicitSpeakerTagsHint)
   async function saveExplicitSpeakerTags(value: string): Promise<void> {
     try {

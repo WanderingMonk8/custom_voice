@@ -6465,7 +6465,7 @@ function setup(ctx) {
   skippedTagsField.slot.append(skippedTagsHint);
   const explicitSpeakerTagsInput = ctx.components.mountTextArea(explicitSpeakerTagsField.slot, {
     value: "",
-    placeholder: '<lumiaooc name="Example"> text </lumiaooc> : name',
+    placeholder: "<lumiaooc> : name",
     rows: 2,
     ariaLabel: "Explicit speaker tag examples and name attributes",
     onChange: () => {
@@ -6480,7 +6480,7 @@ function setup(ctx) {
   });
   const explicitSpeakerTagsHint = document.createElement("div");
   explicitSpeakerTagsHint.className = "chat-voice-hint";
-  explicitSpeakerTagsHint.textContent = "Enter a tag example followed by a colon and the attribute containing the speaker name. Separate entries with commas. Supports </tag> or a repeated <tag> as the closing marker.";
+  explicitSpeakerTagsHint.textContent = "Enter <tag> : attribute for each speaker tag, separated by commas. The attribute holds the speaker name. Supports </tag> or a repeated <tag> as the closing marker.";
   explicitSpeakerTagsField.slot.append(explicitSpeakerTagsHint);
   async function saveExplicitSpeakerTags(value) {
     try {
