@@ -93,6 +93,7 @@ export function mergeOpeningSoundCues(opening: readonly SoundSceneCue[], full: r
     return a !== undefined && b !== undefined && a === b && !!left.assetId && left.assetId === right.assetId && Math.abs(left.offset - right.offset) <= 100
   }
   const keepOpening = opening.filter(cue => !full.some(candidate => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate)
+    && !(cue.kind === 'event' && cue.action === 'play' && cue.assetId !== candidate.assetId)
     && (boundaries.get(cue) ?? Infinity) > lastBoundary))
   const keepFull = full.filter(cue => {
     return !keepOpening.some(candidate => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(candidate, cue))

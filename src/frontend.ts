@@ -10,7 +10,7 @@ import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedu
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
-import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
+import { hasUnrequestedChimes, isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
 import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
@@ -4637,7 +4637,7 @@ export function setup(ctx: SpindleFrontendContext) {
                 const cached = await automaticCache
                 const assets = [...(soundLibrarySnapshot ?? []), ...cached]
                 if (missingSoundAlreadyCovered(suggestion, eventCues, assets, eventSourceText)) { logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`); return }
-                let favorite = cached.find(item => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}`)
+                let favorite = cached.find(item => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedChimes(suggestion.query, item.name))
                 logAutomaticSound(`${label}: cache ${favorite ? 'hit' : 'miss'}.`)
                 if (!favorite) {
                   stage = 'search'
@@ -5533,8 +5533,8 @@ export function setup(ctx: SpindleFrontendContext) {
         const waitStarted = Date.now()
         setStatus('Waiting briefly for opening sound cues…')
         const firstSuccessfulPlan = Promise.any([
-          ...[earlySoundPlan, openingSoundPlan].filter((item): item is NonNullable<typeof earlySoundPlan> => item !== null)
-            .map(pending => pending.then(response => { if (response.error || !response.result) throw new Error('Sound plan unavailable.'); return response })),
+          ...[earlySoundPlan, openingSoundPlan, earlyAmbiencePlan].filter((item): item is NonNullable<typeof earlySoundPlan> => item !== null)
+            .map(pending => pending.then(response => { if (response.error || !response.result || !response.result.cues?.length) throw new Error('No opening sound cues available.'); return response })),
           localOpeningReady.then(ready => { if (!ready) throw new Error('No local opening ambience.'); return null }),
         ])
           .catch(() => null)

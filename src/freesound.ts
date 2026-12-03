@@ -9,6 +9,11 @@ export interface FreesoundSearchResult {
   tags?: string[]
 }
 
+/** A titled chime or bell recording is not generic wind ambience. */
+export function hasUnrequestedChimes(query: string, name: string): boolean {
+  return /\b(?:chimes?|bells?)\b/iu.test(name) && !/\b(?:chimes?|bells?)\b/iu.test(query)
+}
+
 /** Require every meaningful search term to be supported by result metadata. */
 export function rankAutomaticFreesoundResults(query: string, kind: 'event' | 'ambience', results: readonly FreesoundSearchResult[]): FreesoundSearchResult[] {
   const words = (value: string) => (value.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
@@ -19,6 +24,8 @@ export function rankAutomaticFreesoundResults(query: string, kind: 'event' | 'am
   return results.filter(item => {
     if (!isFreesoundImportLicense(item.license) || !safeFreesoundPreviewUrl(item.previewUrl, item.id)
       || !Number.isFinite(item.duration) || item.duration <= 0 || item.duration > (kind === 'event' ? 30 : 180)) return false
+    // A wind-chime recording is not generic wind, even when its tags match.
+    if (hasUnrequestedChimes(query, item.name)) return false
     const available = new Set(words(`${item.name} ${(item.tags ?? []).join(' ')}`))
     return requested.every(word => available.has(word))
   })

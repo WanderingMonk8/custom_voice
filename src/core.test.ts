@@ -324,6 +324,9 @@ test('automatic Freesound results require relevant terms, allowed license, durat
   assert.deepEqual(rankAutomaticFreesoundResults('wooden door open', 'event', [result]), [result])
   assert.deepEqual(rankAutomaticFreesoundResults('wooden door close', 'event', [result]), [])
   assert.deepEqual(rankAutomaticFreesoundResults('wooden door open', 'event', [{ ...result, license: 'unsupported' }, { ...result, previewUrl: 'https://example.com/audio' }, { ...result, duration: 40 }]), [])
+  const chimes = { ...result, name: 'Wind Chimes in a Breeze', tags: ['wind', 'breeze', 'chimes'] }
+  assert.deepEqual(rankAutomaticFreesoundResults('wind breeze', 'ambience', [chimes]), [])
+  assert.deepEqual(rankAutomaticFreesoundResults('wind chimes', 'ambience', [chimes]), [chimes])
 })
 
 test('automatic cache persists independently of favorites and deduplicates by sound and category', async () => {
@@ -534,6 +537,13 @@ test('opening and full sound plans deduplicate shared boundaries and retain dist
   const before = mergeOpeningSoundCues([event], [fullEvent], segments, 30, -1)
   assert.deepEqual(before, [fullEvent])
   assert.deepEqual(mergeOpeningSoundCues([], [fullEvent], segments, 30, 1), [fullEvent])
+})
+
+test('an earlier event candidate is not displaced by another recording at the same moment', () => {
+  const early = { kind: 'event' as const, action: 'play' as const, assetId: 'early-door', anchor: 'door opens', offset: 10, position: 'after' as const }
+  const later = { ...early, assetId: 'other-door' }
+  const spans = [{ start: 0, end: 10 }, { start: 10, end: 20 }]
+  assert.deepEqual(mergeOpeningSoundCues([early], [later], spans, 20, -1), [early])
 })
 
 test('sound source alignment handles whitespace without guessing repeated or missing clips', () => {

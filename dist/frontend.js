@@ -2,12 +2,16 @@
 var UUID_HEX = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(2, "0"));
 
 // src/freesound.ts
+function hasUnrequestedChimes(query, name) {
+  return /\b(?:chimes?|bells?)\b/iu.test(name) && !/\b(?:chimes?|bells?)\b/iu.test(query);
+}
 function rankAutomaticFreesoundResults(query, kind, results) {
   const words = (value) => (value.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length > 2 && !["the", "and", "sound", "sounds", "effect", "effects", "audio", "ambience", "ambient", "background", "recording"].includes(word)).map((word) => word.replace(/(?:ing|ed|es|s)$/u, "").replace(/e$/u, ""));
   const requested = [...new Set(words(query))];
   if (!requested.length) return [];
   return results.filter((item) => {
     if (!isFreesoundImportLicense(item.license) || !safeFreesoundPreviewUrl(item.previewUrl, item.id) || !Number.isFinite(item.duration) || item.duration <= 0 || item.duration > (kind === "event" ? 30 : 180)) return false;
+    if (hasUnrequestedChimes(query, item.name)) return false;
     const available = new Set(words(`${item.name} ${(item.tags ?? []).join(" ")}`));
     return requested.every((word) => available.has(word));
   });
@@ -2815,7 +2819,7 @@ function mergeOpeningSoundCues(opening, full, segments, messageLength, lastBound
     if (overlap(left, right)) return true;
     return a !== void 0 && b !== void 0 && a === b && !!left.assetId && left.assetId === right.assetId && Math.abs(left.offset - right.offset) <= 100;
   };
-  const keepOpening = opening.filter((cue) => !full.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate) && (boundaries.get(cue) ?? Infinity) > lastBoundary));
+  const keepOpening = opening.filter((cue) => !full.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(cue, candidate) && !(cue.kind === "event" && cue.action === "play" && cue.assetId !== candidate.assetId) && (boundaries.get(cue) ?? Infinity) > lastBoundary));
   const keepFull = full.filter((cue) => {
     return !keepOpening.some((candidate) => candidate.kind === cue.kind && candidate.action === cue.action && sameLocation(candidate, cue));
   });
@@ -7634,7 +7638,7 @@ function setup(ctx) {
                   logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`);
                   return;
                 }
-                let favorite = cached.find((item) => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}`);
+                let favorite = cached.find((item) => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}` && !hasUnrequestedChimes(suggestion.query, item.name));
                 logAutomaticSound(`${label}: cache ${favorite ? "hit" : "miss"}.`);
                 if (!favorite) {
                   stage = "search";
@@ -8391,8 +8395,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           const waitStarted = Date.now();
           setStatus("Waiting briefly for opening sound cues\u2026");
           const firstSuccessfulPlan = Promise.any([
-            ...[earlySoundPlan, openingSoundPlan].filter((item) => item !== null).map((pending) => pending.then((response) => {
-              if (response.error || !response.result) throw new Error("Sound plan unavailable.");
+            ...[earlySoundPlan, openingSoundPlan, earlyAmbiencePlan].filter((item) => item !== null).map((pending) => pending.then((response) => {
+              if (response.error || !response.result || !response.result.cues?.length) throw new Error("No opening sound cues available.");
               return response;
             })),
             localOpeningReady.then((ready) => {
