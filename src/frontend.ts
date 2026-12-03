@@ -3260,7 +3260,7 @@ export function setup(ctx: SpindleFrontendContext) {
       { value: 'off', label: 'Off', sublabel: 'Do not add inline vocal tags' },
       { value: 'gemini', label: 'Gemini', sublabel: 'Bracketed cues, for example [happy] and [gasp]' },
       { value: 'gemini38', label: 'Gemini 3.8', sublabel: 'Angle-bracket events, for example <sigh> and <short pause>' },
-      { value: 'fish', label: 'Fish S2', sublabel: 'Fish cues, for example [happy] and [laughing]' },
+      { value: 'fish', label: 'Fish S2 / S3', sublabel: 'Fish cues, for example [happy] and [laughing]' },
     ],
     ariaLabel: 'TTS vocal tag style',
     onChange: value => onTtsTagStyleChanged(value),
