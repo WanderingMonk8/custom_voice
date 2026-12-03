@@ -1925,7 +1925,8 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   function makeSpeechVolumeControl(label: string): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
     const control = makeSpeechSpeedControl(label)
-    control.input.min = '-100'; control.input.max = '100'; control.input.step = '5'
+    control.input.min = '0'; control.input.max = '200'; control.input.step = '5'; control.input.value = '100'
+    control.value.textContent = `${label}: 100%`
     return control
   }
   const globalSpeechVolumeControl = makeSpeechVolumeControl('Global speech volume')
@@ -1934,7 +1935,7 @@ export function setup(ctx: SpindleFrontendContext) {
   const globalSpeechSpeedControl = makeSpeechSpeedControl('Global speech speed')
   const volumeHint = document.createElement('div')
   volumeHint.className = 'chat-voice-hint'
-  volumeHint.textContent = 'Global and individual voice adjustments combine. Above 0% amplifies speech and may cause distortion. Changes affect previews and newly generated audio; saved recordings are unchanged until regenerated.'
+  volumeHint.textContent = 'Global and individual voice levels combine. Above 100% amplifies audio and may cause distortion. Changes affect previews and newly generated audio; saved recordings are unchanged until regenerated.'
   const speedHint = document.createElement('div')
   speedHint.className = 'chat-voice-hint'
   speedHint.textContent = 'Speech speed combines the global adjustment with each voice’s adjustment. Changes apply to previews and newly generated audio; saved recordings are unchanged.'
@@ -2643,9 +2644,9 @@ export function setup(ctx: SpindleFrontendContext) {
       .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save speech speed.', 'error'))
   })
   function updateSoundVolumeControl(control: { input: HTMLInputElement; value: HTMLElement }, label: string, volume: number): void {
-    const offset = Math.round((volume - 1) * 100)
-    control.input.value = String(offset)
-    control.value.textContent = `${label}: ${offset > 0 ? '+' : ''}${offset}%`
+    const percent = Math.round(volume * 100)
+    control.input.value = String(percent)
+    control.value.textContent = `${label}: ${percent}%`
   }
   function individualSpeechVolume(chatId: string, id: string): number {
     return speechVolumes[speechSpeedKey(chatId, id)] ?? (id === '@narrator' ? narratorVolume : characterVolume)
@@ -2665,7 +2666,7 @@ export function setup(ctx: SpindleFrontendContext) {
     updateSoundVolumeControl(control, 'Voice volume', individualSpeechVolume(getChatId(), id))
     if (role) roleVolumeControls.set(id, control)
     control.input.addEventListener('input', () => {
-      const value = readSpeechVolume(1 + control.input.valueAsNumber / 100)
+      const value = readSpeechVolume(control.input.valueAsNumber / 100)
       speechVolumes[speechSpeedKey(getChatId(), id)] = value
       volumeSettingsDirty = true
       volumeSettingsRevision++
@@ -2682,7 +2683,7 @@ export function setup(ctx: SpindleFrontendContext) {
     return control.container
   }
   globalSpeechVolumeControl.input.addEventListener('input', () => {
-    globalSpeechVolume = readSpeechVolume(1 + globalSpeechVolumeControl.input.valueAsNumber / 100)
+    globalSpeechVolume = readSpeechVolume(globalSpeechVolumeControl.input.valueAsNumber / 100)
     volumeSettingsDirty = true
     volumeSettingsRevision++
     updateSoundVolumeControl(globalSpeechVolumeControl, 'Global speech volume', globalSpeechVolume)
@@ -2699,7 +2700,7 @@ export function setup(ctx: SpindleFrontendContext) {
     [ambienceSoundVolumeControl, 'ambience', 'Ambience volume'],
   ] as const) {
     control.input.addEventListener('input', () => {
-      const volume = readSoundVolume(1 + control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : DEFAULT_AMBIENCE_VOLUME)
+      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : DEFAULT_AMBIENCE_VOLUME)
       if (kind === 'event') eventSoundVolume = volume
       else if (kind === 'ambience') ambienceSoundVolume = volume
       updateSoundVolumeControl(control, label, volume)
