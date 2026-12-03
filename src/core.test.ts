@@ -1038,6 +1038,8 @@ import {
   applyCustomTtsEmotionCuesWithModulation,
   applyLeadingTtsCues,
   applyFishScopedCue,
+  applyFishScopedCues,
+  applyFishSpeechBeats,
   restoreFishScopedCues,
   expandSpokenTitles,
   applyTtsSpeakerContinuity,
@@ -2589,6 +2591,21 @@ test('scoped Fish cues require one safe, unambiguous exact phrase', () => {
     { tag: 'whisper', phrase: 'calm' },
   ]) assert.equal(applyFishScopedCue(text, cue), text)
   assert.equal(applyFishScopedCue('go go', { tag: 'soft', phrase: 'go' }), 'go go')
+})
+
+test('Fish 3 speech beats are length limited and preserve the original words', () => {
+  const text = '[calm] One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive.'
+  const beats = [{ anchor: 'eight nine', delivery: 'quietly frightened' }, { anchor: 'nineteen twenty', delivery: 'hopeful' }]
+  const result = applyFishSpeechBeats(text, beats, false)
+  assert.equal(result, text.replace('eight nine', '[quietly frightened] eight nine'))
+  assert.equal(applyFishSpeechBeats(text, beats, true), text)
+  assert.equal(applyFishSpeechBeats('One two three.', beats, false), 'One two three.')
+  assert.equal(applyFishSpeechBeats(text, [{ anchor: 'eight nine', delivery: '<bad>' }], false), text)
+})
+
+test('Fish 3 applies bounded, non-overlapping scoped cues', () => {
+  const text = 'Please tell me why you left and where you went.'
+  assert.equal(applyFishScopedCues(text, [{ tag: 'whisper', phrase: 'why you left' }, { tag: 'soft', phrase: 'where you went' }]), 'Please tell me <whisper>why you left</whisper> and where you went.')
 })
 
 test('splitting long speech keeps scoped Fish tags together', () => {

@@ -4109,7 +4109,7 @@ export function setup(ctx: SpindleFrontendContext) {
     ttsTagHint.textContent = ttsTagStyle === 'gemini38'
       ? 'Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose.'
       : ttsTagStyle === 'fish3' && ttsTagPlacement === 'llm'
-        ? 'Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues.'
+        ? 'Uses Fish cues and may add delivery shifts or scoped phrase cues where the speech calls for them. These share the existing LLM request; Jev placement uses standard Fish cues.'
       : ttsTagStyle === 'fish' && ttsTagPlacement === 'llm'
         ? 'Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request.'
         : 'Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.'

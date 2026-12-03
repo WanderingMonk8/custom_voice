@@ -4719,6 +4719,48 @@ function applyFishScopedCue(text, cue) {
   }
   return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`;
 }
+function applyFishSpeechBeats(text, beats, existingModulation) {
+  if (!Array.isArray(beats)) return text;
+  const spoken = text.replace(/\[[^\]]*\]|<[^>]*>/gu, " ");
+  const wordCount = (spoken.match(/[\p{L}\p{N}]+/gu) ?? []).length;
+  const maximum = Math.max(0, (wordCount >= 55 ? 3 : wordCount >= 24 ? 2 : 1) - (existingModulation ? 1 : 0) - 1);
+  const chosen = [];
+  for (const beat of beats.slice(0, 8)) {
+    if (!beat || typeof beat !== "object" || Array.isArray(beat)) continue;
+    const { anchor, delivery } = beat;
+    if (typeof anchor !== "string" || anchor.length < 3 || anchor.length > 100 || /[<>\[\]\r\n]/u.test(anchor)) continue;
+    if (typeof delivery !== "string") continue;
+    const tag = normalizeCustomTtsEmotionTag(delivery);
+    if (!tag || /[<>]/u.test(tag)) continue;
+    const index = text.indexOf(anchor);
+    if (index < 0 || text.indexOf(anchor, index + 1) !== -1) continue;
+    const before = text.slice(0, index);
+    if (before.lastIndexOf("[") > before.lastIndexOf("]") || before.lastIndexOf("<") > before.lastIndexOf(">")) continue;
+    if (index > 0 && /[\p{L}\p{N}]/u.test(text[index - 1])) continue;
+    const wordsBefore = (before.replace(/\[[^\]]*\]|<[^>]*>/gu, " ").match(/[\p{L}\p{N}]+/gu) ?? []).length;
+    if (wordsBefore < 6 || chosen.some((item) => Math.abs(item.index - index) < 30)) continue;
+    if (/<(whisper|emphasis|soft|fast|slow|stress|forceful)>[^<]*$/u.test(before)) continue;
+    chosen.push({ index, tag });
+    if (chosen.length >= maximum) break;
+  }
+  if (!maximum) return text;
+  let result = text;
+  for (const beat of chosen.sort((a, b) => b.index - a.index)) result = `${result.slice(0, beat.index)}[${beat.tag}] ${result.slice(beat.index)}`;
+  return result;
+}
+function applyFishScopedCues(text, cues) {
+  if (!Array.isArray(cues)) return text;
+  const count = (text.replace(/\[[^\]]*\]|<[^>]*>/gu, " ").match(/[\p{L}\p{N}]+/gu) ?? []).length;
+  let result = text;
+  let used = 0;
+  for (const cue of cues.slice(0, 6)) {
+    const next = applyFishScopedCue(result, cue);
+    if (next !== result) used++;
+    result = next;
+    if (used >= (count >= 55 ? 2 : 1)) break;
+  }
+  return result;
+}
 var TTS_TAG_THRESHOLDS = {
   probability: 0.65,
   confidence: 0.6,
@@ -7592,7 +7634,7 @@ async function placeTtsTags(payload, userId) {
     TTS_TAG_PLACEMENT_PROMPT,
     TTS_TAG_FORMAT_PROMPTS[payload.style],
     ...payload.style === "fish" || payload.style === "fish3" ? [TTS_CUSTOM_EMOTION_PROMPT, ...hasModulation ? [TTS_MODULATION_PROMPT] : []] : [],
-    ...payload.style === "fish3" ? ['Optionally add scopedCue to a speech as {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}. Choose at most one brief phrase only when the context clearly supports a local delivery change. Copy the phrase exactly, without cues or markup. Do not insert scoped tags into text. Omit scopedCue if unsure.'] : []
+    ...payload.style === "fish3" ? ['Optionally return speechBeats as an array of {"anchor":"exact words beginning the new beat","delivery":"brief natural-language delivery"} for clear sustained delivery changes beyond any existing modulation marker. Short stable lines need none; use at most one for a speech of 24-54 words or two for 55+ words, and fewer when an existing modulation already applies. Also optionally return scopedCues as an array of {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}, at most one on short lines and two on long lines. Use scoped cues for brief localized changes and speech beats for sustained changes. Use dialogue and nearby narration as evidence, not an obligation to add cues. Copy anchors and phrases exactly without cues or markup. Never place these additions in text. Omit either array if unsure.'] : []
   ].join("\n");
   const connectionId = payload.connectionId || await resolveGenerationConnection(userId);
   const response = await spindle.generate.quiet({
@@ -7651,7 +7693,9 @@ async function placeTtsTags(payload, userId) {
       text: speech.text,
       ...typeof speech.emotionTag === "string" ? { emotionTag: speech.emotionTag } : {},
       ...typeof speech.modulationTag === "string" ? { modulationTag: speech.modulationTag } : {},
-      ...speech.scopedCue ? { scopedCue: speech.scopedCue } : {}
+      ...speech.scopedCue ? { scopedCue: speech.scopedCue } : {},
+      ...speech.scopedCues ? { scopedCues: speech.scopedCues } : {},
+      ...speech.speechBeats ? { speechBeats: speech.speechBeats } : {}
     });
   }
   const placements = [];
@@ -7678,7 +7722,7 @@ async function placeTtsTags(payload, userId) {
     ) : applyCustomTtsEmotionCues(prepared, customTag, item.styles, style) : applyLeadingTtsCues(prepared, item.emotions, item.styles, style) : prepared;
     placements.push({
       id: item.id,
-      text: payload.style === "fish3" ? applyFishScopedCue(text2, output.scopedCue) : text2,
+      text: payload.style === "fish3" ? applyFishScopedCues(applyFishSpeechBeats(text2, output.speechBeats, !!effectiveModulation), output.scopedCues ?? (output.scopedCue ? [output.scopedCue] : [])) : text2,
       ...customTag ? { emotionTag: customTag } : {},
       ...effectiveModulation ? { modulationTag: effectiveModulation } : {}
     });
