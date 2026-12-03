@@ -16,6 +16,7 @@ import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSo
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
+import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
 class FakeSoundStorage implements SoundUserStorage {
@@ -1036,6 +1037,8 @@ import {
   applyCustomTtsEmotionCues,
   applyCustomTtsEmotionCuesWithModulation,
   applyLeadingTtsCues,
+  applyFishScopedCue,
+  restoreFishScopedCues,
   expandSpokenTitles,
   applyTtsSpeakerContinuity,
   applyTtsTagSelections,
@@ -2574,6 +2577,37 @@ test('carries a Fish modulation through later sentences', () => {
     ),
     '[quietly relieved] [whispering] Wait. [quietly relieved] [whispering] [gasp] You heard [desperate but controlled] [whispering] that too? [desperate but controlled] [whispering] It changes everything.',
   )
+})
+
+test('scoped Fish cues require one safe, unambiguous exact phrase', () => {
+  const text = '[calm] Please go quietly now.'
+  assert.equal(applyFishScopedCue(text, { tag: 'whisper', phrase: 'go quietly' }), '[calm] Please <whisper>go quietly</whisper> now.')
+  for (const cue of [
+    { tag: 'angry', phrase: 'go quietly' },
+    { tag: 'whisper', phrase: 'missing' },
+    { tag: 'whisper', phrase: '[calm]' },
+    { tag: 'whisper', phrase: 'calm' },
+  ]) assert.equal(applyFishScopedCue(text, cue), text)
+  assert.equal(applyFishScopedCue('go go', { tag: 'soft', phrase: 'go' }), 'go go')
+})
+
+test('splitting long speech keeps scoped Fish tags together', () => {
+  const text = `${'Some words '.repeat(8)}<whisper>${'quiet words '.repeat(12)}</whisper> ${'More words '.repeat(10)}`
+  const chunks = splitLargeVoicePlanSegments([{ text, voice: 'v' }], 100)
+  assert.ok(chunks.length > 1)
+  assert.ok(chunks.every(chunk => chunk.text.includes('<whisper>') === chunk.text.includes('</whisper>')))
+})
+
+test('restores authored Fish scopes only when their phrase maps unambiguously', () => {
+  const plan = [{ text: 'Please keep this secret.' }, { text: 'Say hello.' }]
+  restoreFishScopedCues(plan, 'Please <whisper>keep this secret</whisper>. Say hello.', '')
+  assert.equal(plan[0].text, 'Please <whisper>keep this secret</whisper>.')
+  const ambiguous = [{ text: 'hello' }, { text: 'hello' }]
+  restoreFishScopedCues(ambiguous, '<soft>hello</soft> hello', '')
+  assert.deepEqual(ambiguous, [{ text: 'hello' }, { text: 'hello' }])
+  const skipped = [{ text: 'secret' }]
+  restoreFishScopedCues(skipped, '<notes><whisper>secret</whisper></notes> secret', 'notes')
+  assert.equal(skipped[0].text, 'secret')
 })
 
 test('validates a Fish modulation marker without treating it as spoken text', () => {
@@ -6025,6 +6059,31 @@ test('debug report download includes the full log and cleans up the temporary UR
   assert.equal(revoked, 'blob:report')
 })
 
+test('explicit speaker tag examples support named attributes and both closing forms', () => {
+  const settings = '<lumiaooc name="Example"> Hello world! <lumiaooc> : name, <aside speaker="X"> hi </aside> : speaker'
+  assert.deepEqual(explicitSpeakerTagRules(settings), [{ tag: 'lumiaooc', attribute: 'name' }, { tag: 'aside', attribute: 'speaker' }])
+  assert.deepEqual(explicitSpeakerTagRules('<lumiaooc> : name, <aside> : speaker'), [{ tag: 'lumiaooc', attribute: 'name' }, { tag: 'aside', attribute: 'speaker' }])
+  const raw = 'Before. <lumiaooc name="Lumia">Hello world!</lumiaooc> Middle. <aside speaker="Other">Hello world!</aside> After.'
+  const segments = [{ text: 'Before. Hello world! Middle. Hello world! After.', speakerId: null }]
+  const result = applyExplicitSpeakerTags(raw, '', settings, segments, [{ id: 'known', name: 'Lumia' }])
+  assert.deepEqual(result.map(item => [item.text, item.speakerId]), [['Before.', null], ['Hello world!', 'known'], ['Middle.', null], ['Hello world!', 'unconfigured:other'], ['After.', null]])
+  const repeated = applyExplicitSpeakerTags('<lumiaooc name="Lumia">Hello world!<lumiaooc>', '', settings, [{ text: 'Hello world!', speakerId: null }], [{ id: 'known', name: 'Lumia' }])
+  assert.equal(repeated[0].speakerId, 'known')
+  assert.deepEqual(applyExplicitSpeakerTags(raw, '', '', segments, []), segments)
+  assert.throws(() => applyExplicitSpeakerTags(raw, '', settings, [{ text: 'unrelated', speakerId: null }], []), /safely align/)
+  const filtered = applyExplicitSpeakerTags(raw, 'lumiaooc', settings, [{ text: 'Before. Middle. Hello world! After.', speakerId: null }], [])
+  assert.equal(filtered.filter(item => item.speakerId === 'unconfigured:other').length, 1)
+})
+
+test('native Lumia OOC blocks use their dedicated identity without a custom rule', () => {
+  const raw = 'Story. <lumia_ooc>Here is my comment.</lumia_ooc> More story.'
+  const result = applyExplicitSpeakerTags(raw, '', '', [{ text: 'Story. Here is my comment. More story.', speakerId: null }], [])
+  assert.deepEqual(result.map(item => [item.text, item.speakerId]), [['Story.', null], ['Here is my comment.', LUMIA_OOC_SPEAKER_ID], ['More story.', null]])
+  const named = applyExplicitSpeakerTags('<lumia_ooc name="Lumia">Hello.</lumia_ooc>', '', '', [{ text: 'Hello.', speakerId: null }], [{ id: 'lumia', name: 'Lumia' }])
+  assert.equal(named[0].speakerId, 'lumia')
+  assert.deepEqual(applyExplicitSpeakerTags(raw, 'lumia_ooc', '', [{ text: 'Story. More story.', speakerId: null }], []), [{ text: 'Story. More story.', speakerId: null }])
+})
+
 test('autoplay deadline waits and can be cancelled without blocking the queue', async () => {
   const alreadyAborted = new AbortController()
   alreadyAborted.abort()
@@ -6844,6 +6903,19 @@ test('persists the dedicated user voice in extension metadata', () => {
   assert.equal(restored.userVoice, 'persona-voice')
   assert.equal(restored.useGlobalNarratorVoice, false)
   assert.equal(restored.useGlobalUserVoice, false)
+})
+
+test('Lumia OOC chat voice and global preference survive configuration round trips', () => {
+  const metadata = applyConfigToMetadata({}, {
+    version: 7, messageLimit: 20, connectionId: 'tts', narratorVoice: '', userVoice: '',
+    useGlobalNarratorVoice: true, useGlobalUserVoice: true,
+    lumiaOocVoice: 'lumia-voice', useGlobalLumiaOocVoice: false,
+    characterVoices: {}, detectedCharacters: [], managedCharacterIds: [], parsedMessages: {},
+  })
+  const restored = readConfig(metadata, [])
+  assert.equal(restored.lumiaOocVoice, 'lumia-voice')
+  assert.equal(restored.useGlobalLumiaOocVoice, false)
+  assert.equal(readConfig({}, []).useGlobalLumiaOocVoice ?? true, true)
 })
 
 test('routes explicitly attributed user-persona dialogue to the dedicated speaker role', () => {

@@ -6,6 +6,7 @@ import { MAX_FAVORITE_SOUND_BYTES, MAX_FAVORITE_SOUND_SECONDS, SOUND_TRANSFER_CH
 import { SoundPreviewCache } from './sound-preview-cache'
 import { SoundLoadQueue } from './sound-load-queue'
 import { downloadDebugReport } from './debug-report'
+import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
@@ -45,6 +46,7 @@ import {
   readAutoplayDelaySeconds,
   readAutomaticVoicePreferences,
   resolveGlobalTtsConnection,
+  restoreFishScopedCues,
   encodeConcatenatedWav,
   expiredSavedAudioRecords,
   expandSpokenTitles,
@@ -251,6 +253,8 @@ interface ActiveChatState {
   userVoice: string
   useGlobalNarratorVoice: boolean
   useGlobalUserVoice: boolean
+  lumiaOocVoice?: string
+  useGlobalLumiaOocVoice?: boolean
   cardCharacterIds: string[]
   castScanned: boolean
   ghosts: GhostVoice[]
@@ -442,8 +446,9 @@ interface PlaybackPreferences {
   saveGeneratedAudio: boolean
   savedAudioLimit: number
   skippedTrackerTags: string
+  explicitSpeakerTags: string
   speakerParsingMode: 'off' | 'ambiguous'
-  ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish'
+  ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' | 'fish3'
   ttsTagPlacement: 'jev' | 'llm'
   tagLlmConnectionId: string
   tagLlmModel: string
@@ -459,6 +464,7 @@ interface PlaybackPreferences {
   skipNarration: boolean
   defaultNarratorVoice: string
   defaultUserVoice: string
+  lumiaOocVoice: string
   favoriteVoices: FavoriteVoice[]
   fishApiKey: string
   communityVoicePool: FavoriteVoice[]
@@ -532,6 +538,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     saveGeneratedAudio: true,
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: '',
+    explicitSpeakerTags: '',
     speakerParsingMode: 'ambiguous',
     ttsTagStyle: 'off',
     ttsTagPlacement: 'jev',
@@ -548,6 +555,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     skipNarration: false,
     defaultNarratorVoice: '',
     defaultUserVoice: '',
+    lumiaOocVoice: '',
     favoriteVoices: [],
     fishApiKey: '',
     communityVoicePool: [],
@@ -565,6 +573,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
   const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === 'gemini'
     || row.value?.chatVoiceTtsTagStyle === 'gemini38'
     || row.value?.chatVoiceTtsTagStyle === 'fish'
+    || row.value?.chatVoiceTtsTagStyle === 'fish3'
     ? row.value.chatVoiceTtsTagStyle
     : 'off'
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === 'llm' ? 'llm' : 'jev'
@@ -586,6 +595,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     skippedTrackerTags: typeof row.value?.chatVoiceSkippedTrackerTags === 'string'
       ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4_000)
       : '',
+    explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === 'string' ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4_000) : '',
     speakerParsingMode,
     ttsTagStyle,
     ttsTagPlacement,
@@ -622,6 +632,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     defaultUserVoice: typeof row.value?.chatVoiceDefaultUserVoice === 'string'
       ? row.value.chatVoiceDefaultUserVoice.trim().slice(0, 512)
       : '',
+    lumiaOocVoice: typeof row.value?.chatVoiceLumiaOocVoice === 'string' ? row.value.chatVoiceLumiaOocVoice.trim().slice(0, 512) : '',
     favoriteVoices: readFavoriteVoices(row.value?.chatVoiceFavoriteVoices),
     fishApiKey: typeof row.value?.chatVoiceFishApiKey === 'string'
       ? row.value.chatVoiceFishApiKey.trim().slice(0, 512)
@@ -696,7 +707,7 @@ function saveLlmParsingPreferences(
 }
 
 function saveTtsTagPreferences(
-  style: 'off' | 'gemini' | 'gemini38' | 'fish',
+  style: PlaybackPreferences['ttsTagStyle'],
   placement: 'jev' | 'llm',
   connectionId: string,
   model: string,
@@ -1394,6 +1405,7 @@ export function setup(ctx: SpindleFrontendContext) {
   scanButton.disabled = true
   scanRow.append(scanButton)
   const skippedTagsField = createField('Skipped text and tags (global)')
+  const explicitSpeakerTagsField = createField('Explicit speaker tags (global)')
   const speakerParsingField = createField('Jev speaker assignment (global)')
   const ttsTagField = createField('TTS vocal tags (global)')
   const ttsTagPlacementField = createField('Vocal tag placement')
@@ -1401,6 +1413,7 @@ export function setup(ctx: SpindleFrontendContext) {
   const tagLlmModelField = createField('Vocal tag model (optional)')
   const narratorField = createField('Narrator voice')
   const userVoiceField = createField('User voice')
+  const lumiaOocVoiceField = createField('Lumia / OOC voice')
 
   function addDefaultRoleToggle(
     field: ReturnType<typeof createField>,
@@ -1413,7 +1426,7 @@ export function setup(ctx: SpindleFrontendContext) {
     title.textContent = titleText
     const titleGroup = document.createElement('span')
     titleGroup.className = 'chat-voice-character-title'
-    const preview = createCastPreviewButton(() => titleText, () => titleText === 'Narrator voice' ? narratorInput.getValue() : userVoiceInput.getValue())
+    const preview = createCastPreviewButton(() => titleText, () => titleText === 'Narrator voice' ? narratorInput.getValue() : titleText === 'User voice' ? userVoiceInput.getValue() : lumiaOocInput.getValue())
     titleGroup.append(preview, title)
     const toggle = document.createElement('label')
     toggle.className = 'chat-voice-role-default'
@@ -1437,6 +1450,7 @@ export function setup(ctx: SpindleFrontendContext) {
     'User voice',
     'Use the global user voice for this chat',
   )
+  const lumiaOocDefaultToggle = addDefaultRoleToggle(lumiaOocVoiceField, 'Lumia / OOC voice', 'Use the global Lumia OOC voice for this chat')
   const routingHint = document.createElement('div')
   routingHint.className = 'chat-voice-hint'
   routingHint.textContent = 'Scan reads the character card, not chat history. During playback, Jev uses Lumiverse’s default Decision connection to classify paragraph and dialogue identities; everything outside quotes uses the narrator voice.'
@@ -2071,6 +2085,7 @@ export function setup(ctx: SpindleFrontendContext) {
     connectionField.field,
     scanField.field,
     skippedTagsField.field,
+    explicitSpeakerTagsField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
@@ -2080,6 +2095,7 @@ export function setup(ctx: SpindleFrontendContext) {
   castSection.body.append(
     narratorField.field,
     userVoiceField.field,
+    lumiaOocVoiceField.field,
     routingHint,
     addNpcField.field,
     characterTitle,
@@ -2290,6 +2306,11 @@ export function setup(ctx: SpindleFrontendContext) {
   let globalConnectionVersion = 0
   let defaultNarratorVoice = ''
   let defaultUserVoice = ''
+  let localLumiaOocVoice = ''
+  let useGlobalLumiaOocVoice = true
+  let lumiaOocVoice = ''
+  let lumiaOocVoiceDirty = false
+  let lumiaOocVoiceSaveTimer: ReturnType<typeof setTimeout> | null = null
   let favoriteVoices: FavoriteVoice[] = []
   let favoritesSaving = false
   let editingFavoriteVoiceId: string | null = null
@@ -2350,8 +2371,11 @@ export function setup(ctx: SpindleFrontendContext) {
   let skippedTrackerTagsDirty = false
   let savingSkippedTrackerTags = false
   let skippedTrackerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
+  let explicitSpeakerTags = ''
+  let explicitSpeakerTagsDirty = false
+  let explicitSpeakerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let speakerParsingMode: 'off' | 'ambiguous' = 'ambiguous'
-  let ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' = 'off'
+  let ttsTagStyle: PlaybackPreferences['ttsTagStyle'] = 'off'
   let ttsTagPlacement: 'jev' | 'llm' = 'jev'
   let tagLlmConnectionId = ''
   let tagLlmModel = ''
@@ -3109,11 +3133,14 @@ export function setup(ctx: SpindleFrontendContext) {
 
   const narratorEditSlot = document.createElement('div')
   const userEditSlot = document.createElement('div')
+  const lumiaOocEditSlot = document.createElement('div')
   narratorEditSlot.hidden = true
   userEditSlot.hidden = true
+  lumiaOocEditSlot.hidden = true
   const narratorVoiceDisplay = document.createElement('button')
   const userVoiceDisplay = document.createElement('button')
-  for (const [display, role] of [[narratorVoiceDisplay, 'narrator'], [userVoiceDisplay, 'user']] as const) {
+  const lumiaOocDisplay = document.createElement('button')
+  for (const [display, role] of [[narratorVoiceDisplay, 'narrator'], [userVoiceDisplay, 'user'], [lumiaOocDisplay, 'Lumia OOC']] as const) {
     display.type = 'button'
     display.className = 'chat-voice-selected-voice'
     display.setAttribute('aria-label', `Selected ${role} voice; press Enter to edit voice ID`)
@@ -3121,7 +3148,8 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   narratorField.slot.append(narratorVoiceDisplay, narratorEditSlot)
   userVoiceField.slot.append(userVoiceDisplay, userEditSlot)
-  let editingRoleVoice: 'narrator' | 'user' | null = null
+  lumiaOocVoiceField.slot.append(lumiaOocDisplay, lumiaOocEditSlot)
+  let editingRoleVoice: 'narrator' | 'user' | 'lumia' | null = null
 
   const narratorInput = ctx.components.mountTextInput(narratorEditSlot, {
     value: '', placeholder: 'Enter the narrator voice name or ID',
@@ -3155,8 +3183,30 @@ export function setup(ctx: SpindleFrontendContext) {
     },
   })
 
+  const lumiaOocInput = ctx.components.mountTextInput(lumiaOocEditSlot, {
+    value: '', placeholder: 'Enter the Lumia/OOC voice name or ID', ariaLabel: 'Lumia OOC voice', disabled: true,
+    onChange: () => {
+      if (applyingState) return
+      updateRoleVoiceDisplays()
+      if (useGlobalLumiaOocVoice) { lumiaOocVoice = lumiaOocInput.getValue(); scheduleLumiaOocSave() }
+      else { localLumiaOocVoice = lumiaOocInput.getValue(); markChanged() }
+    },
+  })
+  function scheduleLumiaOocSave(): void {
+    lumiaOocVoiceDirty = true
+    if (lumiaOocVoiceSaveTimer) clearTimeout(lumiaOocVoiceSaveTimer)
+    lumiaOocVoiceSaveTimer = setTimeout(() => { lumiaOocVoiceSaveTimer = null; void saveLumiaOocVoice(lumiaOocVoice) }, 350)
+  }
+  async function saveLumiaOocVoice(value: string): Promise<void> {
+    try {
+      await updateVoiceSettings(current => ({ ...current, chatVoiceLumiaOocVoice: value.trim().slice(0, 512) }))
+      if (lumiaOocVoice === value) lumiaOocVoiceDirty = false
+      setStatus('Global Lumia/OOC voice saved.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save Lumia/OOC voice.', 'error') }
+  }
+
   function updateRoleVoiceDisplays(): void {
-    for (const [display, input] of [[narratorVoiceDisplay, narratorInput], [userVoiceDisplay, userVoiceInput]] as const) {
+    for (const [display, input] of [[narratorVoiceDisplay, narratorInput], [userVoiceDisplay, userVoiceInput], [lumiaOocDisplay, lumiaOocInput]] as const) {
       const voiceId = input.getValue().trim()
       display.textContent = favoriteVoices.find(voice => voice.id === voiceId)?.name || voiceId || 'Connection default voice'
       display.title = voiceId ? `Voice ID: ${voiceId}. Click to edit.` : 'Click to enter a voice ID.'
@@ -3164,7 +3214,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
 
-  function bindRoleVoiceEditor(role: 'narrator' | 'user', display: HTMLButtonElement, slot: HTMLDivElement, input: SpindleTextInputHandle): void {
+  function bindRoleVoiceEditor(role: 'narrator' | 'user' | 'lumia', display: HTMLButtonElement, slot: HTMLDivElement, input: SpindleTextInputHandle): void {
     const begin = () => {
       if (!activeChat) return
       editingRoleVoice = role
@@ -3192,8 +3242,9 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   bindRoleVoiceEditor('narrator', narratorVoiceDisplay, narratorEditSlot, narratorInput)
   bindRoleVoiceEditor('user', userVoiceDisplay, userEditSlot, userVoiceInput)
+  bindRoleVoiceEditor('lumia', lumiaOocDisplay, lumiaOocEditSlot, lumiaOocInput)
 
-  function createRoleFavoritePicker(role: 'narrator' | 'user'): HTMLSelectElement {
+  function createRoleFavoritePicker(role: 'narrator' | 'user' | 'lumia'): HTMLSelectElement {
     const picker = document.createElement('select')
     picker.className = 'chat-voice-favorite-select'
     picker.style.marginTop = '7px'
@@ -3202,26 +3253,36 @@ export function setup(ctx: SpindleFrontendContext) {
     picker.addEventListener('change', () => {
       const voice = picker.value
       if (!voice || !activeChat) return
-      const input = role === 'narrator' ? narratorInput : userVoiceInput
+      const input = role === 'narrator' ? narratorInput : role === 'user' ? userVoiceInput : lumiaOocInput
       input.update({ value: voice })
       updateRoleVoiceDisplays()
       picker.value = ''
       if (role === 'narrator') {
         if (useGlobalNarratorVoice) { defaultNarratorVoice = voice; scheduleGlobalRoleVoiceSave('narrator') }
         else { localNarratorVoice = voice; markChanged() }
-      } else {
+      } else if (role === 'user') {
         if (useGlobalUserVoice) { defaultUserVoice = voice; scheduleGlobalRoleVoiceSave('user') }
         else { localUserVoice = voice; markChanged() }
+      } else {
+        if (useGlobalLumiaOocVoice) { lumiaOocVoice = voice; scheduleLumiaOocSave() }
+        else { localLumiaOocVoice = voice; markChanged() }
       }
     })
     return picker
   }
   const narratorFavoritePicker = createRoleFavoritePicker('narrator')
   const userFavoritePicker = createRoleFavoritePicker('user')
+  const lumiaOocFavoritePicker = createRoleFavoritePicker('lumia')
   narratorField.slot.appendChild(narratorFavoritePicker)
   userVoiceField.slot.appendChild(userFavoritePicker)
+  lumiaOocVoiceField.slot.appendChild(lumiaOocFavoritePicker)
+  const lumiaOocHint = document.createElement('div')
+  lumiaOocHint.className = 'chat-voice-hint'
+  lumiaOocHint.textContent = 'Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.'
+  lumiaOocVoiceField.slot.appendChild(lumiaOocHint)
   favoritePickers.add(narratorFavoritePicker)
   favoritePickers.add(userFavoritePicker)
+  favoritePickers.add(lumiaOocFavoritePicker)
 
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: '',
@@ -3234,6 +3295,27 @@ export function setup(ctx: SpindleFrontendContext) {
   skippedTagsHint.className = 'chat-voice-hint'
   skippedTagsHint.textContent = 'Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.'
   skippedTagsField.slot.append(skippedTagsHint)
+  const explicitSpeakerTagsInput = ctx.components.mountTextArea(explicitSpeakerTagsField.slot, {
+    value: '', placeholder: '<lumiaooc> : name', rows: 2,
+    ariaLabel: 'Explicit speaker tag examples and name attributes',
+    onChange: () => {
+      explicitSpeakerTags = explicitSpeakerTagsInput.getValue().slice(0, 4_000)
+      explicitSpeakerTagsDirty = true
+      if (explicitSpeakerTagsSaveTimer) clearTimeout(explicitSpeakerTagsSaveTimer)
+      explicitSpeakerTagsSaveTimer = setTimeout(() => { explicitSpeakerTagsSaveTimer = null; void saveExplicitSpeakerTags(explicitSpeakerTags) }, 500)
+    },
+  })
+  const explicitSpeakerTagsHint = document.createElement('div')
+  explicitSpeakerTagsHint.className = 'chat-voice-hint'
+  explicitSpeakerTagsHint.textContent = 'Use these rules when a tag identifies who is speaking. The enclosed text is played in that speaker’s voice, without reading the tag aloud. For example, for <lumiaooc name="Lumia">Hello!</lumiaooc>, enter <lumiaooc> : name — the tag is lumiaooc and the attribute holding the speaker’s name is name. Separate multiple rules with commas. Standard closing tags and repeated opening tags are supported. <lumia_ooc> is built in and does not need a rule.'
+  explicitSpeakerTagsField.slot.append(explicitSpeakerTagsHint)
+  async function saveExplicitSpeakerTags(value: string): Promise<void> {
+    try {
+      await updateVoiceSettings(current => ({ ...current, chatVoiceExplicitSpeakerTags: value }))
+      if (explicitSpeakerTags === value) explicitSpeakerTagsDirty = false
+      setStatus('Explicit speaker tags saved.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save explicit speaker tags.', 'error') }
+  }
 
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
     value: 'ambiguous',
@@ -3261,6 +3343,7 @@ export function setup(ctx: SpindleFrontendContext) {
       { value: 'gemini', label: 'Gemini', sublabel: 'Bracketed cues, for example [happy] and [gasp]' },
       { value: 'gemini38', label: 'Gemini 3.8', sublabel: 'Angle-bracket events, for example <sigh> and <short pause>' },
       { value: 'fish', label: 'Fish S2', sublabel: 'Fish cues, for example [happy] and [laughing]' },
+      { value: 'fish3', label: 'Fish S3 / Drama 3', sublabel: 'Fish cues with optional scoped delivery' },
     ],
     ariaLabel: 'TTS vocal tag style',
     onChange: value => onTtsTagStyleChanged(value),
@@ -3402,6 +3485,8 @@ export function setup(ctx: SpindleFrontendContext) {
       userVoice: forSave ? localUserVoice : userVoiceInput.getValue(),
       useGlobalNarratorVoice,
       useGlobalUserVoice,
+      lumiaOocVoice: forSave ? localLumiaOocVoice : lumiaOocInput.getValue(),
+      useGlobalLumiaOocVoice,
       characterVoices: Object.fromEntries(
         [...characterInputs.entries()].map(([id, input]) => [id, input.getValue()]),
       ),
@@ -3437,8 +3522,10 @@ export function setup(ctx: SpindleFrontendContext) {
   function updateRoleDefaultControls(): void {
     narratorDefaultToggle.checked = useGlobalNarratorVoice
     userDefaultToggle.checked = useGlobalUserVoice
+    lumiaOocDefaultToggle.checked = useGlobalLumiaOocVoice
     narratorDefaultToggle.disabled = !activeChat
     userDefaultToggle.disabled = !activeChat
+    lumiaOocDefaultToggle.disabled = !activeChat
   }
 
   function scheduleGlobalRoleVoiceSave(role: 'narrator' | 'user'): void {
@@ -3483,6 +3570,14 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   narratorDefaultToggle.addEventListener('change', onNarratorDefaultChange)
   userDefaultToggle.addEventListener('change', onUserDefaultChange)
+  const onLumiaOocDefaultChange = () => {
+    useGlobalLumiaOocVoice = lumiaOocDefaultToggle.checked
+    lumiaOocInput.update({ value: useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice })
+    updateRoleVoiceDisplays()
+    updateRoleDefaultControls()
+    markChanged()
+  }
+  lumiaOocDefaultToggle.addEventListener('change', onLumiaOocDefaultChange)
 
   function updatePlaybackButtons() {
     const buttons = hostDocument.querySelectorAll<HTMLButtonElement>('button')
@@ -3528,7 +3623,7 @@ export function setup(ctx: SpindleFrontendContext) {
         messageId,
         requestId,
         mode: preferences.speakerParsingMode,
-        tagStyle: preferences.ttsTagStyle,
+        tagStyle: preferences.ttsTagStyle === 'fish3' ? 'fish' : preferences.ttsTagStyle,
         tagPlacement: preferences.ttsTagPlacement,
         tagLlmConnectionId: preferences.tagLlmConnectionId,
         tagLlmModel: preferences.tagLlmModel,
@@ -3598,6 +3693,7 @@ export function setup(ctx: SpindleFrontendContext) {
   function speakerDebugName(speakerId: string | null, speakers: Array<{ id: string; name: string }>): string {
     if (speakerId === null) return 'narrator'
     if (speakerId === USER_SPEAKER_ID) return 'user persona'
+    if (speakerId === LUMIA_OOC_SPEAKER_ID) return 'Lumia/OOC'
     if (speakerId === UNCAST_SPEAKER_ID) return 'uncast character'
     if (speakerId === UNRESOLVED_SPEAKER_ID) return 'unresolved speech'
     const speaker = speakers.find(candidate => candidate.id === speakerId)
@@ -4012,6 +4108,8 @@ export function setup(ctx: SpindleFrontendContext) {
   function updateTtsTagControls(): void {
     ttsTagHint.textContent = ttsTagStyle === 'gemini38'
       ? 'Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose.'
+      : ttsTagStyle === 'fish3' && ttsTagPlacement === 'llm'
+        ? 'Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues.'
       : ttsTagStyle === 'fish' && ttsTagPlacement === 'llm'
         ? 'Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request.'
         : 'Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.'
@@ -4054,7 +4152,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   function onTtsTagStyleChanged(value: string): void {
-    ttsTagStyle = value === 'gemini' || value === 'gemini38' || value === 'fish' ? value : 'off'
+    ttsTagStyle = value === 'gemini' || value === 'gemini38' || value === 'fish' || value === 'fish3' ? value : 'off'
     ttsTagPicker.update({ value: ttsTagStyle })
     updateTtsTagControls()
     scheduleLlmSettingsSave()
@@ -4296,6 +4394,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const config = collectConfig()
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
+    if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
     if (!ownsStartup()) return
     if (savingSoundVolumes) {
       preferences.eventSoundVolume = eventSoundVolume
@@ -4730,7 +4829,8 @@ export function setup(ctx: SpindleFrontendContext) {
         review = { segments: localSegments, usedLlm: null, failed: true }
         setStatus('Historical speaker lookup unavailable; using the message-local parser.')
       }
-      const reviewedSegments = review.segments
+      const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers)
+      config.characterVoices[LUMIA_OOC_SPEAKER_ID] = config.lumiaOocVoice
       updateSpeakerDebugLog(
         messageId,
         message.is_user,
@@ -4851,7 +4951,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (
           segment.ttsTag
           && (
-            preferences.ttsTagStyle === 'fish'
+            (preferences.ttsTagStyle === 'fish' || preferences.ttsTagStyle === 'fish3')
             || segment.ttsTag.sounds.length > 0
             || segment.ttsTag.pauses.length > 0
           )
@@ -4937,7 +5037,7 @@ export function setup(ctx: SpindleFrontendContext) {
         && preferences.ttsTagPlacement === 'llm'
         && tagSources.size > 0
       ) {
-        const placementStyle = preferences.ttsTagStyle as 'gemini' | 'gemini38' | 'fish'
+        const placementStyle = preferences.ttsTagStyle as Exclude<PlaybackPreferences['ttsTagStyle'], 'off'>
         appendSpeakerDebugLog(
           `\nTTS tag placement: style=${placementStyle}, mode=llm, `
             + `speeches=${tagSources.size}, `
@@ -5125,6 +5225,9 @@ export function setup(ctx: SpindleFrontendContext) {
           appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`)
           plan.splice(0, plan.length, ...narrationPlan)
         }
+      }
+      if (preferences.ttsTagStyle === 'fish3') {
+        restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags)
       }
       if (plan.length === 0) throw new Error('This message has no playable narration or dialogue.')
       if (preferences.speakerAssignmentDebug) {
@@ -6568,7 +6671,7 @@ export function setup(ctx: SpindleFrontendContext) {
   autoVoicePoolRefresh.addEventListener('click', () => void refreshCommunitySnapshot())
 
   function communityIsAvailable(): boolean {
-    return ttsTagStyle === 'fish'
+    return ttsTagStyle === 'fish' || ttsTagStyle === 'fish3'
   }
 
   function updateVoicesTabs(): void {
@@ -6826,6 +6929,7 @@ export function setup(ctx: SpindleFrontendContext) {
     favoritePickers.clear()
     favoritePickers.add(narratorFavoritePicker)
     favoritePickers.add(userFavoritePicker)
+    favoritePickers.add(lumiaOocFavoritePicker)
     characterList.replaceChildren()
     const ghosts = activeChat ? activeGhostVoices(activeChat.ghosts ?? [], activeChat.assistantMessageIds ?? [], activeChat.assistantMessageIds?.at(-1) ?? '', ghostVoiceLifetime) : []
     if (characters.length === 0 && ghosts.length === 0) {
@@ -7091,8 +7195,10 @@ export function setup(ctx: SpindleFrontendContext) {
       editingRoleVoice = null
       narratorEditSlot.hidden = true
       userEditSlot.hidden = true
+      lumiaOocEditSlot.hidden = true
       narratorVoiceDisplay.hidden = false
       userVoiceDisplay.hidden = false
+      lumiaOocDisplay.hidden = false
     }
     activeChat = next
     context.textContent = next ? `Active chat: ${next.name}` : 'Open a chat to configure its voices.'
@@ -7106,8 +7212,10 @@ export function setup(ctx: SpindleFrontendContext) {
     scanButton.disabled = !next || scanning
     if (!keepRoleEditor || editingRoleVoice !== 'narrator') localNarratorVoice = next?.narratorVoice ?? ''
     if (!keepRoleEditor || editingRoleVoice !== 'user') localUserVoice = next?.userVoice ?? ''
+    if (!keepRoleEditor || editingRoleVoice !== 'lumia') localLumiaOocVoice = next?.lumiaOocVoice ?? ''
     useGlobalNarratorVoice = next?.useGlobalNarratorVoice ?? true
     useGlobalUserVoice = next?.useGlobalUserVoice ?? true
+    useGlobalLumiaOocVoice = next?.useGlobalLumiaOocVoice ?? true
     if (!keepRoleEditor || editingRoleVoice !== 'narrator') narratorInput.update({
       value: next ? (useGlobalNarratorVoice ? defaultNarratorVoice : localNarratorVoice) : '',
       disabled: !next,
@@ -7116,6 +7224,7 @@ export function setup(ctx: SpindleFrontendContext) {
       value: next ? (useGlobalUserVoice ? defaultUserVoice : localUserVoice) : '',
       disabled: !next,
     })
+    if (!keepRoleEditor || editingRoleVoice !== 'lumia') lumiaOocInput.update({ value: next ? (useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice) : '', disabled: !next })
     addNpcInput.update({ value: '', disabled: !next })
     addNpcButton.disabled = !next
     if (!keepVoiceEditor) renderCharacters(next?.characters ?? [])
@@ -7170,6 +7279,7 @@ export function setup(ctx: SpindleFrontendContext) {
       if (!userGlobalSaveTimer && !savingUserGlobalVoice) {
         defaultUserVoice = preferences.defaultUserVoice
       }
+      if (!lumiaOocVoiceDirty) lumiaOocVoice = preferences.lumiaOocVoice
       if (activeChat) {
         if (editingRoleVoice !== 'narrator') narratorInput.update({
           value: useGlobalNarratorVoice ? defaultNarratorVoice : localNarratorVoice,
@@ -7179,6 +7289,7 @@ export function setup(ctx: SpindleFrontendContext) {
           value: useGlobalUserVoice ? defaultUserVoice : localUserVoice,
           disabled: false,
         })
+        if (editingRoleVoice !== 'lumia') lumiaOocInput.update({ value: useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice, disabled: false })
       }
       updateRoleVoiceDisplays()
       updateRoleDefaultControls()
@@ -7193,6 +7304,10 @@ export function setup(ctx: SpindleFrontendContext) {
       if (!savingSkippedTrackerTags && !skippedTrackerTagsDirty) {
         skippedTrackerTags = preferences.skippedTrackerTags
         skippedTrackerTagsInput.update({ value: skippedTrackerTags })
+      }
+      if (!explicitSpeakerTagsDirty) {
+        explicitSpeakerTags = preferences.explicitSpeakerTags
+        explicitSpeakerTagsInput.update({ value: explicitSpeakerTags })
       }
       if (!savingLlmSettings && !llmSettingsSaveTimer) {
         speakerParsingMode = preferences.speakerParsingMode
@@ -8031,8 +8146,10 @@ export function setup(ctx: SpindleFrontendContext) {
     connectionPicker.destroy()
     narratorInput.destroy()
     userVoiceInput.destroy()
+    lumiaOocInput.destroy()
     narratorDefaultToggle.removeEventListener('change', onNarratorDefaultChange)
     userDefaultToggle.removeEventListener('change', onUserDefaultChange)
+    lumiaOocDefaultToggle.removeEventListener('change', onLumiaOocDefaultChange)
     if (narratorGlobalSaveTimer) {
       clearTimeout(narratorGlobalSaveTimer)
       void saveDefaultRoleVoice('narrator', defaultNarratorVoice)
@@ -8041,10 +8158,12 @@ export function setup(ctx: SpindleFrontendContext) {
       clearTimeout(userGlobalSaveTimer)
       void saveDefaultRoleVoice('user', defaultUserVoice)
     }
+    if (lumiaOocVoiceSaveTimer) { clearTimeout(lumiaOocVoiceSaveTimer); void saveLumiaOocVoice(lumiaOocVoice) }
     if (skippedTrackerTagsSaveTimer) {
       clearTimeout(skippedTrackerTagsSaveTimer)
       void saveSkippedTrackerTagsPreference(skippedTrackerTags)
     }
+    if (explicitSpeakerTagsSaveTimer) { clearTimeout(explicitSpeakerTagsSaveTimer); void saveExplicitSpeakerTags(explicitSpeakerTags) }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer)
       void saveLlmParsingPreferences(speakerParsingMode)
@@ -8068,6 +8187,7 @@ export function setup(ctx: SpindleFrontendContext) {
       )
     }
     skippedTrackerTagsInput.destroy()
+    explicitSpeakerTagsInput.destroy()
     speakerParsingPicker.destroy()
     ttsTagPicker.destroy()
     ttsTagPlacementPicker.destroy()

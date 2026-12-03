@@ -21,6 +21,7 @@ import {
   applyTtsSpeakerContinuity,
   assessSpeakerDiscourseEscalation,
   applyTtsTagSelections,
+  applyFishScopedCue,
   buildSpeakerDecisionPlan,
   snapshotSpeakerFirstPass,
   buildAssistantUserSpeakerReview,
@@ -221,7 +222,7 @@ type FrontendMessage =
       type: 'chat_voice_place_tags'
       requestId: string
       message: string
-      style: Exclude<TtsTagStyle, 'off'>
+      style: Exclude<TtsTagStyle, 'off'> | 'fish3'
       connectionId: string
       model: string
       items: Array<{
@@ -249,6 +250,8 @@ type FrontendMessage =
         userVoice: string
         useGlobalNarratorVoice: boolean
         useGlobalUserVoice: boolean
+        lumiaOocVoice?: string
+        useGlobalLumiaOocVoice?: boolean
         characterVoices: Record<string, string>
         characters: Array<{ id: string; name: string; messageCount: number }>
       }
@@ -369,6 +372,8 @@ async function buildState(chat: ChatLike, userId?: string) {
     userVoice: config.userVoice,
     useGlobalNarratorVoice: config.useGlobalNarratorVoice,
     useGlobalUserVoice: config.useGlobalUserVoice,
+    lumiaOocVoice: config.lumiaOocVoice ?? '',
+    useGlobalLumiaOocVoice: config.useGlobalLumiaOocVoice ?? true,
     cardCharacterIds: candidates.map(character => character.id),
     characters: detected.map((character) => ({
       ...character,
@@ -454,6 +459,8 @@ function sanitizeSaveConfig(
       : '',
     useGlobalNarratorVoice: input.useGlobalNarratorVoice === true,
     useGlobalUserVoice: input.useGlobalUserVoice === true,
+    lumiaOocVoice: typeof input.lumiaOocVoice === 'string' ? input.lumiaOocVoice.trim().slice(0, 512) : '',
+    useGlobalLumiaOocVoice: input.useGlobalLumiaOocVoice !== false,
     characterVoices,
     detectedCharacters,
     managedCharacterIds: previous.managedCharacterIds,
@@ -757,10 +764,11 @@ Do not add, remove, or change any other character, word, punctuation mark, or wh
 Never choose different cues and never add an emotion or style to text. If a cue cannot be placed naturally, return the original text unchanged.
 The complete message is context only; tag only the listed speeches.`
 
-const TTS_TAG_FORMAT_PROMPTS: Record<Exclude<TtsTagStyle, 'off'>, string> = {
+const TTS_TAG_FORMAT_PROMPTS: Record<Exclude<TtsTagStyle, 'off'> | 'fish3', string> = {
   gemini: 'Use square-bracket cues only, for example [gasp], [break], and [long-break].',
   gemini38: 'Use angle-bracket cues only, for example <gasp>, <short pause>, and <long pause>. Never use square brackets.',
   fish: 'Use square-bracket cues only, for example [gasp], [short pause], and [long pause].',
+  fish3: 'Use square-bracket cues only in text, for example [gasp], [short pause], and [long pause].',
 }
 
 const TTS_CUSTOM_EMOTION_PROMPT = `For every listed speech, use the leading fixed emotion and the narrativeBefore/narrativeAfter context to write one custom Fish S2 emotion cue in emotionTag. It must be fewer than 10 words, describe delivery only, never quote dialogue or narrate events, and never include brackets, quotes, sound effects, pauses, or a second sentence. Refine the fixed emotion; do not contradict it. Do not repeat the separate style cue; that style is already provided. Return the tag text without brackets. Do not insert it into the text field. If no useful refinement is possible, repeat the fixed emotion or leave emotionTag empty.`
@@ -772,13 +780,15 @@ async function placeTtsTags(
   userId?: string,
 ): Promise<Array<{ id: string; text: string; emotionTag?: string; modulationTag?: string }>> {
   if (payload.items.length === 0) return []
+  const tagFormat = payload.style === 'fish3' ? 'fish' : payload.style
   const hasModulation = payload.items.some(item => item.modulation)
   const systemContent = [
     TTS_TAG_PLACEMENT_PROMPT,
     TTS_TAG_FORMAT_PROMPTS[payload.style],
-    ...(payload.style === 'fish'
+    ...(payload.style === 'fish' || payload.style === 'fish3'
       ? [TTS_CUSTOM_EMOTION_PROMPT, ...(hasModulation ? [TTS_MODULATION_PROMPT] : [])]
       : []),
+    ...(payload.style === 'fish3' ? ['Optionally add scopedCue to a speech as {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}. Choose at most one brief phrase only when the context clearly supports a local delivery change. Copy the phrase exactly, without cues or markup. Do not insert scoped tags into text. Omit scopedCue if unsure.'] : []),
   ].join('\n')
   // Never rely on bare routing: installs without a Lumiverse generation
   // default fail bare calls even when profiles exist. Resolve an explicit
@@ -803,9 +813,9 @@ async function placeTtsTags(
             emotions: item.emotions,
             narrativeBefore: item.narrativeBefore,
             narrativeAfter: item.narrativeAfter,
-            styleTags: item.styles.map(styleTag => formatTtsTag(styleTag, payload.style)),
-            soundTags: item.sounds.map(sound => formatTtsTag(sound, payload.style)),
-            pauseTags: item.pauses.map(pause => formatTtsTag(pause, payload.style)),
+            styleTags: item.styles.map(styleTag => formatTtsTag(styleTag, tagFormat)),
+            soundTags: item.sounds.map(sound => formatTtsTag(sound, tagFormat)),
+            pauseTags: item.pauses.map(pause => formatTtsTag(pause, tagFormat)),
             modulation: item.modulation,
             ...(item.modulation
               ? {
@@ -845,12 +855,14 @@ async function placeTtsTags(
     text: string
     emotionTag?: string
     modulationTag?: string
+    scopedCue?: unknown
   }>()
   for (const speech of speeches as Array<{
     id?: unknown
     text?: unknown
     emotionTag?: unknown
     modulationTag?: unknown
+    scopedCue?: unknown
   }>) {
     if (!speech || typeof speech.id !== 'string' || typeof speech.text !== 'string') continue
     outputs.set(speech.id, {
@@ -859,6 +871,7 @@ async function placeTtsTags(
       ...(typeof speech.modulationTag === 'string'
         ? { modulationTag: speech.modulationTag }
         : {}),
+      ...(speech.scopedCue ? { scopedCue: speech.scopedCue } : {}),
     })
   }
   const placements: Array<{
@@ -869,17 +882,18 @@ async function placeTtsTags(
   }> = []
   for (const item of payload.items) {
     const output = outputs.get(item.id)
+    const style = payload.style === 'fish3' ? 'fish' : payload.style
     if (!output || !validateTtsSpeechPlacement(item.text, output.text, {
       emotions: item.emotions,
       styles: item.styles,
       sounds: item.sounds,
       pauses: item.pauses,
-    }, payload.style)) continue
-    const normalized = normalizeTtsTags(output.text, payload.style)
-    const customTag = payload.style === 'fish' && output.emotionTag
+    }, style)) continue
+    const normalized = normalizeTtsTags(output.text, style)
+    const customTag = style === 'fish' && output.emotionTag
       ? normalizeCustomTtsEmotionTag(output.emotionTag)
       : null
-    const modulationTag = payload.style === 'fish' && output.modulationTag
+    const modulationTag = style === 'fish' && output.modulationTag
       ? normalizeCustomTtsEmotionTag(output.modulationTag)
       : null
     const effectiveModulation = customTag
@@ -891,7 +905,7 @@ async function placeTtsTags(
     const prepared = effectiveModulation
       ? normalized
       : stripTtsModulationMarker(normalized)
-    const text = payload.style === 'fish'
+    const text = style === 'fish'
       ? customTag
         ? effectiveModulation
           ? applyCustomTtsEmotionCuesWithModulation(
@@ -899,14 +913,14 @@ async function placeTtsTags(
               customTag,
               item.styles,
               effectiveModulation,
-              payload.style,
+              style,
             )
-          : applyCustomTtsEmotionCues(prepared, customTag, item.styles, payload.style)
-        : applyLeadingTtsCues(prepared, item.emotions, item.styles, payload.style)
+          : applyCustomTtsEmotionCues(prepared, customTag, item.styles, style)
+        : applyLeadingTtsCues(prepared, item.emotions, item.styles, style)
       : prepared
     placements.push({
       id: item.id,
-      text,
+      text: payload.style === 'fish3' ? applyFishScopedCue(text, output.scopedCue) : text,
       ...(customTag ? { emotionTag: customTag } : {}),
       ...(effectiveModulation ? { modulationTag: effectiveModulation } : {}),
     })

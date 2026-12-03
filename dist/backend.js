@@ -1735,6 +1735,8 @@ function readConfig(metadata, candidateCharacterIds) {
     userVoice,
     useGlobalNarratorVoice: typeof raw.useGlobalNarratorVoice === "boolean" ? raw.useGlobalNarratorVoice : !narratorVoice,
     useGlobalUserVoice: typeof raw.useGlobalUserVoice === "boolean" ? raw.useGlobalUserVoice : !userVoice,
+    ...typeof raw.lumiaOocVoice === "string" ? { lumiaOocVoice: raw.lumiaOocVoice.trim().slice(0, 512) } : {},
+    ...typeof raw.useGlobalLumiaOocVoice === "boolean" ? { useGlobalLumiaOocVoice: raw.useGlobalLumiaOocVoice } : {},
     characterVoices,
     detectedCharacters: readDetectedCharacters(raw.detectedCharacters, legacyDetectedIds),
     managedCharacterIds: [...new Set(managedCharacterIds)],
@@ -4701,6 +4703,22 @@ function applyRelationshipSpeakerReview(plan, answers, reviewed, ghostOptions, c
     if (globalMode || reviewedIdentity === continuitySpeakerId) answers[`relationship_continuity_${speech.id}`] = result;
   }
 }
+function applyFishScopedCue(text, cue) {
+  if (!cue || typeof cue !== "object" || Array.isArray(cue)) return text;
+  const { tag, phrase } = cue;
+  if (typeof tag !== "string" || !/^(?:whisper|emphasis|soft|fast|slow|stress|forceful)$/u.test(tag)) return text;
+  if (typeof phrase !== "string" || !phrase.trim() || phrase.length > 200 || /[<>\[\]]/u.test(phrase)) return text;
+  const start = text.indexOf(phrase);
+  if (start < 0 || text.indexOf(phrase, start + 1) !== -1) return text;
+  if (/[.!?][\s]/u.test(phrase)) return text;
+  const before = text.slice(0, start);
+  if (before.lastIndexOf("[") > before.lastIndexOf("]") || before.lastIndexOf("<") > before.lastIndexOf(">")) return text;
+  const scopes = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu;
+  for (const match of text.matchAll(scopes)) {
+    if (start < match.index + match[0].length && start + phrase.length > match.index) return text;
+  }
+  return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`;
+}
 var TTS_TAG_THRESHOLDS = {
   probability: 0.65,
   confidence: 0.6,
@@ -7306,6 +7324,8 @@ async function buildState(chat, userId) {
     userVoice: config.userVoice,
     useGlobalNarratorVoice: config.useGlobalNarratorVoice,
     useGlobalUserVoice: config.useGlobalUserVoice,
+    lumiaOocVoice: config.lumiaOocVoice ?? "",
+    useGlobalLumiaOocVoice: config.useGlobalLumiaOocVoice ?? true,
     cardCharacterIds: candidates.map((character) => character.id),
     characters: detected.map((character) => ({
       ...character,
@@ -7367,6 +7387,8 @@ function sanitizeSaveConfig(previous, input) {
     userVoice: typeof input.userVoice === "string" ? input.userVoice.trim().slice(0, 512) : "",
     useGlobalNarratorVoice: input.useGlobalNarratorVoice === true,
     useGlobalUserVoice: input.useGlobalUserVoice === true,
+    lumiaOocVoice: typeof input.lumiaOocVoice === "string" ? input.lumiaOocVoice.trim().slice(0, 512) : "",
+    useGlobalLumiaOocVoice: input.useGlobalLumiaOocVoice !== false,
     characterVoices,
     detectedCharacters,
     managedCharacterIds: previous.managedCharacterIds,
@@ -7557,17 +7579,20 @@ The complete message is context only; tag only the listed speeches.`;
 var TTS_TAG_FORMAT_PROMPTS = {
   gemini: "Use square-bracket cues only, for example [gasp], [break], and [long-break].",
   gemini38: "Use angle-bracket cues only, for example <gasp>, <short pause>, and <long pause>. Never use square brackets.",
-  fish: "Use square-bracket cues only, for example [gasp], [short pause], and [long pause]."
+  fish: "Use square-bracket cues only, for example [gasp], [short pause], and [long pause].",
+  fish3: "Use square-bracket cues only in text, for example [gasp], [short pause], and [long pause]."
 };
 var TTS_CUSTOM_EMOTION_PROMPT = `For every listed speech, use the leading fixed emotion and the narrativeBefore/narrativeAfter context to write one custom Fish S2 emotion cue in emotionTag. It must be fewer than 10 words, describe delivery only, never quote dialogue or narrate events, and never include brackets, quotes, sound effects, pauses, or a second sentence. Refine the fixed emotion; do not contradict it. Do not repeat the separate style cue; that style is already provided. Return the tag text without brackets. Do not insert it into the text field. If no useful refinement is possible, repeat the fixed emotion or leave emotionTag empty.`;
 var TTS_MODULATION_PROMPT = `If a listed speech contains the exact marker [modulationmarker], preserve it exactly once and return one modulationTag for the text after the marker. The tag must be fewer than 10 words, describe the sustained delivery for the remainder only, continue naturally from the leading emotion, remain compatible with any style cue, and never quote dialogue or narrate events. It must not include brackets, quotes, sound effects, pauses, or a second sentence. Return the tag text without brackets. Do not insert it into the text field. If no useful modulation is possible, leave modulationTag empty.`;
 async function placeTtsTags(payload, userId) {
   if (payload.items.length === 0) return [];
+  const tagFormat = payload.style === "fish3" ? "fish" : payload.style;
   const hasModulation = payload.items.some((item) => item.modulation);
   const systemContent = [
     TTS_TAG_PLACEMENT_PROMPT,
     TTS_TAG_FORMAT_PROMPTS[payload.style],
-    ...payload.style === "fish" ? [TTS_CUSTOM_EMOTION_PROMPT, ...hasModulation ? [TTS_MODULATION_PROMPT] : []] : []
+    ...payload.style === "fish" || payload.style === "fish3" ? [TTS_CUSTOM_EMOTION_PROMPT, ...hasModulation ? [TTS_MODULATION_PROMPT] : []] : [],
+    ...payload.style === "fish3" ? ['Optionally add scopedCue to a speech as {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}. Choose at most one brief phrase only when the context clearly supports a local delivery change. Copy the phrase exactly, without cues or markup. Do not insert scoped tags into text. Omit scopedCue if unsure.'] : []
   ].join("\n");
   const connectionId = payload.connectionId || await resolveGenerationConnection(userId);
   const response = await spindle.generate.quiet({
@@ -7589,9 +7614,9 @@ async function placeTtsTags(payload, userId) {
             emotions: item.emotions,
             narrativeBefore: item.narrativeBefore,
             narrativeAfter: item.narrativeAfter,
-            styleTags: item.styles.map((styleTag) => formatTtsTag(styleTag, payload.style)),
-            soundTags: item.sounds.map((sound) => formatTtsTag(sound, payload.style)),
-            pauseTags: item.pauses.map((pause) => formatTtsTag(pause, payload.style)),
+            styleTags: item.styles.map((styleTag) => formatTtsTag(styleTag, tagFormat)),
+            soundTags: item.sounds.map((sound) => formatTtsTag(sound, tagFormat)),
+            pauseTags: item.pauses.map((pause) => formatTtsTag(pause, tagFormat)),
             modulation: item.modulation,
             ...item.modulation ? {
               modulationPoint: item.modulationPoint,
@@ -7625,33 +7650,35 @@ async function placeTtsTags(payload, userId) {
     outputs.set(speech.id, {
       text: speech.text,
       ...typeof speech.emotionTag === "string" ? { emotionTag: speech.emotionTag } : {},
-      ...typeof speech.modulationTag === "string" ? { modulationTag: speech.modulationTag } : {}
+      ...typeof speech.modulationTag === "string" ? { modulationTag: speech.modulationTag } : {},
+      ...speech.scopedCue ? { scopedCue: speech.scopedCue } : {}
     });
   }
   const placements = [];
   for (const item of payload.items) {
     const output = outputs.get(item.id);
+    const style = payload.style === "fish3" ? "fish" : payload.style;
     if (!output || !validateTtsSpeechPlacement(item.text, output.text, {
       emotions: item.emotions,
       styles: item.styles,
       sounds: item.sounds,
       pauses: item.pauses
-    }, payload.style)) continue;
-    const normalized = normalizeTtsTags(output.text, payload.style);
-    const customTag = payload.style === "fish" && output.emotionTag ? normalizeCustomTtsEmotionTag(output.emotionTag) : null;
-    const modulationTag = payload.style === "fish" && output.modulationTag ? normalizeCustomTtsEmotionTag(output.modulationTag) : null;
+    }, style)) continue;
+    const normalized = normalizeTtsTags(output.text, style);
+    const customTag = style === "fish" && output.emotionTag ? normalizeCustomTtsEmotionTag(output.emotionTag) : null;
+    const modulationTag = style === "fish" && output.modulationTag ? normalizeCustomTtsEmotionTag(output.modulationTag) : null;
     const effectiveModulation = customTag && modulationTag && modulationTag !== customTag && normalized.includes(TTS_MODULATION_MARKER) ? modulationTag : null;
     const prepared = effectiveModulation ? normalized : stripTtsModulationMarker(normalized);
-    const text2 = payload.style === "fish" ? customTag ? effectiveModulation ? applyCustomTtsEmotionCuesWithModulation(
+    const text2 = style === "fish" ? customTag ? effectiveModulation ? applyCustomTtsEmotionCuesWithModulation(
       prepared,
       customTag,
       item.styles,
       effectiveModulation,
-      payload.style
-    ) : applyCustomTtsEmotionCues(prepared, customTag, item.styles, payload.style) : applyLeadingTtsCues(prepared, item.emotions, item.styles, payload.style) : prepared;
+      style
+    ) : applyCustomTtsEmotionCues(prepared, customTag, item.styles, style) : applyLeadingTtsCues(prepared, item.emotions, item.styles, style) : prepared;
     placements.push({
       id: item.id,
-      text: text2,
+      text: payload.style === "fish3" ? applyFishScopedCue(text2, output.scopedCue) : text2,
       ...customTag ? { emotionTag: customTag } : {},
       ...effectiveModulation ? { modulationTag: effectiveModulation } : {}
     });

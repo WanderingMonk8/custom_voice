@@ -173,186 +173,6 @@ function downloadDebugReport(text, doc, urlApi = URL, defer = (callback) => {
   return true;
 }
 
-// src/progressive-wav.ts
-function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRate, previousEnd, readyAt) {
-  if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame || frames <= 0 || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null;
-  const start = Math.max(previousEnd, readyAt);
-  return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) };
-}
-var ProgressiveWavBacklog = class {
-  constructor(maxBytes = 8 * 1024 * 1024) {
-    this.maxBytes = maxBytes;
-  }
-  chunks = /* @__PURE__ */ new Map();
-  blocked = /* @__PURE__ */ new Set();
-  bytes = 0;
-  add(id, chunk) {
-    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length || chunk.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length) || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate) || chunk.sampleRate < 8e3 || chunk.sampleRate > 192e3) return false;
-    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0);
-    if (this.bytes + size > this.maxBytes) {
-      this.blocked.add(id);
-      return false;
-    }
-    const entries = this.chunks.get(id) ?? [];
-    const prior = entries[entries.length - 1];
-    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
-      this.blocked.add(id);
-      return false;
-    }
-    entries.push(chunk);
-    this.chunks.set(id, entries);
-    this.bytes += size;
-    return true;
-  }
-  take(id) {
-    const entries = this.chunks.get(id) ?? [];
-    this.chunks.delete(id);
-    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength;
-    return entries;
-  }
-  clear() {
-    this.chunks.clear();
-    this.blocked.clear();
-    this.bytes = 0;
-  }
-};
-function inspectProgressiveWav(bytes) {
-  if (bytes.length < 12) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const id = (offset2) => String.fromCharCode(...bytes.subarray(offset2, offset2 + 4));
-  if (id(0) !== "RIFF" || id(8) !== "WAVE") throw new Error("Not a RIFF WAV file.");
-  const fileBytes = view.getUint32(4, true) + 8;
-  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error("Invalid WAV length.");
-  let format = null;
-  let offset = 12;
-  while (offset + 8 <= bytes.length) {
-    const name = id(offset);
-    const size = view.getUint32(offset + 4, true);
-    const start = offset + 8;
-    const end = start + size;
-    if (end > fileBytes) throw new Error("WAV chunk exceeds file length.");
-    if (name === "data") {
-      if (!format || !size || size % format.blockAlign) throw new Error("Invalid WAV data.");
-      if (size / format.blockAlign / format.sampleRate > 180) throw new Error("WAV exceeds duration limit.");
-      return { ...format, dataOffset: start, dataBytes: size };
-    }
-    if (end + size % 2 > bytes.length) return null;
-    if (name === "fmt ") {
-      if (size < 16) throw new Error("Invalid WAV format.");
-      const encoding = view.getUint16(start, true);
-      const channels = view.getUint16(start + 2, true);
-      const sampleRate = view.getUint32(start + 4, true);
-      const blockAlign = view.getUint16(start + 12, true);
-      const bits = view.getUint16(start + 14, true);
-      if (encoding !== 1 && encoding !== 3 || channels !== 1 && channels !== 2 || sampleRate < 8e3 || sampleRate > 192e3 || ![16, 24, 32].includes(bits) || encoding === 3 && bits !== 32 || blockAlign !== channels * bits / 8) throw new Error("Unsupported WAV format.");
-      format = { channels, sampleRate, bitsPerSample: bits, floatingPoint: encoding === 3, blockAlign };
-    }
-    offset = end + size % 2;
-  }
-  if (offset + 8 > fileBytes) throw new Error("WAV data chunk is missing.");
-  return null;
-}
-function decodeProgressiveWavFrames(bytes, format) {
-  if (!bytes.length || bytes.length % format.blockAlign) throw new Error("Incomplete WAV frame.");
-  const frames = bytes.length / format.blockAlign;
-  const result = Array.from({ length: format.channels }, () => new Float32Array(frames));
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = format.bitsPerSample / 8;
-  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
-    const at = frame * format.blockAlign + channel * width;
-    let value;
-    if (format.floatingPoint) value = view.getFloat32(at, true);
-    else if (width === 2) value = view.getInt16(at, true) / 32768;
-    else if (width === 3) value = (view.getUint8(at) | view.getUint8(at + 1) << 8 | view.getInt8(at + 2) << 16) / 8388608;
-    else value = view.getInt32(at, true) / 2147483648;
-    if (!Number.isFinite(value)) throw new Error("Invalid WAV sample.");
-    result[channel][frame] = Math.max(-1, Math.min(1, value));
-  }
-  return result;
-}
-var ProgressiveWavDecoder = class {
-  constructor(totalBytes, onFormat, onFrames) {
-    this.totalBytes = totalBytes;
-    this.onFormat = onFormat;
-    this.onFrames = onFrames;
-  }
-  format = null;
-  decodedBytes = 0;
-  receivedBytes = 0;
-  push(prefix) {
-    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error("Invalid progressive WAV prefix.");
-    this.receivedBytes = prefix.length;
-    if (!this.format) {
-      const format2 = inspectProgressiveWav(prefix);
-      if (!format2) return;
-      if (format2.dataOffset + format2.dataBytes > this.totalBytes) throw new Error("Truncated WAV data.");
-      this.onFormat(format2);
-      this.format = format2;
-    }
-    const format = this.format;
-    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset));
-    const aligned = available - available % format.blockAlign;
-    if (aligned > this.decodedBytes) {
-      const start = format.dataOffset + this.decodedBytes;
-      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format);
-      this.onFrames(channels, this.decodedBytes / format.blockAlign);
-      this.decodedBytes = aligned;
-    }
-  }
-  finish() {
-    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
-      throw new Error("Incomplete progressive WAV download.");
-    }
-  }
-};
-
-// src/sound-library-tabs.ts
-function selectSoundLibraryTab(panels, buttons, index, focus = false) {
-  if (!Number.isInteger(index) || index < 0 || index >= panels.length || panels.length !== buttons.length) return;
-  for (let n = 0; n < panels.length; n++) {
-    const selected = n === index;
-    panels[n].hidden = !selected;
-    buttons[n].setAttribute("aria-selected", String(selected));
-    buttons[n].tabIndex = selected ? 0 : -1;
-  }
-  if (focus) buttons[index].focus();
-}
-
-// src/sound-cache-clear.ts
-async function clearAutomaticSoundCache(ids, remove) {
-  let removed = 0;
-  let failed = 0;
-  for (const id of new Set(ids)) {
-    try {
-      await remove(id);
-      removed++;
-    } catch {
-      failed++;
-    }
-  }
-  return { removed, failed };
-}
-
-// src/sound-plan-diagnostics.ts
-var SOUND_PLANNER_TIMEOUT_MS = 6e4;
-var SOUND_LIBRARY_TIMEOUT_MS = 3e4;
-function soundRequestTimeoutMs(type) {
-  return type === "chat_voice_sound_scene_plan" ? SOUND_PLANNER_TIMEOUT_MS : SOUND_LIBRARY_TIMEOUT_MS;
-}
-function automaticSoundErrorCategory(error) {
-  if (!(error instanceof Error)) return "unknown failure";
-  if (error.name === "AbortError") return "aborted or download timed out";
-  if (error.name === "TypeError") return "network or browser restriction";
-  const message = error.message;
-  if (message.startsWith("Save a Freesound API key")) return "missing Freesound API key";
-  if (message.startsWith("Freesound rejected")) return "Freesound authentication or access";
-  if (message.startsWith("Freesound rate limit")) return "Freesound rate limit";
-  if (/timed out/iu.test(message)) return "timeout";
-  if (message.startsWith("The preview exceeds")) return "preview too large";
-  if (message.startsWith("Sound library is full")) return "cache full";
-  return "operation failed";
-}
-
 // src/core.ts
 var USER_SPEAKER_ID = "__chat_voice_user__";
 var UNCAST_SPEAKER_ID = "__chat_voice_uncast__";
@@ -1229,7 +1049,15 @@ function splitLargeVoicePlanSegments(segments, maximumChars = DEFAULT_MAX_TTS_SE
         else if (/[,;:—–]/u.test(previous)) clauseBreaks.push(index);
       }
       const latestAtOrAfter = (candidates, minimum) => [...candidates].reverse().find((position) => position >= minimum);
-      const splitAt = latestAtOrAfter(sentenceBreaks, Math.floor(limit * 0.35)) ?? latestAtOrAfter(clauseBreaks, Math.floor(limit * 0.55)) ?? latestAtOrAfter(wordBreaks, Math.floor(limit * 0.7)) ?? wordBreaks.at(-1) ?? limit;
+      let splitAt = latestAtOrAfter(sentenceBreaks, Math.floor(limit * 0.35)) ?? latestAtOrAfter(clauseBreaks, Math.floor(limit * 0.55)) ?? latestAtOrAfter(wordBreaks, Math.floor(limit * 0.7)) ?? wordBreaks.at(-1) ?? limit;
+      for (const match of remaining.matchAll(/<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu)) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (splitAt > start && splitAt < end) {
+          splitAt = start > 0 ? start : end;
+          break;
+        }
+      }
       const text = remaining.slice(0, splitAt).trim();
       if (!text) break;
       result.push({
@@ -2408,6 +2236,34 @@ var TURN_RELATION_CRITERIA = {
 };
 var DEFAULT_SPEAKER_LOOKBACK = 6;
 var MAX_SPEAKER_LOOKBACK = 100;
+function applyFishScopedCue(text, cue) {
+  if (!cue || typeof cue !== "object" || Array.isArray(cue)) return text;
+  const { tag, phrase } = cue;
+  if (typeof tag !== "string" || !/^(?:whisper|emphasis|soft|fast|slow|stress|forceful)$/u.test(tag)) return text;
+  if (typeof phrase !== "string" || !phrase.trim() || phrase.length > 200 || /[<>\[\]]/u.test(phrase)) return text;
+  const start = text.indexOf(phrase);
+  if (start < 0 || text.indexOf(phrase, start + 1) !== -1) return text;
+  if (/[.!?][\s]/u.test(phrase)) return text;
+  const before = text.slice(0, start);
+  if (before.lastIndexOf("[") > before.lastIndexOf("]") || before.lastIndexOf("<") > before.lastIndexOf(">")) return text;
+  const scopes = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu;
+  for (const match of text.matchAll(scopes)) {
+    if (start < match.index + match[0].length && start + phrase.length > match.index) return text;
+  }
+  return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`;
+}
+function restoreFishScopedCues(plan, content, skippedTags) {
+  const visible = stripSkippedTrackerBlocks(content, skippedTags);
+  const pattern = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>([^<>]+)<\/\1>/giu;
+  for (const match of visible.matchAll(pattern)) {
+    const phrase = preparePlaybackContent(match[2], "").trim();
+    if (!phrase) continue;
+    const indexes = plan.flatMap((item, index2) => item.text.includes(phrase) ? [index2] : []);
+    if (indexes.length !== 1) continue;
+    const index = indexes[0];
+    plan[index] = { ...plan[index], text: applyFishScopedCue(plan[index].text, { tag: match[1].toLowerCase(), phrase }) };
+  }
+}
 var TTS_EMOTION_OPTIONS = [
   { value: "happy", description: "Cheerful, upbeat." },
   { value: "sad", description: "Melancholic, downcast." },
@@ -2798,6 +2654,247 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
     void 0,
     includeDebug
   );
+}
+
+// src/explicit-speaker-tags.ts
+var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
+function explicitSpeakerTagRules(settings) {
+  const rules = [];
+  for (const entry of settings.split(",")) {
+    const match = entry.trim().match(/^<\s*([a-z][\w:.-]*)\b[^>]*>[\s\S]*:\s*([a-z][\w:.-]*)\s*$/iu);
+    if (match && !rules.some((rule) => rule.tag === match[1].toLowerCase())) rules.push({ tag: match[1].toLowerCase(), attribute: match[2].toLowerCase() });
+  }
+  return rules;
+}
+function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers) {
+  const rules = explicitSpeakerTagRules(settings);
+  if (!rules.some((rule) => rule.tag === "lumia_ooc")) rules.push({ tag: "lumia_ooc", attribute: "name" });
+  const raw = stripSkippedTrackerBlocks(content, skipped);
+  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const ranges = [];
+  for (const { tag, attribute } of rules) {
+    const pattern = new RegExp(`<${escape(tag)}\\b([^>]*)>([\\s\\S]*?)<\\s*\\/?\\s*${escape(tag)}\\s*>`, "giu");
+    for (const match of raw.matchAll(pattern)) {
+      const named = match[1].match(new RegExp(`(?:^|\\s)${escape(attribute)}\\s*=\\s*(["'])(.*?)\\1`, "iu"));
+      const name = named?.[2]?.trim();
+      if (!name && tag !== "lumia_ooc" || name && (name.length > 64 || /[<>]/u.test(name)) || !match[2].trim()) continue;
+      const bodyStart = match.index + match[0].indexOf(">") + 1;
+      const start = preparePlaybackContent(raw.slice(0, bodyStart)).length;
+      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length;
+      const matches = name ? speakers.filter((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : [];
+      ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) });
+    }
+  }
+  if (!ranges.length) return segments;
+  ranges.sort((a, b) => a.start - b.start);
+  if (ranges.some((range, index) => index > 0 && range.start < ranges[index - 1].end)) throw new Error("Overlapping explicit speaker tags cannot be safely assigned.");
+  const source = preparePlaybackContent(raw);
+  const output = [];
+  let cursor = 0;
+  const mapped = /* @__PURE__ */ new Set();
+  for (const segment of segments) {
+    const pattern = new RegExp(segment.text.split(/\s+/u).filter(Boolean).map(escape).join("\\s+"), "u");
+    const found = pattern.exec(source.slice(cursor));
+    if (!found || !found[0]) throw new Error("Could not safely align explicit speaker tags with playback text.");
+    const start = cursor + found.index;
+    const end = start + found[0].length;
+    cursor = end;
+    const overlapping = ranges.filter((range) => range.start < end && range.end > start);
+    if (!overlapping.length) {
+      output.push(segment);
+      continue;
+    }
+    const edges = [.../* @__PURE__ */ new Set([start, end, ...overlapping.flatMap((range) => [Math.max(start, range.start), Math.min(end, range.end)])])].sort((a, b) => a - b);
+    for (let i = 0; i < edges.length - 1; i++) {
+      const text = source.slice(edges[i], edges[i + 1]).trim();
+      if (!text) continue;
+      const range = overlapping.find((item) => item.start <= edges[i] && item.end >= edges[i + 1]);
+      if (range) mapped.add(range);
+      output.push({ text, speakerId: range?.id ?? segment.speakerId, debugPath: range ? ["segment-type:speech", `resolution:explicit-name-tag (${range.id})`] : segment.debugPath });
+    }
+  }
+  if (mapped.size !== ranges.length) throw new Error("An explicit speaker tag could not be aligned to playback.");
+  return output;
+}
+
+// src/progressive-wav.ts
+function progressiveWavChunkSchedule(expectedFrame, startFrame, frames, sampleRate, previousEnd, readyAt) {
+  if (![expectedFrame, startFrame, frames, sampleRate].every(Number.isSafeInteger) || expectedFrame < 0 || startFrame !== expectedFrame || frames <= 0 || sampleRate < 8e3 || sampleRate > 192e3 || !Number.isFinite(previousEnd) || previousEnd < 0 || !Number.isFinite(readyAt) || readyAt < 0) return null;
+  const start = Math.max(previousEnd, readyAt);
+  return { start, end: start + frames / sampleRate, nextFrame: startFrame + frames, gap: Math.max(0, start - previousEnd) };
+}
+var ProgressiveWavBacklog = class {
+  constructor(maxBytes = 8 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+  }
+  chunks = /* @__PURE__ */ new Map();
+  blocked = /* @__PURE__ */ new Set();
+  bytes = 0;
+  add(id, chunk) {
+    if (this.blocked.has(id) || !id || ![1, 2].includes(chunk.channels.length) || !chunk.channels[0]?.length || chunk.channels.some((channel) => !(channel instanceof Float32Array) || channel.length !== chunk.channels[0].length) || !Number.isSafeInteger(chunk.startFrame) || chunk.startFrame < 0 || !Number.isSafeInteger(chunk.sampleRate) || chunk.sampleRate < 8e3 || chunk.sampleRate > 192e3) return false;
+    const size = chunk.channels.reduce((total, channel) => total + channel.byteLength, 0);
+    if (this.bytes + size > this.maxBytes) {
+      this.blocked.add(id);
+      return false;
+    }
+    const entries = this.chunks.get(id) ?? [];
+    const prior = entries[entries.length - 1];
+    if (prior && (prior.sampleRate !== chunk.sampleRate || prior.startFrame + prior.channels[0].length !== chunk.startFrame)) {
+      this.blocked.add(id);
+      return false;
+    }
+    entries.push(chunk);
+    this.chunks.set(id, entries);
+    this.bytes += size;
+    return true;
+  }
+  take(id) {
+    const entries = this.chunks.get(id) ?? [];
+    this.chunks.delete(id);
+    for (const chunk of entries) for (const channel of chunk.channels) this.bytes -= channel.byteLength;
+    return entries;
+  }
+  clear() {
+    this.chunks.clear();
+    this.blocked.clear();
+    this.bytes = 0;
+  }
+};
+function inspectProgressiveWav(bytes) {
+  if (bytes.length < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const id = (offset2) => String.fromCharCode(...bytes.subarray(offset2, offset2 + 4));
+  if (id(0) !== "RIFF" || id(8) !== "WAVE") throw new Error("Not a RIFF WAV file.");
+  const fileBytes = view.getUint32(4, true) + 8;
+  if (fileBytes < 12 || fileBytes > 48 * 1024 * 1024) throw new Error("Invalid WAV length.");
+  let format = null;
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const name = id(offset);
+    const size = view.getUint32(offset + 4, true);
+    const start = offset + 8;
+    const end = start + size;
+    if (end > fileBytes) throw new Error("WAV chunk exceeds file length.");
+    if (name === "data") {
+      if (!format || !size || size % format.blockAlign) throw new Error("Invalid WAV data.");
+      if (size / format.blockAlign / format.sampleRate > 180) throw new Error("WAV exceeds duration limit.");
+      return { ...format, dataOffset: start, dataBytes: size };
+    }
+    if (end + size % 2 > bytes.length) return null;
+    if (name === "fmt ") {
+      if (size < 16) throw new Error("Invalid WAV format.");
+      const encoding = view.getUint16(start, true);
+      const channels = view.getUint16(start + 2, true);
+      const sampleRate = view.getUint32(start + 4, true);
+      const blockAlign = view.getUint16(start + 12, true);
+      const bits = view.getUint16(start + 14, true);
+      if (encoding !== 1 && encoding !== 3 || channels !== 1 && channels !== 2 || sampleRate < 8e3 || sampleRate > 192e3 || ![16, 24, 32].includes(bits) || encoding === 3 && bits !== 32 || blockAlign !== channels * bits / 8) throw new Error("Unsupported WAV format.");
+      format = { channels, sampleRate, bitsPerSample: bits, floatingPoint: encoding === 3, blockAlign };
+    }
+    offset = end + size % 2;
+  }
+  if (offset + 8 > fileBytes) throw new Error("WAV data chunk is missing.");
+  return null;
+}
+function decodeProgressiveWavFrames(bytes, format) {
+  if (!bytes.length || bytes.length % format.blockAlign) throw new Error("Incomplete WAV frame.");
+  const frames = bytes.length / format.blockAlign;
+  const result = Array.from({ length: format.channels }, () => new Float32Array(frames));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = format.bitsPerSample / 8;
+  for (let frame = 0; frame < frames; frame++) for (let channel = 0; channel < format.channels; channel++) {
+    const at = frame * format.blockAlign + channel * width;
+    let value;
+    if (format.floatingPoint) value = view.getFloat32(at, true);
+    else if (width === 2) value = view.getInt16(at, true) / 32768;
+    else if (width === 3) value = (view.getUint8(at) | view.getUint8(at + 1) << 8 | view.getInt8(at + 2) << 16) / 8388608;
+    else value = view.getInt32(at, true) / 2147483648;
+    if (!Number.isFinite(value)) throw new Error("Invalid WAV sample.");
+    result[channel][frame] = Math.max(-1, Math.min(1, value));
+  }
+  return result;
+}
+var ProgressiveWavDecoder = class {
+  constructor(totalBytes, onFormat, onFrames) {
+    this.totalBytes = totalBytes;
+    this.onFormat = onFormat;
+    this.onFrames = onFrames;
+  }
+  format = null;
+  decodedBytes = 0;
+  receivedBytes = 0;
+  push(prefix) {
+    if (prefix.length < this.receivedBytes || prefix.length > this.totalBytes) throw new Error("Invalid progressive WAV prefix.");
+    this.receivedBytes = prefix.length;
+    if (!this.format) {
+      const format2 = inspectProgressiveWav(prefix);
+      if (!format2) return;
+      if (format2.dataOffset + format2.dataBytes > this.totalBytes) throw new Error("Truncated WAV data.");
+      this.onFormat(format2);
+      this.format = format2;
+    }
+    const format = this.format;
+    const available = Math.max(0, Math.min(format.dataBytes, prefix.length - format.dataOffset));
+    const aligned = available - available % format.blockAlign;
+    if (aligned > this.decodedBytes) {
+      const start = format.dataOffset + this.decodedBytes;
+      const channels = decodeProgressiveWavFrames(prefix.subarray(start, format.dataOffset + aligned), format);
+      this.onFrames(channels, this.decodedBytes / format.blockAlign);
+      this.decodedBytes = aligned;
+    }
+  }
+  finish() {
+    if (this.receivedBytes !== this.totalBytes || !this.format || this.decodedBytes !== this.format.dataBytes) {
+      throw new Error("Incomplete progressive WAV download.");
+    }
+  }
+};
+
+// src/sound-library-tabs.ts
+function selectSoundLibraryTab(panels, buttons, index, focus = false) {
+  if (!Number.isInteger(index) || index < 0 || index >= panels.length || panels.length !== buttons.length) return;
+  for (let n = 0; n < panels.length; n++) {
+    const selected = n === index;
+    panels[n].hidden = !selected;
+    buttons[n].setAttribute("aria-selected", String(selected));
+    buttons[n].tabIndex = selected ? 0 : -1;
+  }
+  if (focus) buttons[index].focus();
+}
+
+// src/sound-cache-clear.ts
+async function clearAutomaticSoundCache(ids, remove) {
+  let removed = 0;
+  let failed = 0;
+  for (const id of new Set(ids)) {
+    try {
+      await remove(id);
+      removed++;
+    } catch {
+      failed++;
+    }
+  }
+  return { removed, failed };
+}
+
+// src/sound-plan-diagnostics.ts
+var SOUND_PLANNER_TIMEOUT_MS = 6e4;
+var SOUND_LIBRARY_TIMEOUT_MS = 3e4;
+function soundRequestTimeoutMs(type) {
+  return type === "chat_voice_sound_scene_plan" ? SOUND_PLANNER_TIMEOUT_MS : SOUND_LIBRARY_TIMEOUT_MS;
+}
+function automaticSoundErrorCategory(error) {
+  if (!(error instanceof Error)) return "unknown failure";
+  if (error.name === "AbortError") return "aborted or download timed out";
+  if (error.name === "TypeError") return "network or browser restriction";
+  const message = error.message;
+  if (message.startsWith("Save a Freesound API key")) return "missing Freesound API key";
+  if (message.startsWith("Freesound rejected")) return "Freesound authentication or access";
+  if (message.startsWith("Freesound rate limit")) return "Freesound rate limit";
+  if (/timed out/iu.test(message)) return "timeout";
+  if (message.startsWith("The preview exceeds")) return "preview too large";
+  if (message.startsWith("Sound library is full")) return "cache full";
+  return "operation failed";
 }
 
 // src/sound-scene.ts
@@ -3468,6 +3565,7 @@ async function loadPlaybackPreferences() {
     saveGeneratedAudio: true,
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: "",
+    explicitSpeakerTags: "",
     speakerParsingMode: "ambiguous",
     ttsTagStyle: "off",
     ttsTagPlacement: "jev",
@@ -3484,6 +3582,7 @@ async function loadPlaybackPreferences() {
     skipNarration: false,
     defaultNarratorVoice: "",
     defaultUserVoice: "",
+    lumiaOocVoice: "",
     favoriteVoices: [],
     fishApiKey: "",
     communityVoicePool: [],
@@ -3496,7 +3595,7 @@ async function loadPlaybackPreferences() {
   const speed = typeof row.value?.ttsSpeed === "number" ? row.value.ttsSpeed : 1;
   const volume = typeof row.value?.ttsVolume === "number" ? row.value.ttsVolume : 1;
   const speakerParsingMode = row.value?.chatVoiceSpeakerParsingMode === "off" ? "off" : "ambiguous";
-  const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === "gemini" || row.value?.chatVoiceTtsTagStyle === "gemini38" || row.value?.chatVoiceTtsTagStyle === "fish" ? row.value.chatVoiceTtsTagStyle : "off";
+  const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === "gemini" || row.value?.chatVoiceTtsTagStyle === "gemini38" || row.value?.chatVoiceTtsTagStyle === "fish" || row.value?.chatVoiceTtsTagStyle === "fish3" ? row.value.chatVoiceTtsTagStyle : "off";
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === "llm" ? "llm" : "jev";
   return {
     eventSounds: row.value?.chatVoiceEventSounds === true,
@@ -3514,6 +3613,7 @@ async function loadPlaybackPreferences() {
     saveGeneratedAudio: row.value?.chatVoiceSaveGeneratedAudio !== false,
     savedAudioLimit: clampSavedAudioLimit(row.value?.chatVoiceSavedAudioLimit),
     skippedTrackerTags: typeof row.value?.chatVoiceSkippedTrackerTags === "string" ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4e3) : "",
+    explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === "string" ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4e3) : "",
     speakerParsingMode,
     ttsTagStyle,
     ttsTagPlacement,
@@ -3542,6 +3642,7 @@ async function loadPlaybackPreferences() {
     skipNarration: row.value?.chatVoiceSkipNarration === true,
     defaultNarratorVoice: typeof row.value?.chatVoiceDefaultNarratorVoice === "string" ? row.value.chatVoiceDefaultNarratorVoice.trim().slice(0, 512) : "",
     defaultUserVoice: typeof row.value?.chatVoiceDefaultUserVoice === "string" ? row.value.chatVoiceDefaultUserVoice.trim().slice(0, 512) : "",
+    lumiaOocVoice: typeof row.value?.chatVoiceLumiaOocVoice === "string" ? row.value.chatVoiceLumiaOocVoice.trim().slice(0, 512) : "",
     favoriteVoices: readFavoriteVoices(row.value?.chatVoiceFavoriteVoices),
     fishApiKey: typeof row.value?.chatVoiceFishApiKey === "string" ? row.value.chatVoiceFishApiKey.trim().slice(0, 512) : "",
     communityVoicePool: readFavoriteVoices(row.value?.chatVoiceCommunityVoicePool),
@@ -4226,6 +4327,7 @@ function setup(ctx) {
   scanButton.disabled = true;
   scanRow.append(scanButton);
   const skippedTagsField = createField("Skipped text and tags (global)");
+  const explicitSpeakerTagsField = createField("Explicit speaker tags (global)");
   const speakerParsingField = createField("Jev speaker assignment (global)");
   const ttsTagField = createField("TTS vocal tags (global)");
   const ttsTagPlacementField = createField("Vocal tag placement");
@@ -4233,6 +4335,7 @@ function setup(ctx) {
   const tagLlmModelField = createField("Vocal tag model (optional)");
   const narratorField = createField("Narrator voice");
   const userVoiceField = createField("User voice");
+  const lumiaOocVoiceField = createField("Lumia / OOC voice");
   function addDefaultRoleToggle(field, titleText, ariaLabel) {
     field.label.textContent = "";
     field.label.classList.add("chat-voice-role-heading");
@@ -4240,7 +4343,7 @@ function setup(ctx) {
     title.textContent = titleText;
     const titleGroup = document.createElement("span");
     titleGroup.className = "chat-voice-character-title";
-    const preview = createCastPreviewButton(() => titleText, () => titleText === "Narrator voice" ? narratorInput.getValue() : userVoiceInput.getValue());
+    const preview = createCastPreviewButton(() => titleText, () => titleText === "Narrator voice" ? narratorInput.getValue() : titleText === "User voice" ? userVoiceInput.getValue() : lumiaOocInput.getValue());
     titleGroup.append(preview, title);
     const toggle = document.createElement("label");
     toggle.className = "chat-voice-role-default";
@@ -4263,6 +4366,7 @@ function setup(ctx) {
     "User voice",
     "Use the global user voice for this chat"
   );
+  const lumiaOocDefaultToggle = addDefaultRoleToggle(lumiaOocVoiceField, "Lumia / OOC voice", "Use the global Lumia OOC voice for this chat");
   const routingHint = document.createElement("div");
   routingHint.className = "chat-voice-hint";
   routingHint.textContent = "Scan reads the character card, not chat history. During playback, Jev uses Lumiverse\u2019s default Decision connection to classify paragraph and dialogue identities; everything outside quotes uses the narrator voice.";
@@ -5041,6 +5145,7 @@ function setup(ctx) {
     connectionField.field,
     scanField.field,
     skippedTagsField.field,
+    explicitSpeakerTagsField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
@@ -5050,6 +5155,7 @@ function setup(ctx) {
   castSection.body.append(
     narratorField.field,
     userVoiceField.field,
+    lumiaOocVoiceField.field,
     routingHint,
     addNpcField.field,
     characterTitle,
@@ -5258,6 +5364,11 @@ function setup(ctx) {
   let globalConnectionVersion = 0;
   let defaultNarratorVoice = "";
   let defaultUserVoice = "";
+  let localLumiaOocVoice = "";
+  let useGlobalLumiaOocVoice = true;
+  let lumiaOocVoice = "";
+  let lumiaOocVoiceDirty = false;
+  let lumiaOocVoiceSaveTimer = null;
   let favoriteVoices = [];
   let favoritesSaving = false;
   let editingFavoriteVoiceId = null;
@@ -5313,6 +5424,9 @@ function setup(ctx) {
   let skippedTrackerTagsDirty = false;
   let savingSkippedTrackerTags = false;
   let skippedTrackerTagsSaveTimer = null;
+  let explicitSpeakerTags = "";
+  let explicitSpeakerTagsDirty = false;
+  let explicitSpeakerTagsSaveTimer = null;
   let speakerParsingMode = "ambiguous";
   let ttsTagStyle = "off";
   let ttsTagPlacement = "jev";
@@ -6255,11 +6369,14 @@ function setup(ctx) {
   }
   const narratorEditSlot = document.createElement("div");
   const userEditSlot = document.createElement("div");
+  const lumiaOocEditSlot = document.createElement("div");
   narratorEditSlot.hidden = true;
   userEditSlot.hidden = true;
+  lumiaOocEditSlot.hidden = true;
   const narratorVoiceDisplay = document.createElement("button");
   const userVoiceDisplay = document.createElement("button");
-  for (const [display, role] of [[narratorVoiceDisplay, "narrator"], [userVoiceDisplay, "user"]]) {
+  const lumiaOocDisplay = document.createElement("button");
+  for (const [display, role] of [[narratorVoiceDisplay, "narrator"], [userVoiceDisplay, "user"], [lumiaOocDisplay, "Lumia OOC"]]) {
     display.type = "button";
     display.className = "chat-voice-selected-voice";
     display.setAttribute("aria-label", `Selected ${role} voice; press Enter to edit voice ID`);
@@ -6267,6 +6384,7 @@ function setup(ctx) {
   }
   narratorField.slot.append(narratorVoiceDisplay, narratorEditSlot);
   userVoiceField.slot.append(userVoiceDisplay, userEditSlot);
+  lumiaOocVoiceField.slot.append(lumiaOocDisplay, lumiaOocEditSlot);
   let editingRoleVoice = null;
   const narratorInput = ctx.components.mountTextInput(narratorEditSlot, {
     value: "",
@@ -6302,8 +6420,42 @@ function setup(ctx) {
       }
     }
   });
+  const lumiaOocInput = ctx.components.mountTextInput(lumiaOocEditSlot, {
+    value: "",
+    placeholder: "Enter the Lumia/OOC voice name or ID",
+    ariaLabel: "Lumia OOC voice",
+    disabled: true,
+    onChange: () => {
+      if (applyingState) return;
+      updateRoleVoiceDisplays();
+      if (useGlobalLumiaOocVoice) {
+        lumiaOocVoice = lumiaOocInput.getValue();
+        scheduleLumiaOocSave();
+      } else {
+        localLumiaOocVoice = lumiaOocInput.getValue();
+        markChanged();
+      }
+    }
+  });
+  function scheduleLumiaOocSave() {
+    lumiaOocVoiceDirty = true;
+    if (lumiaOocVoiceSaveTimer) clearTimeout(lumiaOocVoiceSaveTimer);
+    lumiaOocVoiceSaveTimer = setTimeout(() => {
+      lumiaOocVoiceSaveTimer = null;
+      void saveLumiaOocVoice(lumiaOocVoice);
+    }, 350);
+  }
+  async function saveLumiaOocVoice(value) {
+    try {
+      await updateVoiceSettings((current) => ({ ...current, chatVoiceLumiaOocVoice: value.trim().slice(0, 512) }));
+      if (lumiaOocVoice === value) lumiaOocVoiceDirty = false;
+      setStatus("Global Lumia/OOC voice saved.", "saved");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save Lumia/OOC voice.", "error");
+    }
+  }
   function updateRoleVoiceDisplays() {
-    for (const [display, input] of [[narratorVoiceDisplay, narratorInput], [userVoiceDisplay, userVoiceInput]]) {
+    for (const [display, input] of [[narratorVoiceDisplay, narratorInput], [userVoiceDisplay, userVoiceInput], [lumiaOocDisplay, lumiaOocInput]]) {
       const voiceId = input.getValue().trim();
       display.textContent = favoriteVoices.find((voice) => voice.id === voiceId)?.name || voiceId || "Connection default voice";
       display.title = voiceId ? `Voice ID: ${voiceId}. Click to edit.` : "Click to enter a voice ID.";
@@ -6346,6 +6498,7 @@ function setup(ctx) {
   }
   bindRoleVoiceEditor("narrator", narratorVoiceDisplay, narratorEditSlot, narratorInput);
   bindRoleVoiceEditor("user", userVoiceDisplay, userEditSlot, userVoiceInput);
+  bindRoleVoiceEditor("lumia", lumiaOocDisplay, lumiaOocEditSlot, lumiaOocInput);
   function createRoleFavoritePicker(role) {
     const picker = document.createElement("select");
     picker.className = "chat-voice-favorite-select";
@@ -6355,7 +6508,7 @@ function setup(ctx) {
     picker.addEventListener("change", () => {
       const voice = picker.value;
       if (!voice || !activeChat) return;
-      const input = role === "narrator" ? narratorInput : userVoiceInput;
+      const input = role === "narrator" ? narratorInput : role === "user" ? userVoiceInput : lumiaOocInput;
       input.update({ value: voice });
       updateRoleVoiceDisplays();
       picker.value = "";
@@ -6367,12 +6520,20 @@ function setup(ctx) {
           localNarratorVoice = voice;
           markChanged();
         }
-      } else {
+      } else if (role === "user") {
         if (useGlobalUserVoice) {
           defaultUserVoice = voice;
           scheduleGlobalRoleVoiceSave("user");
         } else {
           localUserVoice = voice;
+          markChanged();
+        }
+      } else {
+        if (useGlobalLumiaOocVoice) {
+          lumiaOocVoice = voice;
+          scheduleLumiaOocSave();
+        } else {
+          localLumiaOocVoice = voice;
           markChanged();
         }
       }
@@ -6381,10 +6542,17 @@ function setup(ctx) {
   }
   const narratorFavoritePicker = createRoleFavoritePicker("narrator");
   const userFavoritePicker = createRoleFavoritePicker("user");
+  const lumiaOocFavoritePicker = createRoleFavoritePicker("lumia");
   narratorField.slot.appendChild(narratorFavoritePicker);
   userVoiceField.slot.appendChild(userFavoritePicker);
+  lumiaOocVoiceField.slot.appendChild(lumiaOocFavoritePicker);
+  const lumiaOocHint = document.createElement("div");
+  lumiaOocHint.className = "chat-voice-hint";
+  lumiaOocHint.textContent = "Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.";
+  lumiaOocVoiceField.slot.appendChild(lumiaOocHint);
   favoritePickers.add(narratorFavoritePicker);
   favoritePickers.add(userFavoritePicker);
+  favoritePickers.add(lumiaOocFavoritePicker);
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: "",
     placeholder: "tracker, state:, prefix:http:\nenclosed: ![ | ]",
@@ -6396,6 +6564,34 @@ function setup(ctx) {
   skippedTagsHint.className = "chat-voice-hint";
   skippedTagsHint.textContent = "Separate tag names, tag/comment marker pairs, and prefix rules with commas. A tag name ending in a colon, such as state:, skips matching blocks like <state:inv>...</state:inv>. A prefix rule such as prefix:http: skips whitespace-delimited text containing it. Put each enclosed rule on its own line without a trailing comma, for example: enclosed: ![ | ]. It skips text from the opening marker through the next closing marker. Markers are case-sensitive; use \\| for a literal pipe, or JSON-quoted markers to preserve surrounding spaces.";
   skippedTagsField.slot.append(skippedTagsHint);
+  const explicitSpeakerTagsInput = ctx.components.mountTextArea(explicitSpeakerTagsField.slot, {
+    value: "",
+    placeholder: "<lumiaooc> : name",
+    rows: 2,
+    ariaLabel: "Explicit speaker tag examples and name attributes",
+    onChange: () => {
+      explicitSpeakerTags = explicitSpeakerTagsInput.getValue().slice(0, 4e3);
+      explicitSpeakerTagsDirty = true;
+      if (explicitSpeakerTagsSaveTimer) clearTimeout(explicitSpeakerTagsSaveTimer);
+      explicitSpeakerTagsSaveTimer = setTimeout(() => {
+        explicitSpeakerTagsSaveTimer = null;
+        void saveExplicitSpeakerTags(explicitSpeakerTags);
+      }, 500);
+    }
+  });
+  const explicitSpeakerTagsHint = document.createElement("div");
+  explicitSpeakerTagsHint.className = "chat-voice-hint";
+  explicitSpeakerTagsHint.textContent = 'Use these rules when a tag identifies who is speaking. The enclosed text is played in that speaker\u2019s voice, without reading the tag aloud. For example, for <lumiaooc name="Lumia">Hello!</lumiaooc>, enter <lumiaooc> : name \u2014 the tag is lumiaooc and the attribute holding the speaker\u2019s name is name. Separate multiple rules with commas. Standard closing tags and repeated opening tags are supported. <lumia_ooc> is built in and does not need a rule.';
+  explicitSpeakerTagsField.slot.append(explicitSpeakerTagsHint);
+  async function saveExplicitSpeakerTags(value) {
+    try {
+      await updateVoiceSettings((current) => ({ ...current, chatVoiceExplicitSpeakerTags: value }));
+      if (explicitSpeakerTags === value) explicitSpeakerTagsDirty = false;
+      setStatus("Explicit speaker tags saved.", "saved");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save explicit speaker tags.", "error");
+    }
+  }
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
     value: "ambiguous",
     options: [
@@ -6420,7 +6616,8 @@ function setup(ctx) {
       { value: "off", label: "Off", sublabel: "Do not add inline vocal tags" },
       { value: "gemini", label: "Gemini", sublabel: "Bracketed cues, for example [happy] and [gasp]" },
       { value: "gemini38", label: "Gemini 3.8", sublabel: "Angle-bracket events, for example <sigh> and <short pause>" },
-      { value: "fish", label: "Fish S2", sublabel: "Fish cues, for example [happy] and [laughing]" }
+      { value: "fish", label: "Fish S2", sublabel: "Fish cues, for example [happy] and [laughing]" },
+      { value: "fish3", label: "Fish S3 / Drama 3", sublabel: "Fish cues with optional scoped delivery" }
     ],
     ariaLabel: "TTS vocal tag style",
     onChange: (value) => onTtsTagStyleChanged(value)
@@ -6562,6 +6759,8 @@ function setup(ctx) {
       userVoice: forSave ? localUserVoice : userVoiceInput.getValue(),
       useGlobalNarratorVoice,
       useGlobalUserVoice,
+      lumiaOocVoice: forSave ? localLumiaOocVoice : lumiaOocInput.getValue(),
+      useGlobalLumiaOocVoice,
       characterVoices: Object.fromEntries(
         [...characterInputs.entries()].map(([id, input]) => [id, input.getValue()])
       ),
@@ -6594,8 +6793,10 @@ function setup(ctx) {
   function updateRoleDefaultControls() {
     narratorDefaultToggle.checked = useGlobalNarratorVoice;
     userDefaultToggle.checked = useGlobalUserVoice;
+    lumiaOocDefaultToggle.checked = useGlobalLumiaOocVoice;
     narratorDefaultToggle.disabled = !activeChat;
     userDefaultToggle.disabled = !activeChat;
+    lumiaOocDefaultToggle.disabled = !activeChat;
   }
   function scheduleGlobalRoleVoiceSave(role) {
     const currentTimer = role === "narrator" ? narratorGlobalSaveTimer : userGlobalSaveTimer;
@@ -6635,6 +6836,14 @@ function setup(ctx) {
   };
   narratorDefaultToggle.addEventListener("change", onNarratorDefaultChange);
   userDefaultToggle.addEventListener("change", onUserDefaultChange);
+  const onLumiaOocDefaultChange = () => {
+    useGlobalLumiaOocVoice = lumiaOocDefaultToggle.checked;
+    lumiaOocInput.update({ value: useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice });
+    updateRoleVoiceDisplays();
+    updateRoleDefaultControls();
+    markChanged();
+  };
+  lumiaOocDefaultToggle.addEventListener("change", onLumiaOocDefaultChange);
   function updatePlaybackButtons() {
     const buttons = hostDocument.querySelectorAll("button");
     syncPlaybackButtons(buttons, activePlayback?.messageId ?? null, nativeTtsMessageId, nativeButtonStates, STOP_ACTION_ICON);
@@ -6670,7 +6879,7 @@ function setup(ctx) {
         messageId,
         requestId,
         mode: preferences.speakerParsingMode,
-        tagStyle: preferences.ttsTagStyle,
+        tagStyle: preferences.ttsTagStyle === "fish3" ? "fish" : preferences.ttsTagStyle,
         tagPlacement: preferences.ttsTagPlacement,
         tagLlmConnectionId: preferences.tagLlmConnectionId,
         tagLlmModel: preferences.tagLlmModel,
@@ -6733,6 +6942,7 @@ function setup(ctx) {
   function speakerDebugName(speakerId, speakers) {
     if (speakerId === null) return "narrator";
     if (speakerId === USER_SPEAKER_ID) return "user persona";
+    if (speakerId === LUMIA_OOC_SPEAKER_ID) return "Lumia/OOC";
     if (speakerId === UNCAST_SPEAKER_ID) return "uncast character";
     if (speakerId === UNRESOLVED_SPEAKER_ID) return "unresolved speech";
     const speaker = speakers.find((candidate) => candidate.id === speakerId);
@@ -7018,7 +7228,7 @@ function setup(ctx) {
     return options;
   }
   function updateTtsTagControls() {
-    ttsTagHint.textContent = ttsTagStyle === "gemini38" ? "Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose." : ttsTagStyle === "fish" && ttsTagPlacement === "llm" ? "Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request." : "Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.";
+    ttsTagHint.textContent = ttsTagStyle === "gemini38" ? "Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose." : ttsTagStyle === "fish3" && ttsTagPlacement === "llm" ? "Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues." : ttsTagStyle === "fish" && ttsTagPlacement === "llm" ? "Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request." : "Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.";
     const tagEnabled = ttsTagStyle !== "off";
     const llmEnabled = tagEnabled && ttsTagPlacement === "llm";
     ttsTagPlacementPicker.update({
@@ -7049,7 +7259,7 @@ function setup(ctx) {
     updateVoicesTabs();
   }
   function onTtsTagStyleChanged(value) {
-    ttsTagStyle = value === "gemini" || value === "gemini38" || value === "fish" ? value : "off";
+    ttsTagStyle = value === "gemini" || value === "gemini38" || value === "fish" || value === "fish3" ? value : "off";
     ttsTagPicker.update({ value: ttsTagStyle });
     updateTtsTagControls();
     scheduleLlmSettingsSave();
@@ -7264,6 +7474,7 @@ function setup(ctx) {
       const config = collectConfig();
       const connectionVersionAtLoad = globalConnectionVersion;
       const preferences = await loadPlaybackPreferences();
+      if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags;
       if (!ownsStartup()) return;
       if (savingSoundVolumes) {
         preferences.eventSoundVolume = eventSoundVolume;
@@ -7758,7 +7969,8 @@ function setup(ctx) {
           review = { segments: localSegments, usedLlm: null, failed: true };
           setStatus("Historical speaker lookup unavailable; using the message-local parser.");
         }
-        const reviewedSegments = review.segments;
+        const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers);
+        config.characterVoices[LUMIA_OOC_SPEAKER_ID] = config.lumiaOocVoice;
         updateSpeakerDebugLog(
           messageId,
           message.is_user,
@@ -7859,7 +8071,7 @@ function setup(ctx) {
         const tagSources = /* @__PURE__ */ new Map();
         let synthesisPlanFrozen = false;
         for (const segment of segments) {
-          if (segment.ttsTag && (preferences.ttsTagStyle === "fish" || segment.ttsTag.sounds.length > 0 || segment.ttsTag.pauses.length > 0) && !/\n\s*\n/u.test(segment.text.trim())) {
+          if (segment.ttsTag && (preferences.ttsTagStyle === "fish" || preferences.ttsTagStyle === "fish3" || segment.ttsTag.sounds.length > 0 || segment.ttsTag.pauses.length > 0) && !/\n\s*\n/u.test(segment.text.trim())) {
             tagSources.set(segment.ttsTag.id, {
               text: segment.ttsTag.baseText ?? segment.ttsText ?? segment.text,
               emotions: segment.ttsTag.emotions,
@@ -8038,6 +8250,9 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`);
             plan.splice(0, plan.length, ...narrationPlan);
           }
+        }
+        if (preferences.ttsTagStyle === "fish3") {
+          restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags);
         }
         if (plan.length === 0) throw new Error("This message has no playable narration or dialogue.");
         if (preferences.speakerAssignmentDebug) {
@@ -9466,7 +9681,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   });
   autoVoicePoolRefresh.addEventListener("click", () => void refreshCommunitySnapshot());
   function communityIsAvailable() {
-    return ttsTagStyle === "fish";
+    return ttsTagStyle === "fish" || ttsTagStyle === "fish3";
   }
   function updateVoicesTabs() {
     const fish = communityIsAvailable();
@@ -9710,6 +9925,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     favoritePickers.clear();
     favoritePickers.add(narratorFavoritePicker);
     favoritePickers.add(userFavoritePicker);
+    favoritePickers.add(lumiaOocFavoritePicker);
     characterList.replaceChildren();
     const ghosts = activeChat ? activeGhostVoices(activeChat.ghosts ?? [], activeChat.assistantMessageIds ?? [], activeChat.assistantMessageIds?.at(-1) ?? "", ghostVoiceLifetime) : [];
     if (characters.length === 0 && ghosts.length === 0) {
@@ -9990,8 +10206,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       editingRoleVoice = null;
       narratorEditSlot.hidden = true;
       userEditSlot.hidden = true;
+      lumiaOocEditSlot.hidden = true;
       narratorVoiceDisplay.hidden = false;
       userVoiceDisplay.hidden = false;
+      lumiaOocDisplay.hidden = false;
     }
     activeChat = next;
     context.textContent = next ? `Active chat: ${next.name}` : "Open a chat to configure its voices.";
@@ -10005,8 +10223,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     scanButton.disabled = !next || scanning;
     if (!keepRoleEditor || editingRoleVoice !== "narrator") localNarratorVoice = next?.narratorVoice ?? "";
     if (!keepRoleEditor || editingRoleVoice !== "user") localUserVoice = next?.userVoice ?? "";
+    if (!keepRoleEditor || editingRoleVoice !== "lumia") localLumiaOocVoice = next?.lumiaOocVoice ?? "";
     useGlobalNarratorVoice = next?.useGlobalNarratorVoice ?? true;
     useGlobalUserVoice = next?.useGlobalUserVoice ?? true;
+    useGlobalLumiaOocVoice = next?.useGlobalLumiaOocVoice ?? true;
     if (!keepRoleEditor || editingRoleVoice !== "narrator") narratorInput.update({
       value: next ? useGlobalNarratorVoice ? defaultNarratorVoice : localNarratorVoice : "",
       disabled: !next
@@ -10015,6 +10235,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       value: next ? useGlobalUserVoice ? defaultUserVoice : localUserVoice : "",
       disabled: !next
     });
+    if (!keepRoleEditor || editingRoleVoice !== "lumia") lumiaOocInput.update({ value: next ? useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice : "", disabled: !next });
     addNpcInput.update({ value: "", disabled: !next });
     addNpcButton.disabled = !next;
     if (!keepVoiceEditor) renderCharacters(next?.characters ?? []);
@@ -10068,6 +10289,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       if (!userGlobalSaveTimer && !savingUserGlobalVoice) {
         defaultUserVoice = preferences.defaultUserVoice;
       }
+      if (!lumiaOocVoiceDirty) lumiaOocVoice = preferences.lumiaOocVoice;
       if (activeChat) {
         if (editingRoleVoice !== "narrator") narratorInput.update({
           value: useGlobalNarratorVoice ? defaultNarratorVoice : localNarratorVoice,
@@ -10077,6 +10299,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           value: useGlobalUserVoice ? defaultUserVoice : localUserVoice,
           disabled: false
         });
+        if (editingRoleVoice !== "lumia") lumiaOocInput.update({ value: useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice, disabled: false });
       }
       updateRoleVoiceDisplays();
       updateRoleDefaultControls();
@@ -10091,6 +10314,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       if (!savingSkippedTrackerTags && !skippedTrackerTagsDirty) {
         skippedTrackerTags = preferences.skippedTrackerTags;
         skippedTrackerTagsInput.update({ value: skippedTrackerTags });
+      }
+      if (!explicitSpeakerTagsDirty) {
+        explicitSpeakerTags = preferences.explicitSpeakerTags;
+        explicitSpeakerTagsInput.update({ value: explicitSpeakerTags });
       }
       if (!savingLlmSettings && !llmSettingsSaveTimer) {
         speakerParsingMode = preferences.speakerParsingMode;
@@ -10888,8 +11115,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     connectionPicker.destroy();
     narratorInput.destroy();
     userVoiceInput.destroy();
+    lumiaOocInput.destroy();
     narratorDefaultToggle.removeEventListener("change", onNarratorDefaultChange);
     userDefaultToggle.removeEventListener("change", onUserDefaultChange);
+    lumiaOocDefaultToggle.removeEventListener("change", onLumiaOocDefaultChange);
     if (narratorGlobalSaveTimer) {
       clearTimeout(narratorGlobalSaveTimer);
       void saveDefaultRoleVoice("narrator", defaultNarratorVoice);
@@ -10898,9 +11127,17 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       clearTimeout(userGlobalSaveTimer);
       void saveDefaultRoleVoice("user", defaultUserVoice);
     }
+    if (lumiaOocVoiceSaveTimer) {
+      clearTimeout(lumiaOocVoiceSaveTimer);
+      void saveLumiaOocVoice(lumiaOocVoice);
+    }
     if (skippedTrackerTagsSaveTimer) {
       clearTimeout(skippedTrackerTagsSaveTimer);
       void saveSkippedTrackerTagsPreference(skippedTrackerTags);
+    }
+    if (explicitSpeakerTagsSaveTimer) {
+      clearTimeout(explicitSpeakerTagsSaveTimer);
+      void saveExplicitSpeakerTags(explicitSpeakerTags);
     }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer);
@@ -10925,6 +11162,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       );
     }
     skippedTrackerTagsInput.destroy();
+    explicitSpeakerTagsInput.destroy();
     speakerParsingPicker.destroy();
     ttsTagPicker.destroy();
     ttsTagPlacementPicker.destroy();

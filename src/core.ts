@@ -2146,6 +2146,8 @@ export interface ChatVoiceConfig {
   userVoice: string
   useGlobalNarratorVoice: boolean
   useGlobalUserVoice: boolean
+  lumiaOocVoice?: string
+  useGlobalLumiaOocVoice?: boolean
   characterVoices: Record<string, string>
   detectedCharacters: Array<{ id: string; name: string; messageCount: number }>
   managedCharacterIds: string[]
@@ -2652,11 +2654,20 @@ export function splitLargeVoicePlanSegments(
       const latestAtOrAfter = (candidates: number[], minimum: number) => (
         [...candidates].reverse().find(position => position >= minimum)
       )
-      const splitAt = latestAtOrAfter(sentenceBreaks, Math.floor(limit * 0.35))
+      let splitAt = latestAtOrAfter(sentenceBreaks, Math.floor(limit * 0.35))
         ?? latestAtOrAfter(clauseBreaks, Math.floor(limit * 0.55))
         ?? latestAtOrAfter(wordBreaks, Math.floor(limit * 0.7))
         ?? wordBreaks.at(-1)
         ?? limit
+      // A scoped Fish cue must remain a complete pair in each TTS request.
+      for (const match of remaining.matchAll(/<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu)) {
+        const start = match.index
+        const end = start + match[0].length
+        if (splitAt > start && splitAt < end) {
+          splitAt = start > 0 ? start : end
+          break
+        }
+      }
       const text = remaining.slice(0, splitAt).trim()
       if (!text) break
       result.push({
@@ -2986,6 +2997,8 @@ export function readConfig(
     useGlobalUserVoice: typeof raw.useGlobalUserVoice === 'boolean'
       ? raw.useGlobalUserVoice
       : !userVoice,
+    ...(typeof raw.lumiaOocVoice === 'string' ? { lumiaOocVoice: raw.lumiaOocVoice.trim().slice(0, 512) } : {}),
+    ...(typeof raw.useGlobalLumiaOocVoice === 'boolean' ? { useGlobalLumiaOocVoice: raw.useGlobalLumiaOocVoice } : {}),
     characterVoices,
     detectedCharacters: readDetectedCharacters(raw.detectedCharacters, legacyDetectedIds),
     managedCharacterIds: [...new Set(managedCharacterIds)],
@@ -6390,6 +6403,39 @@ export function continueUncastClosingSpeech(plan: SpeakerDecisionPlan, answers: 
 }
 
 export type TtsTagStyle = 'off' | 'gemini' | 'gemini38' | 'fish'
+
+/** Wrap one unambiguous phrase without allowing model output to alter spoken text. */
+export function applyFishScopedCue(text: string, cue: unknown): string {
+  if (!cue || typeof cue !== 'object' || Array.isArray(cue)) return text
+  const { tag, phrase } = cue as { tag?: unknown; phrase?: unknown }
+  if (typeof tag !== 'string' || !/^(?:whisper|emphasis|soft|fast|slow|stress|forceful)$/u.test(tag)) return text
+  if (typeof phrase !== 'string' || !phrase.trim() || phrase.length > 200 || /[<>\[\]]/u.test(phrase)) return text
+  const start = text.indexOf(phrase)
+  if (start < 0 || text.indexOf(phrase, start + 1) !== -1) return text
+  // Do not match inside a direction token or across a sentence boundary.
+  if (/[.!?][\s]/u.test(phrase)) return text
+  const before = text.slice(0, start)
+  if (before.lastIndexOf('[') > before.lastIndexOf(']') || before.lastIndexOf('<') > before.lastIndexOf('>')) return text
+  const scopes = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu
+  for (const match of text.matchAll(scopes)) {
+    if (start < match.index + match[0].length && start + phrase.length > match.index) return text
+  }
+  return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`
+}
+
+/** Restore authored Fish scopes only when their full text maps to one job. */
+export function restoreFishScopedCues<T extends { text: string }>(plan: T[], content: string, skippedTags: string): void {
+  const visible = stripSkippedTrackerBlocks(content, skippedTags)
+  const pattern = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>([^<>]+)<\/\1>/giu
+  for (const match of visible.matchAll(pattern)) {
+    const phrase = preparePlaybackContent(match[2], '').trim()
+    if (!phrase) continue
+    const indexes = plan.flatMap((item, index) => item.text.includes(phrase) ? [index] : [])
+    if (indexes.length !== 1) continue
+    const index = indexes[0]
+    plan[index] = { ...plan[index], text: applyFishScopedCue(plan[index].text, { tag: match[1].toLowerCase(), phrase }) }
+  }
+}
 
 export interface TtsTagThresholds {
   probability: number
