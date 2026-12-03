@@ -1,5 +1,7 @@
 import { preparePlaybackContent, speakerAliases, stripSkippedTrackerBlocks, unconfiguredSpeakerId, type CharacterLike, type PlaybackSegment } from './core'
 
+export const LUMIA_OOC_SPEAKER_ID = '__chat_voice_lumia_ooc__'
+
 /** Examples specify a tag and the attribute carrying its speaker name. */
 export function explicitSpeakerTagRules(settings: string): Array<{ tag: string; attribute: string }> {
   const rules: Array<{ tag: string; attribute: string }> = []
@@ -13,7 +15,7 @@ export function explicitSpeakerTagRules(settings: string): Array<{ tag: string; 
 /** Apply names only to safely aligned portions; leave unrelated segments untouched. */
 export function applyExplicitSpeakerTags(content: string, skipped: string, settings: string, segments: PlaybackSegment[], speakers: CharacterLike[]): PlaybackSegment[] {
   const rules = explicitSpeakerTagRules(settings)
-  if (!rules.length) return segments
+  if (!rules.some(rule => rule.tag === 'lumia_ooc')) rules.push({ tag: 'lumia_ooc', attribute: 'name' })
   const raw = stripSkippedTrackerBlocks(content, skipped)
   const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   const ranges: Array<{ start: number; end: number; id: string }> = []
@@ -22,12 +24,12 @@ export function applyExplicitSpeakerTags(content: string, skipped: string, setti
     for (const match of raw.matchAll(pattern)) {
       const named = match[1].match(new RegExp(`(?:^|\\s)${escape(attribute)}\\s*=\\s*(["'])(.*?)\\1`, 'iu'))
       const name = named?.[2]?.trim()
-      if (!name || name.length > 64 || !match[2].trim() || /[<>]/u.test(name)) continue
+      if ((!name && tag !== 'lumia_ooc') || (name && (name.length > 64 || /[<>]/u.test(name))) || !match[2].trim()) continue
       const bodyStart = match.index! + match[0].indexOf('>') + 1
       const start = preparePlaybackContent(raw.slice(0, bodyStart)).length
       const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length
-      const matches = speakers.filter(speaker => speakerAliases(speaker.name).some(alias => alias.toLocaleLowerCase() === name.toLocaleLowerCase()))
-      ranges.push({ start, end, id: matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) })
+      const matches = name ? speakers.filter(speaker => speakerAliases(speaker.name).some(alias => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : []
+      ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) })
     }
   }
   if (!ranges.length) return segments

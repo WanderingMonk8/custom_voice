@@ -2621,6 +2621,7 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
 }
 
 // src/explicit-speaker-tags.ts
+var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
   const rules = [];
   for (const entry of settings.split(",")) {
@@ -2631,7 +2632,7 @@ function explicitSpeakerTagRules(settings) {
 }
 function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers) {
   const rules = explicitSpeakerTagRules(settings);
-  if (!rules.length) return segments;
+  if (!rules.some((rule) => rule.tag === "lumia_ooc")) rules.push({ tag: "lumia_ooc", attribute: "name" });
   const raw = stripSkippedTrackerBlocks(content, skipped);
   const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   const ranges = [];
@@ -2640,12 +2641,12 @@ function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers
     for (const match of raw.matchAll(pattern)) {
       const named = match[1].match(new RegExp(`(?:^|\\s)${escape(attribute)}\\s*=\\s*(["'])(.*?)\\1`, "iu"));
       const name = named?.[2]?.trim();
-      if (!name || name.length > 64 || !match[2].trim() || /[<>]/u.test(name)) continue;
+      if (!name && tag !== "lumia_ooc" || name && (name.length > 64 || /[<>]/u.test(name)) || !match[2].trim()) continue;
       const bodyStart = match.index + match[0].indexOf(">") + 1;
       const start = preparePlaybackContent(raw.slice(0, bodyStart)).length;
       const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length;
-      const matches = speakers.filter((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLocaleLowerCase() === name.toLocaleLowerCase()));
-      ranges.push({ start, end, id: matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) });
+      const matches = name ? speakers.filter((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : [];
+      ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) });
     }
   }
   if (!ranges.length) return segments;
@@ -3545,6 +3546,7 @@ async function loadPlaybackPreferences() {
     skipNarration: false,
     defaultNarratorVoice: "",
     defaultUserVoice: "",
+    lumiaOocVoice: "",
     favoriteVoices: [],
     fishApiKey: "",
     communityVoicePool: [],
@@ -3604,6 +3606,7 @@ async function loadPlaybackPreferences() {
     skipNarration: row.value?.chatVoiceSkipNarration === true,
     defaultNarratorVoice: typeof row.value?.chatVoiceDefaultNarratorVoice === "string" ? row.value.chatVoiceDefaultNarratorVoice.trim().slice(0, 512) : "",
     defaultUserVoice: typeof row.value?.chatVoiceDefaultUserVoice === "string" ? row.value.chatVoiceDefaultUserVoice.trim().slice(0, 512) : "",
+    lumiaOocVoice: typeof row.value?.chatVoiceLumiaOocVoice === "string" ? row.value.chatVoiceLumiaOocVoice.trim().slice(0, 512) : "",
     favoriteVoices: readFavoriteVoices(row.value?.chatVoiceFavoriteVoices),
     fishApiKey: typeof row.value?.chatVoiceFishApiKey === "string" ? row.value.chatVoiceFishApiKey.trim().slice(0, 512) : "",
     communityVoicePool: readFavoriteVoices(row.value?.chatVoiceCommunityVoicePool),
@@ -4296,6 +4299,7 @@ function setup(ctx) {
   const tagLlmModelField = createField("Vocal tag model (optional)");
   const narratorField = createField("Narrator voice");
   const userVoiceField = createField("User voice");
+  const lumiaOocVoiceField = createField("Lumia / OOC voice");
   function addDefaultRoleToggle(field, titleText, ariaLabel) {
     field.label.textContent = "";
     field.label.classList.add("chat-voice-role-heading");
@@ -4303,7 +4307,7 @@ function setup(ctx) {
     title.textContent = titleText;
     const titleGroup = document.createElement("span");
     titleGroup.className = "chat-voice-character-title";
-    const preview = createCastPreviewButton(() => titleText, () => titleText === "Narrator voice" ? narratorInput.getValue() : userVoiceInput.getValue());
+    const preview = createCastPreviewButton(() => titleText, () => titleText === "Narrator voice" ? narratorInput.getValue() : titleText === "User voice" ? userVoiceInput.getValue() : lumiaOocInput.getValue());
     titleGroup.append(preview, title);
     const toggle = document.createElement("label");
     toggle.className = "chat-voice-role-default";
@@ -4326,6 +4330,7 @@ function setup(ctx) {
     "User voice",
     "Use the global user voice for this chat"
   );
+  const lumiaOocDefaultToggle = addDefaultRoleToggle(lumiaOocVoiceField, "Lumia / OOC voice", "Use the global Lumia OOC voice for this chat");
   const routingHint = document.createElement("div");
   routingHint.className = "chat-voice-hint";
   routingHint.textContent = "Scan reads the character card, not chat history. During playback, Jev uses Lumiverse\u2019s default Decision connection to classify paragraph and dialogue identities; everything outside quotes uses the narrator voice.";
@@ -5114,6 +5119,7 @@ function setup(ctx) {
   castSection.body.append(
     narratorField.field,
     userVoiceField.field,
+    lumiaOocVoiceField.field,
     routingHint,
     addNpcField.field,
     characterTitle,
@@ -5322,6 +5328,11 @@ function setup(ctx) {
   let globalConnectionVersion = 0;
   let defaultNarratorVoice = "";
   let defaultUserVoice = "";
+  let localLumiaOocVoice = "";
+  let useGlobalLumiaOocVoice = true;
+  let lumiaOocVoice = "";
+  let lumiaOocVoiceDirty = false;
+  let lumiaOocVoiceSaveTimer = null;
   let favoriteVoices = [];
   let favoritesSaving = false;
   let editingFavoriteVoiceId = null;
@@ -6322,11 +6333,14 @@ function setup(ctx) {
   }
   const narratorEditSlot = document.createElement("div");
   const userEditSlot = document.createElement("div");
+  const lumiaOocEditSlot = document.createElement("div");
   narratorEditSlot.hidden = true;
   userEditSlot.hidden = true;
+  lumiaOocEditSlot.hidden = true;
   const narratorVoiceDisplay = document.createElement("button");
   const userVoiceDisplay = document.createElement("button");
-  for (const [display, role] of [[narratorVoiceDisplay, "narrator"], [userVoiceDisplay, "user"]]) {
+  const lumiaOocDisplay = document.createElement("button");
+  for (const [display, role] of [[narratorVoiceDisplay, "narrator"], [userVoiceDisplay, "user"], [lumiaOocDisplay, "Lumia OOC"]]) {
     display.type = "button";
     display.className = "chat-voice-selected-voice";
     display.setAttribute("aria-label", `Selected ${role} voice; press Enter to edit voice ID`);
@@ -6334,6 +6348,7 @@ function setup(ctx) {
   }
   narratorField.slot.append(narratorVoiceDisplay, narratorEditSlot);
   userVoiceField.slot.append(userVoiceDisplay, userEditSlot);
+  lumiaOocVoiceField.slot.append(lumiaOocDisplay, lumiaOocEditSlot);
   let editingRoleVoice = null;
   const narratorInput = ctx.components.mountTextInput(narratorEditSlot, {
     value: "",
@@ -6369,8 +6384,42 @@ function setup(ctx) {
       }
     }
   });
+  const lumiaOocInput = ctx.components.mountTextInput(lumiaOocEditSlot, {
+    value: "",
+    placeholder: "Enter the Lumia/OOC voice name or ID",
+    ariaLabel: "Lumia OOC voice",
+    disabled: true,
+    onChange: () => {
+      if (applyingState) return;
+      updateRoleVoiceDisplays();
+      if (useGlobalLumiaOocVoice) {
+        lumiaOocVoice = lumiaOocInput.getValue();
+        scheduleLumiaOocSave();
+      } else {
+        localLumiaOocVoice = lumiaOocInput.getValue();
+        markChanged();
+      }
+    }
+  });
+  function scheduleLumiaOocSave() {
+    lumiaOocVoiceDirty = true;
+    if (lumiaOocVoiceSaveTimer) clearTimeout(lumiaOocVoiceSaveTimer);
+    lumiaOocVoiceSaveTimer = setTimeout(() => {
+      lumiaOocVoiceSaveTimer = null;
+      void saveLumiaOocVoice(lumiaOocVoice);
+    }, 350);
+  }
+  async function saveLumiaOocVoice(value) {
+    try {
+      await updateVoiceSettings((current) => ({ ...current, chatVoiceLumiaOocVoice: value.trim().slice(0, 512) }));
+      if (lumiaOocVoice === value) lumiaOocVoiceDirty = false;
+      setStatus("Global Lumia/OOC voice saved.", "saved");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save Lumia/OOC voice.", "error");
+    }
+  }
   function updateRoleVoiceDisplays() {
-    for (const [display, input] of [[narratorVoiceDisplay, narratorInput], [userVoiceDisplay, userVoiceInput]]) {
+    for (const [display, input] of [[narratorVoiceDisplay, narratorInput], [userVoiceDisplay, userVoiceInput], [lumiaOocDisplay, lumiaOocInput]]) {
       const voiceId = input.getValue().trim();
       display.textContent = favoriteVoices.find((voice) => voice.id === voiceId)?.name || voiceId || "Connection default voice";
       display.title = voiceId ? `Voice ID: ${voiceId}. Click to edit.` : "Click to enter a voice ID.";
@@ -6413,6 +6462,7 @@ function setup(ctx) {
   }
   bindRoleVoiceEditor("narrator", narratorVoiceDisplay, narratorEditSlot, narratorInput);
   bindRoleVoiceEditor("user", userVoiceDisplay, userEditSlot, userVoiceInput);
+  bindRoleVoiceEditor("lumia", lumiaOocDisplay, lumiaOocEditSlot, lumiaOocInput);
   function createRoleFavoritePicker(role) {
     const picker = document.createElement("select");
     picker.className = "chat-voice-favorite-select";
@@ -6422,7 +6472,7 @@ function setup(ctx) {
     picker.addEventListener("change", () => {
       const voice = picker.value;
       if (!voice || !activeChat) return;
-      const input = role === "narrator" ? narratorInput : userVoiceInput;
+      const input = role === "narrator" ? narratorInput : role === "user" ? userVoiceInput : lumiaOocInput;
       input.update({ value: voice });
       updateRoleVoiceDisplays();
       picker.value = "";
@@ -6434,12 +6484,20 @@ function setup(ctx) {
           localNarratorVoice = voice;
           markChanged();
         }
-      } else {
+      } else if (role === "user") {
         if (useGlobalUserVoice) {
           defaultUserVoice = voice;
           scheduleGlobalRoleVoiceSave("user");
         } else {
           localUserVoice = voice;
+          markChanged();
+        }
+      } else {
+        if (useGlobalLumiaOocVoice) {
+          lumiaOocVoice = voice;
+          scheduleLumiaOocSave();
+        } else {
+          localLumiaOocVoice = voice;
           markChanged();
         }
       }
@@ -6448,10 +6506,17 @@ function setup(ctx) {
   }
   const narratorFavoritePicker = createRoleFavoritePicker("narrator");
   const userFavoritePicker = createRoleFavoritePicker("user");
+  const lumiaOocFavoritePicker = createRoleFavoritePicker("lumia");
   narratorField.slot.appendChild(narratorFavoritePicker);
   userVoiceField.slot.appendChild(userFavoritePicker);
+  lumiaOocVoiceField.slot.appendChild(lumiaOocFavoritePicker);
+  const lumiaOocHint = document.createElement("div");
+  lumiaOocHint.className = "chat-voice-hint";
+  lumiaOocHint.textContent = "Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.";
+  lumiaOocVoiceField.slot.appendChild(lumiaOocHint);
   favoritePickers.add(narratorFavoritePicker);
   favoritePickers.add(userFavoritePicker);
+  favoritePickers.add(lumiaOocFavoritePicker);
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: "",
     placeholder: "tracker, state:, prefix:http:\nenclosed: ![ | ]",
@@ -6657,6 +6722,8 @@ function setup(ctx) {
       userVoice: forSave ? localUserVoice : userVoiceInput.getValue(),
       useGlobalNarratorVoice,
       useGlobalUserVoice,
+      lumiaOocVoice: forSave ? localLumiaOocVoice : lumiaOocInput.getValue(),
+      useGlobalLumiaOocVoice,
       characterVoices: Object.fromEntries(
         [...characterInputs.entries()].map(([id, input]) => [id, input.getValue()])
       ),
@@ -6689,8 +6756,10 @@ function setup(ctx) {
   function updateRoleDefaultControls() {
     narratorDefaultToggle.checked = useGlobalNarratorVoice;
     userDefaultToggle.checked = useGlobalUserVoice;
+    lumiaOocDefaultToggle.checked = useGlobalLumiaOocVoice;
     narratorDefaultToggle.disabled = !activeChat;
     userDefaultToggle.disabled = !activeChat;
+    lumiaOocDefaultToggle.disabled = !activeChat;
   }
   function scheduleGlobalRoleVoiceSave(role) {
     const currentTimer = role === "narrator" ? narratorGlobalSaveTimer : userGlobalSaveTimer;
@@ -6730,6 +6799,14 @@ function setup(ctx) {
   };
   narratorDefaultToggle.addEventListener("change", onNarratorDefaultChange);
   userDefaultToggle.addEventListener("change", onUserDefaultChange);
+  const onLumiaOocDefaultChange = () => {
+    useGlobalLumiaOocVoice = lumiaOocDefaultToggle.checked;
+    lumiaOocInput.update({ value: useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice });
+    updateRoleVoiceDisplays();
+    updateRoleDefaultControls();
+    markChanged();
+  };
+  lumiaOocDefaultToggle.addEventListener("change", onLumiaOocDefaultChange);
   function updatePlaybackButtons() {
     const buttons = hostDocument.querySelectorAll("button");
     syncPlaybackButtons(buttons, activePlayback?.messageId ?? null, nativeTtsMessageId, nativeButtonStates, STOP_ACTION_ICON);
@@ -6828,6 +6905,7 @@ function setup(ctx) {
   function speakerDebugName(speakerId, speakers) {
     if (speakerId === null) return "narrator";
     if (speakerId === USER_SPEAKER_ID) return "user persona";
+    if (speakerId === LUMIA_OOC_SPEAKER_ID) return "Lumia/OOC";
     if (speakerId === UNCAST_SPEAKER_ID) return "uncast character";
     if (speakerId === UNRESOLVED_SPEAKER_ID) return "unresolved speech";
     const speaker = speakers.find((candidate) => candidate.id === speakerId);
@@ -7855,6 +7933,7 @@ function setup(ctx) {
           setStatus("Historical speaker lookup unavailable; using the message-local parser.");
         }
         const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers);
+        config.characterVoices[LUMIA_OOC_SPEAKER_ID] = config.lumiaOocVoice;
         updateSpeakerDebugLog(
           messageId,
           message.is_user,
@@ -9806,6 +9885,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     favoritePickers.clear();
     favoritePickers.add(narratorFavoritePicker);
     favoritePickers.add(userFavoritePicker);
+    favoritePickers.add(lumiaOocFavoritePicker);
     characterList.replaceChildren();
     const ghosts = activeChat ? activeGhostVoices(activeChat.ghosts ?? [], activeChat.assistantMessageIds ?? [], activeChat.assistantMessageIds?.at(-1) ?? "", ghostVoiceLifetime) : [];
     if (characters.length === 0 && ghosts.length === 0) {
@@ -10086,8 +10166,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       editingRoleVoice = null;
       narratorEditSlot.hidden = true;
       userEditSlot.hidden = true;
+      lumiaOocEditSlot.hidden = true;
       narratorVoiceDisplay.hidden = false;
       userVoiceDisplay.hidden = false;
+      lumiaOocDisplay.hidden = false;
     }
     activeChat = next;
     context.textContent = next ? `Active chat: ${next.name}` : "Open a chat to configure its voices.";
@@ -10101,8 +10183,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     scanButton.disabled = !next || scanning;
     if (!keepRoleEditor || editingRoleVoice !== "narrator") localNarratorVoice = next?.narratorVoice ?? "";
     if (!keepRoleEditor || editingRoleVoice !== "user") localUserVoice = next?.userVoice ?? "";
+    if (!keepRoleEditor || editingRoleVoice !== "lumia") localLumiaOocVoice = next?.lumiaOocVoice ?? "";
     useGlobalNarratorVoice = next?.useGlobalNarratorVoice ?? true;
     useGlobalUserVoice = next?.useGlobalUserVoice ?? true;
+    useGlobalLumiaOocVoice = next?.useGlobalLumiaOocVoice ?? true;
     if (!keepRoleEditor || editingRoleVoice !== "narrator") narratorInput.update({
       value: next ? useGlobalNarratorVoice ? defaultNarratorVoice : localNarratorVoice : "",
       disabled: !next
@@ -10111,6 +10195,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       value: next ? useGlobalUserVoice ? defaultUserVoice : localUserVoice : "",
       disabled: !next
     });
+    if (!keepRoleEditor || editingRoleVoice !== "lumia") lumiaOocInput.update({ value: next ? useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice : "", disabled: !next });
     addNpcInput.update({ value: "", disabled: !next });
     addNpcButton.disabled = !next;
     if (!keepVoiceEditor) renderCharacters(next?.characters ?? []);
@@ -10164,6 +10249,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       if (!userGlobalSaveTimer && !savingUserGlobalVoice) {
         defaultUserVoice = preferences.defaultUserVoice;
       }
+      if (!lumiaOocVoiceDirty) lumiaOocVoice = preferences.lumiaOocVoice;
       if (activeChat) {
         if (editingRoleVoice !== "narrator") narratorInput.update({
           value: useGlobalNarratorVoice ? defaultNarratorVoice : localNarratorVoice,
@@ -10173,6 +10259,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           value: useGlobalUserVoice ? defaultUserVoice : localUserVoice,
           disabled: false
         });
+        if (editingRoleVoice !== "lumia") lumiaOocInput.update({ value: useGlobalLumiaOocVoice ? lumiaOocVoice : localLumiaOocVoice, disabled: false });
       }
       updateRoleVoiceDisplays();
       updateRoleDefaultControls();
@@ -10988,8 +11075,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     connectionPicker.destroy();
     narratorInput.destroy();
     userVoiceInput.destroy();
+    lumiaOocInput.destroy();
     narratorDefaultToggle.removeEventListener("change", onNarratorDefaultChange);
     userDefaultToggle.removeEventListener("change", onUserDefaultChange);
+    lumiaOocDefaultToggle.removeEventListener("change", onLumiaOocDefaultChange);
     if (narratorGlobalSaveTimer) {
       clearTimeout(narratorGlobalSaveTimer);
       void saveDefaultRoleVoice("narrator", defaultNarratorVoice);
@@ -10997,6 +11086,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     if (userGlobalSaveTimer) {
       clearTimeout(userGlobalSaveTimer);
       void saveDefaultRoleVoice("user", defaultUserVoice);
+    }
+    if (lumiaOocVoiceSaveTimer) {
+      clearTimeout(lumiaOocVoiceSaveTimer);
+      void saveLumiaOocVoice(lumiaOocVoice);
     }
     if (skippedTrackerTagsSaveTimer) {
       clearTimeout(skippedTrackerTagsSaveTimer);

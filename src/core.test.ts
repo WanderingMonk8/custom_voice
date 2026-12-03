@@ -16,7 +16,7 @@ import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSo
 import { SoundCuePreparation } from './sound-preparation'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
-import { applyExplicitSpeakerTags, explicitSpeakerTagRules } from './explicit-speaker-tags'
+import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
 class FakeSoundStorage implements SoundUserStorage {
@@ -6042,6 +6042,15 @@ test('explicit speaker tag examples support named attributes and both closing fo
   assert.equal(filtered.filter(item => item.speakerId === 'unconfigured:other').length, 1)
 })
 
+test('native Lumia OOC blocks use their dedicated identity without a custom rule', () => {
+  const raw = 'Story. <lumia_ooc>Here is my comment.</lumia_ooc> More story.'
+  const result = applyExplicitSpeakerTags(raw, '', '', [{ text: 'Story. Here is my comment. More story.', speakerId: null }], [])
+  assert.deepEqual(result.map(item => [item.text, item.speakerId]), [['Story.', null], ['Here is my comment.', LUMIA_OOC_SPEAKER_ID], ['More story.', null]])
+  const named = applyExplicitSpeakerTags('<lumia_ooc name="Lumia">Hello.</lumia_ooc>', '', '', [{ text: 'Hello.', speakerId: null }], [{ id: 'lumia', name: 'Lumia' }])
+  assert.equal(named[0].speakerId, 'lumia')
+  assert.deepEqual(applyExplicitSpeakerTags(raw, 'lumia_ooc', '', [{ text: 'Story. More story.', speakerId: null }], []), [{ text: 'Story. More story.', speakerId: null }])
+})
+
 test('autoplay deadline waits and can be cancelled without blocking the queue', async () => {
   const alreadyAborted = new AbortController()
   alreadyAborted.abort()
@@ -6861,6 +6870,19 @@ test('persists the dedicated user voice in extension metadata', () => {
   assert.equal(restored.userVoice, 'persona-voice')
   assert.equal(restored.useGlobalNarratorVoice, false)
   assert.equal(restored.useGlobalUserVoice, false)
+})
+
+test('Lumia OOC chat voice and global preference survive configuration round trips', () => {
+  const metadata = applyConfigToMetadata({}, {
+    version: 7, messageLimit: 20, connectionId: 'tts', narratorVoice: '', userVoice: '',
+    useGlobalNarratorVoice: true, useGlobalUserVoice: true,
+    lumiaOocVoice: 'lumia-voice', useGlobalLumiaOocVoice: false,
+    characterVoices: {}, detectedCharacters: [], managedCharacterIds: [], parsedMessages: {},
+  })
+  const restored = readConfig(metadata, [])
+  assert.equal(restored.lumiaOocVoice, 'lumia-voice')
+  assert.equal(restored.useGlobalLumiaOocVoice, false)
+  assert.equal(readConfig({}, []).useGlobalLumiaOocVoice ?? true, true)
 })
 
 test('routes explicitly attributed user-persona dialogue to the dedicated speaker role', () => {

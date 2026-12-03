@@ -2146,6 +2146,8 @@ export interface ChatVoiceConfig {
   userVoice: string
   useGlobalNarratorVoice: boolean
   useGlobalUserVoice: boolean
+  lumiaOocVoice?: string
+  useGlobalLumiaOocVoice?: boolean
   characterVoices: Record<string, string>
   detectedCharacters: Array<{ id: string; name: string; messageCount: number }>
   managedCharacterIds: string[]
@@ -2986,6 +2988,8 @@ export function readConfig(
     useGlobalUserVoice: typeof raw.useGlobalUserVoice === 'boolean'
       ? raw.useGlobalUserVoice
       : !userVoice,
+    ...(typeof raw.lumiaOocVoice === 'string' ? { lumiaOocVoice: raw.lumiaOocVoice.trim().slice(0, 512) } : {}),
+    ...(typeof raw.useGlobalLumiaOocVoice === 'boolean' ? { useGlobalLumiaOocVoice: raw.useGlobalLumiaOocVoice } : {}),
     characterVoices,
     detectedCharacters: readDetectedCharacters(raw.detectedCharacters, legacyDetectedIds),
     managedCharacterIds: [...new Set(managedCharacterIds)],

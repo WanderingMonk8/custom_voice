@@ -249,6 +249,8 @@ type FrontendMessage =
         userVoice: string
         useGlobalNarratorVoice: boolean
         useGlobalUserVoice: boolean
+        lumiaOocVoice?: string
+        useGlobalLumiaOocVoice?: boolean
         characterVoices: Record<string, string>
         characters: Array<{ id: string; name: string; messageCount: number }>
       }
@@ -369,6 +371,8 @@ async function buildState(chat: ChatLike, userId?: string) {
     userVoice: config.userVoice,
     useGlobalNarratorVoice: config.useGlobalNarratorVoice,
     useGlobalUserVoice: config.useGlobalUserVoice,
+    lumiaOocVoice: config.lumiaOocVoice ?? '',
+    useGlobalLumiaOocVoice: config.useGlobalLumiaOocVoice ?? true,
     cardCharacterIds: candidates.map(character => character.id),
     characters: detected.map((character) => ({
       ...character,
@@ -454,6 +458,8 @@ function sanitizeSaveConfig(
       : '',
     useGlobalNarratorVoice: input.useGlobalNarratorVoice === true,
     useGlobalUserVoice: input.useGlobalUserVoice === true,
+    lumiaOocVoice: typeof input.lumiaOocVoice === 'string' ? input.lumiaOocVoice.trim().slice(0, 512) : '',
+    useGlobalLumiaOocVoice: input.useGlobalLumiaOocVoice !== false,
     characterVoices,
     detectedCharacters,
     managedCharacterIds: previous.managedCharacterIds,
