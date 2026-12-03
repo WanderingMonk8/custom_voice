@@ -9,7 +9,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundPlanErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, parseFreesoundSearch, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
+import { alignSoundSourceSegments, ambienceInstructionAtBoundary, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, competingSoundCueIndexes, interleaveSoundEvents, isClearSceneChangeAnchor, localOpeningAmbience, mapSoundCueBoundaries, mergeOpeningSoundCues, missingSoundAlreadyCovered, parseMissingSoundSuggestions, parseSoundScenePlan, playBoundaryThenWaitForVoice, shortlistSoundAssets, shortlistSoundPlannerAssets, soundAlignmentText, soundOpeningExcerpt, splitNarrationForSoundEvents } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSoundVolume, renderSoundMix, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
@@ -255,6 +255,19 @@ test('missing sound suggestions require bounded safe searches and unique scene a
   assert.deepEqual(parseMissingSoundSuggestions('not json', message), [])
 })
 
+test('automatic lookup skips only overlapping cues with matching sound metadata', () => {
+  const message = 'Music plays while crickets chirp outside. Later rain begins.'
+  const cricket = { version: 1 as const, id: 'cricket', name: 'cricket chirping loop', description: '', tags: ['crickets'], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
+  const piano = { ...cricket, id: 'piano', name: 'piano music', tags: ['piano'] }
+  const anchor = 'crickets chirp outside'
+  const cue = { kind: 'ambience' as const, action: 'play' as const, assetId: 'cricket', anchor, offset: message.indexOf(anchor), position: 'before' as const }
+  const suggestion = { kind: 'ambience' as const, query: 'crickets chirping', anchor }
+  assert.equal(missingSoundAlreadyCovered(suggestion, [cue], [cricket], message), true)
+  assert.equal(missingSoundAlreadyCovered(suggestion, [{ ...cue, assetId: 'piano' }], [piano], message), false)
+  assert.equal(missingSoundAlreadyCovered({ ...suggestion, anchor: 'Later rain begins' }, [cue], [cricket], message), false)
+  assert.equal(missingSoundAlreadyCovered(suggestion, [cue], [], message), false)
+})
+
 test('Freesound search results validate metadata and never trust remote URLs', () => {
   const results = parseFreesoundSearch({ results: [
     { id: 123, name: ' Creek ', username: 'artist', license: 'CC0', duration: 42, url: 'https://malicious.example/' },
@@ -487,6 +500,10 @@ test('opening sound excerpt is bounded and ends at a safe early boundary', () =>
   assert.ok(message.startsWith(opening))
   assert.match(opening, /[.!?]$/u)
   assert.equal(soundOpeningExcerpt('Short scene.'), 'Short scene.')
+  const extended = soundOpeningExcerpt(message, 1000)
+  assert.ok(extended.length <= 1000)
+  assert.ok(extended.length > opening.length)
+  assert.ok(extended.includes('The door opens.'))
 })
 
 test('local opening ambience requires a unique active narrated match', () => {

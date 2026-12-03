@@ -52,14 +52,28 @@ export function soundAlignmentText(segment: VoicePlanSegment): string {
 }
 
 /** A short opening excerpt, ending at a sentence boundary where practical. */
-export function soundOpeningExcerpt(message: string): string {
-  if (message.length <= 420) return message
-  const prefix = message.slice(0, 420)
+export function soundOpeningExcerpt(message: string, maxChars = 420): string {
+  if (message.length <= maxChars) return message
+  const prefix = message.slice(0, maxChars)
   const breaks = [...prefix.matchAll(/[.!?](?=\s|$)/gu)].map(match => (match.index ?? 0) + 1)
   const end = [...breaks].reverse().find(index => index >= 160)
   if (end) return message.slice(0, end)
   const space = prefix.lastIndexOf(' ')
-  return message.slice(0, space >= 160 ? space : 420)
+  return message.slice(0, space >= 160 ? space : maxChars)
+}
+
+/** Suppress a missing-sound lookup only when an overlapping cue has matching asset metadata. */
+export function missingSoundAlreadyCovered(suggestion: MissingSoundSuggestion, cues: readonly SoundSceneCue[], assets: readonly FavoriteSound[], message: string): boolean {
+  const offset = message.indexOf(suggestion.anchor)
+  if (offset < 0) return false
+  const terms = (text: string) => (text.toLocaleLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []).map(word => word.replace(/(?:ing|es|s)$/u, ''))
+  const query = new Set(terms(suggestion.query))
+  if (!query.size) return false
+  return cues.some(cue => {
+    if (cue.kind !== suggestion.kind || cue.action !== 'play' || cue.offset >= offset + suggestion.anchor.length || offset >= cue.offset + cue.anchor.length) return false
+    const asset = assets.find(item => item.id === cue.assetId && item.kind === suggestion.kind)
+    return !!asset && terms([asset.name, asset.description, ...asset.tags].join(' ')).some(term => query.has(term))
+  })
 }
 
 /** Merge an early opening plan with the full plan without replaying shared cues. */

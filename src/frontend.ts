@@ -11,7 +11,7 @@ import { selectSoundLibraryTab } from './sound-library-tabs'
 import { clearAutomaticSoundCache } from './sound-cache-clear'
 import { automaticSoundErrorCategory, soundRequestTimeoutMs } from './sound-plan-diagnostics'
 import { isFreesoundCc0, isFreesoundImportLicense, rankAutomaticFreesoundResults, safeFreesoundPreviewUrl, type FreesoundSearchResult } from './freesound'
-import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
+import { alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
 import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
@@ -4635,6 +4635,8 @@ export function setup(ctx: SpindleFrontendContext) {
               let stage = 'cache'
               try {
                 const cached = await automaticCache
+                const assets = [...(soundLibrarySnapshot ?? []), ...cached]
+                if (missingSoundAlreadyCovered(suggestion, eventCues, assets, eventSourceText)) { logAutomaticSound(`${label}: matching cue already covers this sound; lookup skipped.`); return }
                 let favorite = cached.find(item => item.kind === suggestion.kind && item.description === `query:${suggestion.query.toLocaleLowerCase()}`)
                 logAutomaticSound(`${label}: cache ${favorite ? 'hit' : 'miss'}.`)
                 if (!favorite) {
@@ -4658,10 +4660,12 @@ export function setup(ctx: SpindleFrontendContext) {
                   logAutomaticSound(`${label}: ${favorite ? 'saved to cache' : 'cache write returned no record'}.`)
                 }
                 if (!favorite || soundWorkClosed || playback.controller.signal.aborted || !fullCues) { logAutomaticSound(`${label}: not added to playback (playback finished, stopped, or no cache record).`); return }
+                if (missingSoundAlreadyCovered(suggestion, eventCues, [...(soundLibrarySnapshot ?? []), ...cached], eventSourceText)) { logAutomaticSound(`${label}: matching cue arrived during lookup; duplicate skipped.`); return }
                 automaticSoundIds.add(favorite.id)
                 stage = 'asset preparation'
                 await prepareEventAsset(favorite.id, true)
                 if (soundWorkClosed || playback.controller.signal.aborted || !eventAssets.has(favorite.id) || !fullCues) { logAutomaticSound(`${label}: asset not ready or playback ended; skipped.`); return }
+                if (missingSoundAlreadyCovered(suggestion, eventCues, [...(soundLibrarySnapshot ?? []), ...cached], eventSourceText)) { logAutomaticSound(`${label}: matching cue arrived during preparation; duplicate skipped.`); return }
                 const offset = eventSourceText.indexOf(suggestion.anchor)
                 if (offset < 0) { logAutomaticSound(`${label}: anchor unavailable; skipped.`); return }
                 const cue: SoundSceneCue = { kind: suggestion.kind, action: 'play', assetId: favorite.id, anchor: suggestion.anchor, offset, position: suggestion.kind === 'event' ? 'after' : 'before' }
