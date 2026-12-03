@@ -1037,6 +1037,8 @@ import {
   applyCustomTtsEmotionCues,
   applyCustomTtsEmotionCuesWithModulation,
   applyLeadingTtsCues,
+  applyFishScopedCue,
+  restoreFishScopedCues,
   expandSpokenTitles,
   applyTtsSpeakerContinuity,
   applyTtsTagSelections,
@@ -2575,6 +2577,37 @@ test('carries a Fish modulation through later sentences', () => {
     ),
     '[quietly relieved] [whispering] Wait. [quietly relieved] [whispering] [gasp] You heard [desperate but controlled] [whispering] that too? [desperate but controlled] [whispering] It changes everything.',
   )
+})
+
+test('scoped Fish cues require one safe, unambiguous exact phrase', () => {
+  const text = '[calm] Please go quietly now.'
+  assert.equal(applyFishScopedCue(text, { tag: 'whisper', phrase: 'go quietly' }), '[calm] Please <whisper>go quietly</whisper> now.')
+  for (const cue of [
+    { tag: 'angry', phrase: 'go quietly' },
+    { tag: 'whisper', phrase: 'missing' },
+    { tag: 'whisper', phrase: '[calm]' },
+    { tag: 'whisper', phrase: 'calm' },
+  ]) assert.equal(applyFishScopedCue(text, cue), text)
+  assert.equal(applyFishScopedCue('go go', { tag: 'soft', phrase: 'go' }), 'go go')
+})
+
+test('splitting long speech keeps scoped Fish tags together', () => {
+  const text = `${'Some words '.repeat(8)}<whisper>${'quiet words '.repeat(12)}</whisper> ${'More words '.repeat(10)}`
+  const chunks = splitLargeVoicePlanSegments([{ text, voice: 'v' }], 100)
+  assert.ok(chunks.length > 1)
+  assert.ok(chunks.every(chunk => chunk.text.includes('<whisper>') === chunk.text.includes('</whisper>')))
+})
+
+test('restores authored Fish scopes only when their phrase maps unambiguously', () => {
+  const plan = [{ text: 'Please keep this secret.' }, { text: 'Say hello.' }]
+  restoreFishScopedCues(plan, 'Please <whisper>keep this secret</whisper>. Say hello.', '')
+  assert.equal(plan[0].text, 'Please <whisper>keep this secret</whisper>.')
+  const ambiguous = [{ text: 'hello' }, { text: 'hello' }]
+  restoreFishScopedCues(ambiguous, '<soft>hello</soft> hello', '')
+  assert.deepEqual(ambiguous, [{ text: 'hello' }, { text: 'hello' }])
+  const skipped = [{ text: 'secret' }]
+  restoreFishScopedCues(skipped, '<notes><whisper>secret</whisper></notes> secret', 'notes')
+  assert.equal(skipped[0].text, 'secret')
 })
 
 test('validates a Fish modulation marker without treating it as spoken text', () => {

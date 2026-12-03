@@ -1049,7 +1049,15 @@ function splitLargeVoicePlanSegments(segments, maximumChars = DEFAULT_MAX_TTS_SE
         else if (/[,;:—–]/u.test(previous)) clauseBreaks.push(index);
       }
       const latestAtOrAfter = (candidates, minimum) => [...candidates].reverse().find((position) => position >= minimum);
-      const splitAt = latestAtOrAfter(sentenceBreaks, Math.floor(limit * 0.35)) ?? latestAtOrAfter(clauseBreaks, Math.floor(limit * 0.55)) ?? latestAtOrAfter(wordBreaks, Math.floor(limit * 0.7)) ?? wordBreaks.at(-1) ?? limit;
+      let splitAt = latestAtOrAfter(sentenceBreaks, Math.floor(limit * 0.35)) ?? latestAtOrAfter(clauseBreaks, Math.floor(limit * 0.55)) ?? latestAtOrAfter(wordBreaks, Math.floor(limit * 0.7)) ?? wordBreaks.at(-1) ?? limit;
+      for (const match of remaining.matchAll(/<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu)) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (splitAt > start && splitAt < end) {
+          splitAt = start > 0 ? start : end;
+          break;
+        }
+      }
       const text = remaining.slice(0, splitAt).trim();
       if (!text) break;
       result.push({
@@ -2228,6 +2236,34 @@ var TURN_RELATION_CRITERIA = {
 };
 var DEFAULT_SPEAKER_LOOKBACK = 6;
 var MAX_SPEAKER_LOOKBACK = 100;
+function applyFishScopedCue(text, cue) {
+  if (!cue || typeof cue !== "object" || Array.isArray(cue)) return text;
+  const { tag, phrase } = cue;
+  if (typeof tag !== "string" || !/^(?:whisper|emphasis|soft|fast|slow|stress|forceful)$/u.test(tag)) return text;
+  if (typeof phrase !== "string" || !phrase.trim() || phrase.length > 200 || /[<>\[\]]/u.test(phrase)) return text;
+  const start = text.indexOf(phrase);
+  if (start < 0 || text.indexOf(phrase, start + 1) !== -1) return text;
+  if (/[.!?][\s]/u.test(phrase)) return text;
+  const before = text.slice(0, start);
+  if (before.lastIndexOf("[") > before.lastIndexOf("]") || before.lastIndexOf("<") > before.lastIndexOf(">")) return text;
+  const scopes = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>[\s\S]*?<\/\1>/gu;
+  for (const match of text.matchAll(scopes)) {
+    if (start < match.index + match[0].length && start + phrase.length > match.index) return text;
+  }
+  return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`;
+}
+function restoreFishScopedCues(plan, content, skippedTags) {
+  const visible = stripSkippedTrackerBlocks(content, skippedTags);
+  const pattern = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>([^<>]+)<\/\1>/giu;
+  for (const match of visible.matchAll(pattern)) {
+    const phrase = preparePlaybackContent(match[2], "").trim();
+    if (!phrase) continue;
+    const indexes = plan.flatMap((item, index2) => item.text.includes(phrase) ? [index2] : []);
+    if (indexes.length !== 1) continue;
+    const index = indexes[0];
+    plan[index] = { ...plan[index], text: applyFishScopedCue(plan[index].text, { tag: match[1].toLowerCase(), phrase }) };
+  }
+}
 var TTS_EMOTION_OPTIONS = [
   { value: "happy", description: "Cheerful, upbeat." },
   { value: "sad", description: "Melancholic, downcast." },
@@ -3559,7 +3595,7 @@ async function loadPlaybackPreferences() {
   const speed = typeof row.value?.ttsSpeed === "number" ? row.value.ttsSpeed : 1;
   const volume = typeof row.value?.ttsVolume === "number" ? row.value.ttsVolume : 1;
   const speakerParsingMode = row.value?.chatVoiceSpeakerParsingMode === "off" ? "off" : "ambiguous";
-  const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === "gemini" || row.value?.chatVoiceTtsTagStyle === "gemini38" || row.value?.chatVoiceTtsTagStyle === "fish" ? row.value.chatVoiceTtsTagStyle : "off";
+  const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === "gemini" || row.value?.chatVoiceTtsTagStyle === "gemini38" || row.value?.chatVoiceTtsTagStyle === "fish" || row.value?.chatVoiceTtsTagStyle === "fish3" ? row.value.chatVoiceTtsTagStyle : "off";
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === "llm" ? "llm" : "jev";
   return {
     eventSounds: row.value?.chatVoiceEventSounds === true,
@@ -6580,7 +6616,8 @@ function setup(ctx) {
       { value: "off", label: "Off", sublabel: "Do not add inline vocal tags" },
       { value: "gemini", label: "Gemini", sublabel: "Bracketed cues, for example [happy] and [gasp]" },
       { value: "gemini38", label: "Gemini 3.8", sublabel: "Angle-bracket events, for example <sigh> and <short pause>" },
-      { value: "fish", label: "Fish S2 / S3 / Drama 3", sublabel: "Fish cues, for example [happy] and [laughing]" }
+      { value: "fish", label: "Fish S2", sublabel: "Fish cues, for example [happy] and [laughing]" },
+      { value: "fish3", label: "Fish S3 / Drama 3", sublabel: "Fish cues with optional scoped delivery" }
     ],
     ariaLabel: "TTS vocal tag style",
     onChange: (value) => onTtsTagStyleChanged(value)
@@ -6842,7 +6879,7 @@ function setup(ctx) {
         messageId,
         requestId,
         mode: preferences.speakerParsingMode,
-        tagStyle: preferences.ttsTagStyle,
+        tagStyle: preferences.ttsTagStyle === "fish3" ? "fish" : preferences.ttsTagStyle,
         tagPlacement: preferences.ttsTagPlacement,
         tagLlmConnectionId: preferences.tagLlmConnectionId,
         tagLlmModel: preferences.tagLlmModel,
@@ -7191,7 +7228,7 @@ function setup(ctx) {
     return options;
   }
   function updateTtsTagControls() {
-    ttsTagHint.textContent = ttsTagStyle === "gemini38" ? "Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose." : ttsTagStyle === "fish" && ttsTagPlacement === "llm" ? "Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request." : "Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.";
+    ttsTagHint.textContent = ttsTagStyle === "gemini38" ? "Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose." : ttsTagStyle === "fish3" && ttsTagPlacement === "llm" ? "Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues." : ttsTagStyle === "fish" && ttsTagPlacement === "llm" ? "Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request." : "Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.";
     const tagEnabled = ttsTagStyle !== "off";
     const llmEnabled = tagEnabled && ttsTagPlacement === "llm";
     ttsTagPlacementPicker.update({
@@ -7222,7 +7259,7 @@ function setup(ctx) {
     updateVoicesTabs();
   }
   function onTtsTagStyleChanged(value) {
-    ttsTagStyle = value === "gemini" || value === "gemini38" || value === "fish" ? value : "off";
+    ttsTagStyle = value === "gemini" || value === "gemini38" || value === "fish" || value === "fish3" ? value : "off";
     ttsTagPicker.update({ value: ttsTagStyle });
     updateTtsTagControls();
     scheduleLlmSettingsSave();
@@ -8034,7 +8071,7 @@ function setup(ctx) {
         const tagSources = /* @__PURE__ */ new Map();
         let synthesisPlanFrozen = false;
         for (const segment of segments) {
-          if (segment.ttsTag && (preferences.ttsTagStyle === "fish" || segment.ttsTag.sounds.length > 0 || segment.ttsTag.pauses.length > 0) && !/\n\s*\n/u.test(segment.text.trim())) {
+          if (segment.ttsTag && (preferences.ttsTagStyle === "fish" || preferences.ttsTagStyle === "fish3" || segment.ttsTag.sounds.length > 0 || segment.ttsTag.pauses.length > 0) && !/\n\s*\n/u.test(segment.text.trim())) {
             tagSources.set(segment.ttsTag.id, {
               text: segment.ttsTag.baseText ?? segment.ttsText ?? segment.text,
               emotions: segment.ttsTag.emotions,
@@ -8213,6 +8250,9 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`);
             plan.splice(0, plan.length, ...narrationPlan);
           }
+        }
+        if (preferences.ttsTagStyle === "fish3") {
+          restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags);
         }
         if (plan.length === 0) throw new Error("This message has no playable narration or dialogue.");
         if (preferences.speakerAssignmentDebug) {
@@ -9641,7 +9681,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   });
   autoVoicePoolRefresh.addEventListener("click", () => void refreshCommunitySnapshot());
   function communityIsAvailable() {
-    return ttsTagStyle === "fish";
+    return ttsTagStyle === "fish" || ttsTagStyle === "fish3";
   }
   function updateVoicesTabs() {
     const fish = communityIsAvailable();

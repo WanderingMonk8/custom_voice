@@ -46,6 +46,7 @@ import {
   readAutoplayDelaySeconds,
   readAutomaticVoicePreferences,
   resolveGlobalTtsConnection,
+  restoreFishScopedCues,
   encodeConcatenatedWav,
   expiredSavedAudioRecords,
   expandSpokenTitles,
@@ -447,7 +448,7 @@ interface PlaybackPreferences {
   skippedTrackerTags: string
   explicitSpeakerTags: string
   speakerParsingMode: 'off' | 'ambiguous'
-  ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish'
+  ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' | 'fish3'
   ttsTagPlacement: 'jev' | 'llm'
   tagLlmConnectionId: string
   tagLlmModel: string
@@ -572,6 +573,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
   const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === 'gemini'
     || row.value?.chatVoiceTtsTagStyle === 'gemini38'
     || row.value?.chatVoiceTtsTagStyle === 'fish'
+    || row.value?.chatVoiceTtsTagStyle === 'fish3'
     ? row.value.chatVoiceTtsTagStyle
     : 'off'
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === 'llm' ? 'llm' : 'jev'
@@ -705,7 +707,7 @@ function saveLlmParsingPreferences(
 }
 
 function saveTtsTagPreferences(
-  style: 'off' | 'gemini' | 'gemini38' | 'fish',
+  style: PlaybackPreferences['ttsTagStyle'],
   placement: 'jev' | 'llm',
   connectionId: string,
   model: string,
@@ -2373,7 +2375,7 @@ export function setup(ctx: SpindleFrontendContext) {
   let explicitSpeakerTagsDirty = false
   let explicitSpeakerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let speakerParsingMode: 'off' | 'ambiguous' = 'ambiguous'
-  let ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' = 'off'
+  let ttsTagStyle: PlaybackPreferences['ttsTagStyle'] = 'off'
   let ttsTagPlacement: 'jev' | 'llm' = 'jev'
   let tagLlmConnectionId = ''
   let tagLlmModel = ''
@@ -3340,7 +3342,8 @@ export function setup(ctx: SpindleFrontendContext) {
       { value: 'off', label: 'Off', sublabel: 'Do not add inline vocal tags' },
       { value: 'gemini', label: 'Gemini', sublabel: 'Bracketed cues, for example [happy] and [gasp]' },
       { value: 'gemini38', label: 'Gemini 3.8', sublabel: 'Angle-bracket events, for example <sigh> and <short pause>' },
-      { value: 'fish', label: 'Fish S2 / S3 / Drama 3', sublabel: 'Fish cues, for example [happy] and [laughing]' },
+      { value: 'fish', label: 'Fish S2', sublabel: 'Fish cues, for example [happy] and [laughing]' },
+      { value: 'fish3', label: 'Fish S3 / Drama 3', sublabel: 'Fish cues with optional scoped delivery' },
     ],
     ariaLabel: 'TTS vocal tag style',
     onChange: value => onTtsTagStyleChanged(value),
@@ -3620,7 +3623,7 @@ export function setup(ctx: SpindleFrontendContext) {
         messageId,
         requestId,
         mode: preferences.speakerParsingMode,
-        tagStyle: preferences.ttsTagStyle,
+        tagStyle: preferences.ttsTagStyle === 'fish3' ? 'fish' : preferences.ttsTagStyle,
         tagPlacement: preferences.ttsTagPlacement,
         tagLlmConnectionId: preferences.tagLlmConnectionId,
         tagLlmModel: preferences.tagLlmModel,
@@ -4105,6 +4108,8 @@ export function setup(ctx: SpindleFrontendContext) {
   function updateTtsTagControls(): void {
     ttsTagHint.textContent = ttsTagStyle === 'gemini38'
       ? 'Gemini 3.8 uses angle-bracket vocal events and pauses. Sustained emotion and style require speech_metadata, which the current TTS request does not expose.'
+      : ttsTagStyle === 'fish3' && ttsTagPlacement === 'llm'
+        ? 'Uses Fish cues and may direct a short phrase with a scoped tag. Scoped placement shares the existing LLM request; Jev placement uses standard Fish cues.'
       : ttsTagStyle === 'fish' && ttsTagPlacement === 'llm'
         ? 'Every speech gets one or two leading emotions. Fish can also select one mid-speech modulation; up to two sounds and two pauses may be added. All cues for a speech share the grouped placement request.'
         : 'Every speech gets one or two leading emotions. Up to two sounds and two pauses may be added; all cues for a speech share the same grouped placement request.'
@@ -4147,7 +4152,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   function onTtsTagStyleChanged(value: string): void {
-    ttsTagStyle = value === 'gemini' || value === 'gemini38' || value === 'fish' ? value : 'off'
+    ttsTagStyle = value === 'gemini' || value === 'gemini38' || value === 'fish' || value === 'fish3' ? value : 'off'
     ttsTagPicker.update({ value: ttsTagStyle })
     updateTtsTagControls()
     scheduleLlmSettingsSave()
@@ -4946,7 +4951,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (
           segment.ttsTag
           && (
-            preferences.ttsTagStyle === 'fish'
+            (preferences.ttsTagStyle === 'fish' || preferences.ttsTagStyle === 'fish3')
             || segment.ttsTag.sounds.length > 0
             || segment.ttsTag.pauses.length > 0
           )
@@ -5032,7 +5037,7 @@ export function setup(ctx: SpindleFrontendContext) {
         && preferences.ttsTagPlacement === 'llm'
         && tagSources.size > 0
       ) {
-        const placementStyle = preferences.ttsTagStyle as 'gemini' | 'gemini38' | 'fish'
+        const placementStyle = preferences.ttsTagStyle as Exclude<PlaybackPreferences['ttsTagStyle'], 'off'>
         appendSpeakerDebugLog(
           `\nTTS tag placement: style=${placementStyle}, mode=llm, `
             + `speeches=${tagSources.size}, `
@@ -5220,6 +5225,9 @@ export function setup(ctx: SpindleFrontendContext) {
           appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, jobs=${narrationPlan.length}.`)
           plan.splice(0, plan.length, ...narrationPlan)
         }
+      }
+      if (preferences.ttsTagStyle === 'fish3') {
+        restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags)
       }
       if (plan.length === 0) throw new Error('This message has no playable narration or dialogue.')
       if (preferences.speakerAssignmentDebug) {
@@ -6663,7 +6671,7 @@ export function setup(ctx: SpindleFrontendContext) {
   autoVoicePoolRefresh.addEventListener('click', () => void refreshCommunitySnapshot())
 
   function communityIsAvailable(): boolean {
-    return ttsTagStyle === 'fish'
+    return ttsTagStyle === 'fish' || ttsTagStyle === 'fish3'
   }
 
   function updateVoicesTabs(): void {
