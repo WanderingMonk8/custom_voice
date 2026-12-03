@@ -3729,7 +3729,8 @@ async function loadPlaybackPreferences() {
   const speed = typeof row.value?.ttsSpeed === "number" ? row.value.ttsSpeed : 1;
   const volume = typeof row.value?.ttsVolume === "number" ? row.value.ttsVolume : 1;
   const speakerParsingMode = row.value?.chatVoiceSpeakerParsingMode === "off" ? "off" : "ambiguous";
-  const ttsTagStyle = row.value?.chatVoiceTtsTagStyle === "gemini" || row.value?.chatVoiceTtsTagStyle === "gemini38" || row.value?.chatVoiceTtsTagStyle === "fish" || row.value?.chatVoiceTtsTagStyle === "fish3" ? row.value.chatVoiceTtsTagStyle : "off";
+  const savedTtsTagStyle = row.value?.chatVoiceTtsTagStyle;
+  const ttsTagStyle = savedTtsTagStyle === "fish" ? "fish3" : savedTtsTagStyle === "gemini" || savedTtsTagStyle === "gemini38" || savedTtsTagStyle === "fish3" ? savedTtsTagStyle : "off";
   const ttsTagPlacement = row.value?.chatVoiceTtsTagPlacement === "llm" ? "llm" : "jev";
   return {
     eventSounds: row.value?.chatVoiceEventSounds === true,
@@ -6835,8 +6836,7 @@ function setup(ctx) {
       { value: "off", label: "Off", sublabel: "Do not add inline vocal tags" },
       { value: "gemini", label: "Gemini", sublabel: "Bracketed cues, for example [happy] and [gasp]" },
       { value: "gemini38", label: "Gemini 3.8", sublabel: "Angle-bracket events, for example <sigh> and <short pause>" },
-      { value: "fish", label: "Fish S2", sublabel: "Fish cues, for example [happy] and [laughing]" },
-      { value: "fish3", label: "Fish S3 / Drama 3", sublabel: "Fish cues with optional scoped delivery" }
+      { value: "fish3", label: "Fish S2.1 / S3 / Drama 3", sublabel: "Fish cues with optional scoped delivery" }
     ],
     ariaLabel: "TTS vocal tag style",
     onChange: (value) => onTtsTagStyleChanged(value)
