@@ -7634,7 +7634,7 @@ async function placeTtsTags(payload, userId) {
     TTS_TAG_PLACEMENT_PROMPT,
     TTS_TAG_FORMAT_PROMPTS[payload.style],
     ...payload.style === "fish" || payload.style === "fish3" ? [TTS_CUSTOM_EMOTION_PROMPT, ...hasModulation ? [TTS_MODULATION_PROMPT] : []] : [],
-    ...payload.style === "fish3" ? ['Optionally return speechBeats as an array of {"anchor":"exact words beginning the new beat","delivery":"brief natural-language delivery"} for clear sustained delivery changes beyond any existing modulation marker. Short stable lines need none; use at most one for a speech of 24-54 words or two for 55+ words, and fewer when an existing modulation already applies. Also optionally return scopedCues as an array of {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}, at most one on short lines and two on long lines. Use scoped cues for brief localized changes and speech beats for sustained changes. Use dialogue and nearby narration as evidence, not an obligation to add cues. Copy anchors and phrases exactly without cues or markup. Never place these additions in text. Omit either array if unsure.'] : []
+    ...tagFormat === "fish" ? ['Optionally return speechBeats as an array of {"anchor":"exact words beginning the new beat","delivery":"brief natural-language delivery"} for clear sustained delivery changes beyond any existing modulation marker. Short stable lines need none; use at most one for a speech of 24-54 words or two for 55+ words, and fewer when an existing modulation already applies. Also optionally return scopedCues as an array of {"tag":"whisper|emphasis|soft|fast|slow|stress|forceful","phrase":"exact words from that speech"}, at most one on short lines and two on long lines. Use scoped cues for brief localized changes and speech beats for sustained changes. Use dialogue and nearby narration as evidence, not an obligation to add cues. Copy anchors and phrases exactly without cues or markup. Never place these additions in text. Omit either array if unsure.'] : []
   ].join("\n");
   const connectionId = payload.connectionId || await resolveGenerationConnection(userId);
   const response = await spindle.generate.quiet({
@@ -7722,7 +7722,7 @@ async function placeTtsTags(payload, userId) {
     ) : applyCustomTtsEmotionCues(prepared, customTag, item.styles, style) : applyLeadingTtsCues(prepared, item.emotions, item.styles, style) : prepared;
     placements.push({
       id: item.id,
-      text: payload.style === "fish3" ? applyFishScopedCues(applyFishSpeechBeats(text2, output.speechBeats, !!effectiveModulation), output.scopedCues ?? (output.scopedCue ? [output.scopedCue] : [])) : text2,
+      text: style === "fish" ? applyFishScopedCues(applyFishSpeechBeats(text2, output.speechBeats, !!effectiveModulation), output.scopedCues ?? (output.scopedCue ? [output.scopedCue] : [])) : text2,
       ...customTag ? { emotionTag: customTag } : {},
       ...effectiveModulation ? { modulationTag: effectiveModulation } : {}
     });
