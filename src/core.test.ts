@@ -688,6 +688,19 @@ test('opening and full plans retain distinct ambience assets at the same anchor'
   assert.deepEqual(merged.map(cue => cue.assetId), ['piano', 'rain'])
 })
 
+test('early ambience, opening, and full plans merge in either arrival order without duplicating sound', () => {
+  const piano = { kind: 'ambience' as const, action: 'play' as const, assetId: 'piano', anchor: 'piano', offset: 0, position: 'before' as const }
+  const creek = { ...piano, assetId: 'cached-creek', anchor: 'creek', offset: 10 }
+  const pianoFull = { ...piano }
+  const creekFull = { ...creek }
+  const segments = [{ start: 0, end: 10 }, { start: 10, end: 20 }]
+  const earlyFirst = mergeOpeningSoundCues([piano], [creek], segments, 20, 0)
+  const merged = mergeOpeningSoundCues(earlyFirst, [pianoFull, creekFull], segments, 20, 0)
+  assert.deepEqual(merged.map(cue => cue.assetId), ['piano', 'cached-creek'])
+  const earlyAfterFull = mergeOpeningSoundCues([piano, creek], [pianoFull, creekFull], segments, 20, 1)
+  assert.deepEqual(earlyAfterFull.map(cue => cue.assetId), ['piano', 'cached-creek'])
+})
+
 test('sound budget does not merge footsteps narration with a distinct creek ambience', () => {
   const metadata = [
     { version: 1 as const, id: 'steps', name: 'Foot step', description: '', tags: ['footsteps'], kind: 'event' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() },

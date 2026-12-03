@@ -152,8 +152,11 @@ export class SoundLibrary {
     })
   }
 
-  async list(userId?: string): Promise<FavoriteSound[]> {
+  async list(userId?: string, onTiming?: (timing: { directoryMs: number; recordsMs: number; entries: number }) => void): Promise<FavoriteSound[]> {
+    const started = Date.now()
     const entries = await this.storage.list(RECORDS, userId)
+    const directoryMs = Date.now() - started
+    const recordsStarted = Date.now()
     const result: FavoriteSound[] = []
     const ids = entries.map(entry => /^([a-f0-9-]+)\.json$/u.exec(entry)?.[1]).filter((id): id is string => !!id && ID_PATTERN.test(id))
     let next = 0
@@ -167,6 +170,7 @@ export class SoundLibrary {
         if (record && await this.storage.exists(audioPath(record.id), userId)) result.push(record)
       }
     }))
+    onTiming?.({ directoryMs, recordsMs: Date.now() - recordsStarted, entries: ids.length })
     return result.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   }
 

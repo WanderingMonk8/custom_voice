@@ -358,7 +358,8 @@ interface SoundLibraryPayload {
   cues?: SoundSceneCue[]
   missing?: MissingSoundSuggestion[]
   results?: FreesoundSearchResult[]
-  soundTimings?: { libraryMs: number; generationMs: number; decisionMs: number; libraryCount?: number; candidateCount?: number }
+  soundTimings?: { libraryMs: number; generationMs: number; decisionMs: number; libraryCount?: number; candidateCount?: number; directoryMs?: number; recordsMs?: number; entries?: number }
+  automaticCueIds?: string[]
   plannerProgress?: { stage: string; elapsedMs: number }
   hasMore?: boolean
   chunked?: boolean
@@ -4348,6 +4349,10 @@ export function setup(ctx: SpindleFrontendContext) {
       ? soundLibraryRequest('chat_voice_sound_scene_plan', { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, opening: true })
         .then(result => ({ result, error: null, completedAt: Date.now() }), error => ({ result: null, error, completedAt: Date.now() }))
       : null
+    const earlyAmbiencePlan = earlySoundPlan && preferences.ambienceSounds
+      ? soundLibraryRequest('chat_voice_sound_scene_plan', { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, ambienceEarly: true, includeAutomatic: preferences.autoSoundLookup })
+        .then(result => ({ result, error: null, completedAt: Date.now() }), error => ({ result: null, error, completedAt: Date.now() }))
+      : null
     // Fall back explicitly to the connection profile's voice instead of
     // omitting the field. A provider that applies voice through mutable
     // connection state can otherwise replay whichever voice was last used by
@@ -4576,16 +4581,32 @@ export function setup(ctx: SpindleFrontendContext) {
         appendSpeakerDebugLog(`Sound timing: opening planner round-trip=${response.completedAt - soundPlanStarted}ms${response.result.soundTimings ? `, generation=${response.result.soundTimings.generationMs}ms, candidates=${response.result.soundTimings.candidateCount ?? '?'}` : ''}.`)
         if (fullCues !== null) { appendSpeakerDebugLog('Opening sound plan ignored: full plan already arrived.'); return }
         localOpeningCue = null
-        openingCues = (response.result.cues ?? []).filter(cue => cue.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds)
+        const incoming = (response.result.cues ?? []).filter(cue => cue.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds)
+        openingCues = mergeOpeningSoundCues(openingCues, incoming, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
         for (const cue of openingCues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
         eventCues = [...openingCues]
         await Promise.all([...new Set(openingCues.flatMap(cue => cue.action === 'play' && cue.assetId ? [cue.assetId] : []))].map(id => prepareEventAsset(id, true)))
       }).catch(() => { openingPlanState = 'failed'; appendSpeakerDebugLog('Opening sound plan processing failed.') })
+      if (earlyAmbiencePlan) void earlyAmbiencePlan.then(async response => {
+        if (soundWorkClosed || playback.controller.signal.aborted) return
+        if (response.error || !response.result) { appendSpeakerDebugLog(`Early ambience plan failed after ${response.completedAt - soundPlanStarted}ms.`); return }
+        const result = response.result
+        const cues = (result.cues ?? []).filter(cue => cue.kind === 'ambience' && cue.action === 'play')
+        for (const id of result.automaticCueIds ?? []) automaticSoundIds.add(id)
+        for (const cue of cues) cueArrivalBoundary.set(cue, lastReachedSoundBoundary)
+        openingCues = mergeOpeningSoundCues(openingCues, cues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+        eventCues = fullCues === null ? openingCues : mergeOpeningSoundCues(openingCues, fullCues, eventSpans, eventSourceText.length, lastReachedSoundBoundary)
+        mergedPlan = fullCues === null ? null : eventCues
+        const timing = result.soundTimings
+        appendSpeakerDebugLog(`Early ambience plan: round-trip=${response.completedAt - soundPlanStarted}ms, generation=${timing?.generationMs ?? '?'}ms, cues=${cues.length}, cache cues=${result.automaticCueIds?.length ?? 0}.`)
+        for (const cue of cues) appendSpeakerDebugLog(`Early ambience proposal: sound=${JSON.stringify(soundAssetNames.get(cue.assetId ?? '') ?? cue.assetId ?? '<none>')}, anchor-offset=${cue.offset}, merge=${eventCues.includes(cue) ? 'retained' : 'duplicate'}.`)
+        await Promise.all([...new Set(cues.flatMap(cue => cue.assetId ? [cue.assetId] : []))].map(id => prepareEventAsset(id, true)))
+      }).catch(() => appendSpeakerDebugLog('Early ambience plan processing failed.'))
       void earlySoundPlan!.then(async response => {
           if (response.error || !response.result) throw response.error ?? new Error('Sound planning failed.')
           const result = response.result
           if (soundWorkClosed || playback.controller.signal.aborted) return
-          appendSpeakerDebugLog(`Sound timing: planner round-trip=${response.completedAt - soundPlanStarted}ms, deadline=${soundRequestTimeoutMs('chat_voice_sound_scene_plan')}ms${result.soundTimings ? `, library=${result.soundTimings.libraryMs}ms, generation=${result.soundTimings.generationMs}ms, decision=${result.soundTimings.decisionMs}ms, candidates=${result.soundTimings.candidateCount ?? '?'} of ${result.soundTimings.libraryCount ?? '?'}` : ''}.`)
+          appendSpeakerDebugLog(`Sound timing: planner round-trip=${response.completedAt - soundPlanStarted}ms, deadline=${soundRequestTimeoutMs('chat_voice_sound_scene_plan')}ms${result.soundTimings ? `, library=${result.soundTimings.libraryMs}ms (directory=${result.soundTimings.directoryMs ?? '?'}ms, records=${result.soundTimings.recordsMs ?? '?'}ms, entries=${result.soundTimings.entries ?? '?'}), generation=${result.soundTimings.generationMs}ms, decision=${result.soundTimings.decisionMs}ms, candidates=${result.soundTimings.candidateCount ?? '?'} of ${result.soundTimings.libraryCount ?? '?'}` : ''}.`)
           if (preferences.suggestMissingSounds && suggestionPlayback === playback && ctx.getActiveChat().chatId === playbackChat.id) {
             const suggestions = (result.missing ?? []).filter(item => item.kind === 'event' ? preferences.eventSounds : preferences.ambienceSounds)
             missingSoundSuggestions.replaceChildren()
