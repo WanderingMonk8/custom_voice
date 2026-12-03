@@ -2294,6 +2294,8 @@ export function filterNarrationSegments(segments: PlaybackSegment[], skipNarrati
 export interface VoicePlanSegment {
   text: string
   voice: string
+  /** Effective per-speaker synthesis speed, including global adjustment. */
+  speed?: number
   /** Original speech, for distinguishing generated vocal tags from user text. */
   originalSpeech?: string
   /** Speech plan ID so late tag placements can update this entry. */
@@ -2565,6 +2567,7 @@ export function mergeVoicePlan(segments: VoicePlanSegment[]): VoicePlanSegment[]
       result.push({
         text,
         voice: segment.voice,
+        ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
         ...(segment.originalSpeech !== undefined ? { originalSpeech: segment.originalSpeech } : {}),
         ...(segment.tagId ? { tagId: segment.tagId } : {}),
       })
@@ -2673,6 +2676,7 @@ export function splitLargeVoicePlanSegments(
       result.push({
         text,
         voice: segment.voice,
+        ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
         ...(segment.originalSpeech !== undefined ? { originalSpeech: segment.originalSpeech } : {}),
         ...(segment.tagId ? { tagId: segment.tagId } : {}),
       })
@@ -2682,6 +2686,7 @@ export function splitLargeVoicePlanSegments(
       result.push({
         text: remaining,
         voice: segment.voice,
+        ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
         ...(segment.originalSpeech !== undefined ? { originalSpeech: segment.originalSpeech } : {}),
         ...(segment.tagId ? { tagId: segment.tagId } : {}),
       })

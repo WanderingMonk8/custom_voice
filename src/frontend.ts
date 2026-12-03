@@ -10,6 +10,7 @@ import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
 import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
+import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -445,6 +446,8 @@ interface PlaybackPreferences {
   narratorVolume: number
   characterVolume: number
   speed: number
+  globalSpeechSpeed: number
+  speechSpeedOffsets: Record<string, number>
   volume: number
   connectionId: string
   saveGeneratedAudio: boolean
@@ -537,6 +540,8 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     narratorVolume: 1,
     characterVolume: 1,
     speed: 1,
+    globalSpeechSpeed: 0,
+    speechSpeedOffsets: {},
     volume: 1,
     connectionId: '',
     saveGeneratedAudio: true,
@@ -592,6 +597,8 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     narratorVolume: readSoundVolume(row.value?.chatVoiceNarratorVolume, 1),
     characterVolume: readSoundVolume(row.value?.chatVoiceCharacterVolume, 1),
     speed: Math.min(4, Math.max(0.25, speed)),
+    globalSpeechSpeed: readSpeechSpeedOffset(row.value?.chatVoiceGlobalSpeechSpeed),
+    speechSpeedOffsets: readSpeechSpeedOffsets(row.value?.chatVoiceSpeechSpeedOffsets),
     volume: Math.min(1, Math.max(0, volume)),
     connectionId: globalTtsConnectionPreference(row.value ?? {}),
     saveGeneratedAudio: row.value?.chatVoiceSaveGeneratedAudio !== false,
@@ -1431,7 +1438,7 @@ export function setup(ctx: SpindleFrontendContext) {
     title.textContent = titleText
     const titleGroup = document.createElement('span')
     titleGroup.className = 'chat-voice-character-title'
-    const preview = createCastPreviewButton(() => titleText, () => titleText === 'Narrator voice' ? narratorInput.getValue() : titleText === 'User voice' ? userVoiceInput.getValue() : lumiaOocInput.getValue())
+    const preview = createCastPreviewButton(() => titleText, () => titleText === 'Narrator voice' ? narratorInput.getValue() : titleText === 'User voice' ? userVoiceInput.getValue() : lumiaOocInput.getValue(), () => titleText === 'Narrator voice' ? '@narrator' : titleText === 'User voice' ? USER_SPEAKER_ID : LUMIA_OOC_SPEAKER_ID)
     titleGroup.append(preview, title)
     const toggle = document.createElement('label')
     toggle.className = 'chat-voice-role-default'
@@ -1913,10 +1920,25 @@ export function setup(ctx: SpindleFrontendContext) {
   const ambienceSoundVolumeControl = makeSoundVolume('Ambience volume', DEFAULT_AMBIENCE_VOLUME)
   const narratorVolumeControl = makeSoundVolume('Narrator volume', 1)
   const characterVolumeControl = makeSoundVolume('Character voices volume', 1)
+  function makeSpeechSpeedControl(label: string): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
+    const container = document.createElement('label')
+    container.className = 'chat-voice-advanced'
+    const value = document.createElement('span')
+    value.textContent = `${label}: 0%`
+    const input = document.createElement('input')
+    input.type = 'range'; input.min = '-50'; input.max = '50'; input.step = '5'; input.value = '0'
+    input.setAttribute('aria-label', label)
+    container.append(value, input)
+    return { container, input, value }
+  }
+  const globalSpeechSpeedControl = makeSpeechSpeedControl('Global speech speed')
   const volumeHint = document.createElement('div')
   volumeHint.className = 'chat-voice-hint'
   volumeHint.textContent = 'Volume applies to previews and newly generated audio. Saved recordings are unchanged until regenerated.'
-  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote)
+  const speedHint = document.createElement('div')
+  speedHint.className = 'chat-voice-hint'
+  speedHint.textContent = 'Speech speed combines the global adjustment with each voice’s adjustment. Changes apply to previews and newly generated audio; saved recordings are unchanged.'
+  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, globalSpeechSpeedControl.container, speedHint, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote)
   const soundTabButtons: HTMLButtonElement[] = []
   const soundPanels = [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel]
   for (const [index, label] of ['Effects', 'Library', 'Advanced'].entries()) {
@@ -2558,6 +2580,62 @@ export function setup(ctx: SpindleFrontendContext) {
   let ambienceSoundVolume = DEFAULT_AMBIENCE_VOLUME
   let narratorVolume = 1
   let characterVolume = 1
+  let globalSpeechSpeed = 0
+  let speechSpeedOffsets: Record<string, number> = {}
+  let previewBaseSpeed = 1
+  let speedSettingsDirty = false
+  let speedSettingsRevision = 0
+  const roleSpeedControls = new Map<string, ReturnType<typeof makeSpeechSpeedControl>>()
+  const speedLabel = (label: string, value: number) => `${label}: ${value > 0 ? '+' : ''}${value}%`
+  function updateSpeechSpeedControl(control: ReturnType<typeof makeSpeechSpeedControl>, label: string, value: number): void {
+    control.input.value = String(value)
+    control.value.textContent = speedLabel(label, value)
+  }
+  function refreshRoleSpeedControls(): void {
+    for (const [id, control] of roleSpeedControls) {
+      const value = activeChat ? speechSpeedOffsets[speechSpeedKey(activeChat.id, id)] ?? 0 : 0
+      control.input.disabled = !activeChat
+      updateSpeechSpeedControl(control, 'Voice speed', value)
+    }
+  }
+  function makeIndividualSpeedControl(id: string, label: string, role = false): HTMLElement {
+    const control = makeSpeechSpeedControl('Voice speed')
+    control.input.setAttribute('aria-label', `${label} speed adjustment`)
+    const chatId = activeChat?.id ?? ''
+    const getKey = () => speechSpeedKey(role ? activeChat?.id ?? '' : chatId, id)
+    control.input.disabled = !(role ? activeChat?.id : chatId)
+    updateSpeechSpeedControl(control, 'Voice speed', speechSpeedOffsets[getKey()] ?? 0)
+    if (role) roleSpeedControls.set(id, control)
+    control.input.addEventListener('input', () => {
+      const value = readSpeechSpeedOffset(control.input.valueAsNumber)
+      speechSpeedOffsets[getKey()] = value
+      speedSettingsDirty = true
+      speedSettingsRevision++
+      updateSpeechSpeedControl(control, 'Voice speed', value)
+    })
+    control.input.addEventListener('change', () => {
+      const key = getKey()
+      const value = speechSpeedOffsets[key] ?? 0
+      const revision = speedSettingsRevision
+      void updateVoiceSettings(current => ({ ...current, chatVoiceSpeechSpeedOffsets: { ...readSpeechSpeedOffsets(current.chatVoiceSpeechSpeedOffsets), [key]: value } }))
+        .then(() => { if (revision === speedSettingsRevision) speedSettingsDirty = false })
+        .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save voice speed.', 'error'))
+    })
+    return control.container
+  }
+  globalSpeechSpeedControl.input.addEventListener('input', () => {
+    globalSpeechSpeed = readSpeechSpeedOffset(globalSpeechSpeedControl.input.valueAsNumber)
+    speedSettingsDirty = true
+    speedSettingsRevision++
+    updateSpeechSpeedControl(globalSpeechSpeedControl, 'Global speech speed', globalSpeechSpeed)
+  })
+  globalSpeechSpeedControl.input.addEventListener('change', () => {
+    const value = globalSpeechSpeed
+    const revision = speedSettingsRevision
+    void updateVoiceSettings(current => ({ ...current, chatVoiceGlobalSpeechSpeed: value }))
+      .then(() => { if (revision === speedSettingsRevision) speedSettingsDirty = false })
+      .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save speech speed.', 'error'))
+  })
   function updateSoundVolumeControl(control: { input: HTMLInputElement; value: HTMLElement }, label: string, volume: number): void {
     control.input.value = String(Math.round(volume * 100))
     control.value.textContent = `${label}: ${Math.round(volume * 100)}%`
@@ -3282,6 +3360,9 @@ export function setup(ctx: SpindleFrontendContext) {
   narratorField.slot.appendChild(narratorFavoritePicker)
   userVoiceField.slot.appendChild(userFavoritePicker)
   lumiaOocVoiceField.slot.appendChild(lumiaOocFavoritePicker)
+  narratorField.slot.appendChild(makeIndividualSpeedControl('@narrator', 'Narrator', true))
+  userVoiceField.slot.appendChild(makeIndividualSpeedControl(USER_SPEAKER_ID, 'User', true))
+  lumiaOocVoiceField.slot.appendChild(makeIndividualSpeedControl(LUMIA_OOC_SPEAKER_ID, 'Lumia / OOC', true))
   const lumiaOocHint = document.createElement('div')
   lumiaOocHint.className = 'chat-voice-hint'
   lumiaOocHint.textContent = 'Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.'
@@ -3289,6 +3370,9 @@ export function setup(ctx: SpindleFrontendContext) {
   favoritePickers.add(narratorFavoritePicker)
   favoritePickers.add(userFavoritePicker)
   favoritePickers.add(lumiaOocFavoritePicker)
+  narratorFavoritePicker.dataset.speakerSpeedId = '@narrator'
+  userFavoritePicker.dataset.speakerSpeedId = USER_SPEAKER_ID
+  lumiaOocFavoritePicker.dataset.speakerSpeedId = LUMIA_OOC_SPEAKER_ID
 
   const skippedTrackerTagsInput = ctx.components.mountTextArea(skippedTagsField.slot, {
     value: '',
@@ -4414,6 +4498,10 @@ export function setup(ctx: SpindleFrontendContext) {
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
     if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
+    if (speedSettingsDirty) {
+      preferences.globalSpeechSpeed = globalSpeechSpeed
+      preferences.speechSpeedOffsets = { ...speechSpeedOffsets }
+    }
     if (!ownsStartup()) return
     if (savingSoundVolumes) {
       preferences.eventSoundVolume = eventSoundVolume
@@ -4925,6 +5013,7 @@ export function setup(ctx: SpindleFrontendContext) {
             ? normalizeSpeechBoundaryDashes(segment.ttsText ?? segment.text)
             : segment.ttsText ?? segment.text,
           voice,
+          speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speakerId ?? '@narrator')] ?? 0),
           ...(speakerId ? { originalSpeech: segment.text } : {}),
           ...(segment.ttsTag ? { tagId: segment.ttsTag.id } : {}),
         }
@@ -5222,7 +5311,10 @@ export function setup(ctx: SpindleFrontendContext) {
         // set; only new-voice assignments must avoid the reserved voices.
         if (!match.castSpeakerId && reservedVoices.includes(match.voiceId)) continue
         for (const segmentIndex of group.segmentIndexes) {
-          for (const index of segmentPlanIndexes[segmentIndex] ?? []) plan[index] = { ...plan[index], voice: match.voiceId }
+          for (const index of segmentPlanIndexes[segmentIndex] ?? []) {
+            const speedId = match.castSpeakerId ?? (match.ghostId ? `ghost:${match.ghostId}` : group.speakerId)
+            plan[index] = { ...plan[index], voice: match.voiceId, speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speedId)] ?? 0) }
+          }
         }
         appendSpeakerDebugLog(`Uncast voice ${group.id}: gender=${match.gender}, ghost=${match.ghostId ?? 'none'}, cast=${match.castSpeakerId ?? 'none'}, voice=${JSON.stringify(match.voiceId)}.`)
       }
@@ -5313,14 +5405,14 @@ export function setup(ctx: SpindleFrontendContext) {
             const voice = plan[index].voice
             appendSpeakerDebugLog(
               `Synthesis dispatch [${index + 1}] voice=${JSON.stringify(voice || '<connection default>')}, `
-                + `textHash=${hashMessageContent(text)}, chars=${text.length}, `
+                + `speed=${(plan[index].speed ?? preferences.speed).toFixed(2)}, textHash=${hashMessageContent(text)}, chars=${text.length}, `
                 + `vocal-cues=${JSON.stringify(vocalCueDiagnostics(text))}.`,
             )
             return synthesizeVoiceSegment(
               connectionId,
               text,
               voice,
-              preferences.speed,
+              plan[index].speed ?? preferences.speed,
               synthesisController.signal,
               sharedSynthesisPacer,
               rateLimitBudget,
@@ -5473,7 +5565,7 @@ export function setup(ctx: SpindleFrontendContext) {
           synthesisController.signal.throwIfAborted()
           const entry = plan[index]
           const guard = entry.originalSpeech !== undefined
-            ? speechDurationGuard(entry.text, entry.originalSpeech, preferences.speed)
+            ? speechDurationGuard(entry.text, entry.originalSpeech, entry.speed ?? preferences.speed)
             : null
           if (guard && decodedBuffer.duration > guard.maxSeconds) {
             appendSpeakerDebugLog(`Audio duration guard [${index + 1}]: ${decodedBuffer.duration.toFixed(2)}s exceeds ${guard.maxSeconds.toFixed(2)}s for ${guard.spokenCharacters} spoken characters; retrying once without generated vocal directions.`)
@@ -5481,7 +5573,7 @@ export function setup(ctx: SpindleFrontendContext) {
               setStatus(`Retrying unusually long speech segment ${index + 1}…`)
             }
             segment = await runSynthesisTask(() => synthesizeVoiceSegment(
-              connectionId, guard.retryText, entry.voice, preferences.speed,
+              connectionId, guard.retryText, entry.voice, entry.speed ?? preferences.speed,
               synthesisController.signal, sharedSynthesisPacer, rateLimitBudget, playbackVoiceGate,
               (delayMs, cumulativeWaitMs) => {
                 rateLimitedForRemainder = true
@@ -6120,7 +6212,7 @@ export function setup(ctx: SpindleFrontendContext) {
             pickerView.details.open = false
             pickerView.summary.focus()
           })
-          const preview = createCastPreviewButton(() => voice.name || voice.id, () => voice.id)
+          const preview = createCastPreviewButton(() => voice.name || voice.id, () => voice.id, () => picker.dataset.speakerSpeedId ?? '')
           row.append(preview, selectVoice)
           view.options.appendChild(row)
         }
@@ -6157,7 +6249,7 @@ export function setup(ctx: SpindleFrontendContext) {
     previewUrl = null
   }
 
-  async function previewVoice(voiceId: string, voiceLabel: string): Promise<void> {
+  async function previewVoice(voiceId: string, voiceLabel: string, speakerId?: string): Promise<void> {
     stopSoundPreview()
     const connectionId = connectionPicker.getValue() || lumiverseConnectionId
     if (!connectionId) {
@@ -6177,7 +6269,8 @@ export function setup(ctx: SpindleFrontendContext) {
     const gate = connectionVoiceGates.get(connectionId) ?? null
     try {
       const segment = await runSynthesisTask(() => synthesizeVoiceSegment(
-        connectionId, 'Hello. This is a preview of my voice.', voiceId, 1,
+        connectionId, 'Hello. This is a preview of my voice.', voiceId,
+        combinedSpeechSpeed(previewBaseSpeed, globalSpeechSpeed, speakerId && activeChat ? speechSpeedOffsets[speechSpeedKey(activeChat.id, speakerId)] ?? 0 : 0),
         controller.signal, sharedSynthesisPacer, budget, gate,
         delay => setStatus(`Preview rate limited; retrying in ${Math.ceil(delay / 1_000)}s…`),
       ), true)
@@ -6200,7 +6293,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
 
-  function createCastPreviewButton(name: () => string, voice: () => string): HTMLButtonElement {
+  function createCastPreviewButton(name: () => string, voice: () => string, speakerId?: () => string): HTMLButtonElement {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'chat-voice-cast-preview'
@@ -6210,7 +6303,7 @@ export function setup(ctx: SpindleFrontendContext) {
     button.addEventListener('click', () => {
       const id = voice().trim()
       const label = favoriteVoices.find(item => item.id === id)?.name || id || 'connection default voice'
-      void previewVoice(id, label)
+      void previewVoice(id, label, speakerId?.())
     })
     return button
   }
@@ -6971,7 +7064,7 @@ export function setup(ctx: SpindleFrontendContext) {
       name.textContent = character.name
       const title = document.createElement('span')
       title.className = 'chat-voice-character-title'
-      const castPreview = createCastPreviewButton(() => name.textContent || character.name, () => input.getValue())
+      const castPreview = createCastPreviewButton(() => name.textContent || character.name, () => input.getValue(), () => character.id)
       title.append(castPreview, name)
       const count = document.createElement('span')
       count.className = 'chat-voice-character-count'
@@ -7057,9 +7150,10 @@ export function setup(ctx: SpindleFrontendContext) {
       voiceDisplay.setAttribute('aria-label', `Selected voice for ${character.name}; press Enter to edit voice ID`)
       const picker = document.createElement('select')
       picker.className = 'chat-voice-favorite-select'
+      picker.dataset.speakerSpeedId = character.id
       picker.setAttribute('aria-label', `Favorite voice for ${character.name}`)
       heading.append(title, meta)
-      card.append(heading, renameForm, voiceDisplay, slot, picker)
+      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name))
       characterList.appendChild(card)
       const input = ctx.components.mountTextInput(slot, {
         value: character.voice,
@@ -7118,7 +7212,7 @@ export function setup(ctx: SpindleFrontendContext) {
       name.textContent = ghost.label || (ghost.speakerId.startsWith('unconfigured:') ? ghost.speakerId.slice(13) : `Unnamed character \u00b7 ${ghost.id.replace(/^ghost-/u, '')}`)
       const title = document.createElement('span')
       title.className = 'chat-voice-character-title'
-      const castPreview = createCastPreviewButton(() => name.textContent || 'temporary character', () => input.getValue())
+      const castPreview = createCastPreviewButton(() => name.textContent || 'temporary character', () => input.getValue(), () => `ghost:${ghost.id}`)
       title.append(castPreview, name)
       name.title = 'Double-click to add to the regular cast'
       name.addEventListener('dblclick', () => {
@@ -7152,8 +7246,9 @@ export function setup(ctx: SpindleFrontendContext) {
       voiceDisplay.setAttribute('aria-label', `Selected voice for ${name.textContent}; press Enter to edit voice ID`)
       const picker = document.createElement('select')
       picker.className = 'chat-voice-favorite-select'
+      picker.dataset.speakerSpeedId = `ghost:${ghost.id}`
       picker.setAttribute('aria-label', `Favorite voice for ${name.textContent}`)
-      card.append(heading, voiceDisplay, slot, picker)
+      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || 'Temporary character'))
       characterList.appendChild(card)
       const input = ctx.components.mountTextInput(slot, {
         value: ghost.voiceId,
@@ -7221,6 +7316,7 @@ export function setup(ctx: SpindleFrontendContext) {
       lumiaOocDisplay.hidden = false
     }
     activeChat = next
+    refreshRoleSpeedControls()
     context.textContent = next ? `Active chat: ${next.name}` : 'Open a chat to configure its voices.'
     const selectedConnectionId = lumiverseConnectionId
     connectionPicker.update({
@@ -7271,6 +7367,14 @@ export function setup(ctx: SpindleFrontendContext) {
         refreshDecisionStatus(),
       ])
       connections = loadedConnections
+      previewBaseSpeed = preferences.speed
+      if (!speedSettingsDirty) {
+        globalSpeechSpeed = preferences.globalSpeechSpeed
+        speechSpeedOffsets = preferences.speechSpeedOffsets
+        updateSpeechSpeedControl(globalSpeechSpeedControl, 'Global speech speed', globalSpeechSpeed)
+        refreshRoleSpeedControls()
+        if (activeChat && !editingCharacterVoiceId) renderCharacters(activeChat.characters)
+      }
       if (!savingEventSounds) eventSoundsToggle.checked = preferences.eventSounds
       if (!savingAmbienceSounds) ambienceSoundsToggle.checked = preferences.ambienceSounds
       if (!savingMissingSounds) missingSoundsToggle.checked = preferences.suggestMissingSounds

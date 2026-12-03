@@ -20,6 +20,7 @@ import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
 import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
+import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -84,6 +85,21 @@ test('favorite gender editor offers only male and female while preserving unknow
     assert.equal(options.some(option => option.value === 'unspecified'), false)
     assert.equal(options.some(option => option.value === '' && option.disabled), gender === 'unknown')
   }
+})
+
+test('speech speed adjustments combine and remain bounded', () => {
+  assert.equal(combinedSpeechSpeed(1, 0, 0), 1)
+  assert.equal(combinedSpeechSpeed(1, 20, -25), 0.8999999999999999)
+  assert.equal(combinedSpeechSpeed(4, 50, 50), 4)
+  assert.equal(combinedSpeechSpeed(0.25, -50, -50), 0.25)
+  assert.equal(readSpeechSpeedOffset(NaN), 0)
+  assert.equal(readSpeechSpeedOffset(100), 50)
+  assert.deepEqual(readSpeechSpeedOffsets({ a: 20, b: 'bad' }), { a: 20 })
+  assert.notEqual(speechSpeedKey('chat', 'one'), speechSpeedKey('chat', 'two'))
+  assert.notEqual(speechSpeedKey('chat', 'one'), speechSpeedKey('other', 'one'))
+  const plan = splitLargeVoicePlanSegments(mergeVoicePlan([{ voice: 'v', text: 'word '.repeat(120), speed: 1.2 }]), 100)
+  assert.ok(plan.length > 1)
+  assert.ok(plan.every(item => item.speed === 1.2))
 })
 
 test('new playback cancels all prior synthesis and saves without affecting later jobs', () => {
