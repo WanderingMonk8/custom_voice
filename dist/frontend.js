@@ -6545,7 +6545,7 @@ function setup(ctx) {
   });
   const explicitSpeakerTagsHint = document.createElement("div");
   explicitSpeakerTagsHint.className = "chat-voice-hint";
-  explicitSpeakerTagsHint.textContent = "Enter <tag> : attribute for each speaker tag, separated by commas. The attribute holds the speaker name. Supports </tag> or a repeated <tag> as the closing marker.";
+  explicitSpeakerTagsHint.textContent = 'Use these rules when a tag identifies who is speaking. The enclosed text is played in that speaker\u2019s voice, without reading the tag aloud. For example, for <lumiaooc name="Lumia">Hello!</lumiaooc>, enter <lumiaooc> : name \u2014 the tag is lumiaooc and the attribute holding the speaker\u2019s name is name. Separate multiple rules with commas. Standard closing tags and repeated opening tags are supported. <lumia_ooc> is built in and does not need a rule.';
   explicitSpeakerTagsField.slot.append(explicitSpeakerTagsHint);
   async function saveExplicitSpeakerTags(value) {
     try {
