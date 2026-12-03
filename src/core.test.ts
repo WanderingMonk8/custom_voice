@@ -14,7 +14,7 @@ import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, mixAmbienceClip, readSou
 import { decodeProgressiveWavFrames, inspectProgressiveWav, ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavHandoff, progressiveWavChunkSchedule } from './progressive-wav'
 import { ambienceFadeInLevel, buildSoundTimeline, copyPlaybackChannels, encodeSoundTimelineWav, renderPlaybackTimeline, resampleSoundClip } from './sound-timeline'
 import { SoundCuePreparation } from './sound-preparation'
-import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { AutoplayRequestRegistry, cancelBackgroundPlaybackWork, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import { downloadDebugReport } from './debug-report'
 import { applyLateTagPlacement } from './late-tag-placement'
 import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue'
@@ -84,6 +84,21 @@ test('favorite gender editor offers only male and female while preserving unknow
     assert.equal(options.some(option => option.value === 'unspecified'), false)
     assert.equal(options.some(option => option.value === '' && option.disabled), gender === 'unknown')
   }
+})
+
+test('new playback cancels all prior synthesis and saves without affecting later jobs', () => {
+  const first = new AbortController()
+  const second = new AbortController()
+  const controllers = new Set([first, second])
+  const byMessage = new Map([['chat-a', first], ['chat-b', second]])
+  assert.equal(cancelBackgroundPlaybackWork(controllers, byMessage), 2)
+  assert.equal(first.signal.aborted, true)
+  assert.equal(second.signal.aborted, true)
+  assert.equal(controllers.size, 0)
+  assert.equal(byMessage.size, 0)
+  const latest = new AbortController()
+  controllers.add(latest)
+  assert.equal(latest.signal.aborted, false)
 })
 
 class FakeSoundStorage implements SoundUserStorage {

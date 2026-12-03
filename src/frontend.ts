@@ -19,7 +19,7 @@ import { hasUnrequestedSoundSource, isFreesoundCc0, isFreesoundImportLicense, ra
 import { addExplicitAmbienceStops, alignSoundSourceSegments, ambienceInstructionsAtBoundary, ambienceStartIsRelevant, interleaveSoundEvents, localOpeningAmbience, mapSoundCueBoundaries, MAX_SCENE_AMBIENCE, mergeOpeningSoundCues, missingSoundAlreadyCovered, playBoundaryThenWaitForVoice, shortlistSoundAssets, soundAlignmentText, splitNarrationForSoundEvents, type MissingSoundSuggestion, type SoundSceneCue } from './sound-scene'
 import { DEFAULT_AMBIENCE_VOLUME, DEFAULT_EVENT_VOLUME, readSoundVolume, soundCategoryGain, SoundLevelAccumulator } from './sound-mix'
 import { ambienceFadeInLevel, copyPlaybackChannels, renderPlaybackTimeline, type PlaybackTimelineTrack } from './sound-timeline'
-import { AutoplayRequestRegistry, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
+import { AutoplayRequestRegistry, cancelBackgroundPlaybackWork, PlaybackLongPress, PlaybackStartupGuard, syncAutoplayIndicators, syncPlaybackButtons, waitForAutoplayDeadline, waitForAutoplayMessage, waitForAutoplayWork, type PlaybackButtonState } from './playback-ui'
 import {
   activeGhostVoices,
   adaptiveGenerationConcurrency,
@@ -818,6 +818,7 @@ async function enforceSavedAudioRetention(nextRecord?: SavedAudioRecord): Promis
 }
 
 function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new DOMException('Playback stopped.', 'AbortError'))
   if (milliseconds <= 0) return Promise.resolve()
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
@@ -4255,13 +4256,17 @@ export function setup(ctx: SpindleFrontendContext) {
   async function encodeCapturedWav(
     segments: SynthesizedVoiceSegment[],
     contextClass: typeof AudioContext,
+    signal: AbortSignal,
   ): Promise<ArrayBuffer> {
+    signal.throwIfAborted()
     const decodeContext = new contextClass()
     try {
       const decoded: AudioBuffer[] = []
       for (const segment of segments) {
+        signal.throwIfAborted()
         decoded.push(segment.decodedBuffer ?? await decodeContext.decodeAudioData(segment.data.slice(0)))
       }
+      signal.throwIfAborted()
       return encodeConcatenatedWav(decoded.map((buffer, index) => ({
         sampleRate: buffer.sampleRate,
         channels: Array.from(
@@ -4286,10 +4291,11 @@ export function setup(ctx: SpindleFrontendContext) {
     onWavAssembly: (normalized: boolean) => void,
     verifyBeforeSave?: () => Promise<void>,
   ): Promise<SavedMessageAudioResult> {
+    signal.throwIfAborted()
     const normalized = segments.some(segment => segment.normalizationGain !== undefined)
     if (normalized) {
       onWavAssembly(true)
-      const wav = await encodeCapturedWav(segments, contextClass)
+      const wav = await encodeCapturedWav(segments, contextClass, signal)
       await verifyBeforeSave?.()
       return saveMessageAudio(
         chatId,
@@ -4307,7 +4313,7 @@ export function setup(ctx: SpindleFrontendContext) {
       await waitForSafeFallback()
       if (signal.aborted) throw new DOMException('Audio saving stopped.', 'AbortError')
       onWavAssembly(false)
-      const wav = await encodeCapturedWav(segments, contextClass)
+      const wav = await encodeCapturedWav(segments, contextClass, signal)
       await verifyBeforeSave?.()
       return saveMessageAudio(
         chatId,
@@ -4350,6 +4356,13 @@ export function setup(ctx: SpindleFrontendContext) {
       if (!automatic) setStatus('Playback stopped.')
       return
     }
+    const cancelPreviousWork = () => {
+      stopVoicePreview()
+      stopPlayback()
+      const cancelled = cancelBackgroundPlaybackWork(backgroundSynthesisControllers, backgroundSynthesisByMessage)
+      if (cancelled) appendSpeakerDebugLog(`Cancelled ${cancelled} previous synthesis/save job(s) for new playback.`)
+    }
+    if (!automatic) cancelPreviousWork()
     const ownsStartup = () => playbackStartup.owns(startupToken) && !autoPlaybackDisposed
       && ctx.getActiveChat().chatId === requestedChatId && (!automatic || autoPlayback)
     try {
@@ -4367,6 +4380,7 @@ export function setup(ctx: SpindleFrontendContext) {
       appendSpeakerDebugLog(`Autoplay skipped: message ${messageId} changed swipe or content after generation (expected swipe ${expectedSwipe?.swipeId ?? 'unknown'}, active swipe ${message.swipe_id ?? 0}).`)
       return
     }
+    if (automatic) cancelPreviousWork()
 
     const regeneratingSavedAudio = !message.is_user
       && (nativeRegenerationAction || (!automatic && hasSavedAudioForCurrentSwipe(message)))
@@ -5453,8 +5467,10 @@ export function setup(ctx: SpindleFrontendContext) {
         const result = await pending
         if (!result.ok) return result
         try {
+          synthesisController.signal.throwIfAborted()
           let segment = result.segment
           let decodedBuffer = await normalizationContext.decodeAudioData(segment.data.slice(0))
+          synthesisController.signal.throwIfAborted()
           const entry = plan[index]
           const guard = entry.originalSpeech !== undefined
             ? speechDurationGuard(entry.text, entry.originalSpeech, preferences.speed)
@@ -5495,6 +5511,7 @@ export function setup(ctx: SpindleFrontendContext) {
         const processing = normalizationChain.then(async (): Promise<PreparedSegment> => {
           const result = await pending
           if (!result.ok) return result
+          if (synthesisController.signal.aborted) return { ok: false, error: new DOMException('Playback stopped.', 'AbortError') }
           const decodedBuffer = result.segment.decodedBuffer!
           const voiceKey = plan[index].voice.trim().toLowerCase() || '__connection-default__'
           const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
@@ -5527,11 +5544,14 @@ export function setup(ctx: SpindleFrontendContext) {
             decodedBuffer: result.segment.decodedBuffer,
             normalizationGain: result.segment.normalizationGain,
           }))
+          synthesisController.signal.throwIfAborted()
           const selected = await eventSelection
+          synthesisController.signal.throwIfAborted()
           if (!selected) throw new DOMException('Playback ended before the sound plan was frozen.', 'AbortError')
           const voices = voiceCaptured.map((voice, index) => selected.voices.get(index) ?? voice)
           let captured = interleaveSoundEvents<SynthesizedVoiceSegment>(voices, selected.events)
           if (selected.continuous) {
+            synthesisController.signal.throwIfAborted()
             if (!playback.playbackFinished || selected.origin === null) throw new DOMException('Continuous ambience recording was interrupted.', 'AbortError')
             const origin = selected.origin
             const tracks = selected.timeline.filter(track => track.endSeconds > track.startSeconds).map(track => ({ ...track, startSeconds: track.startSeconds - origin, endSeconds: track.endSeconds - origin }))
@@ -8089,9 +8109,7 @@ export function setup(ctx: SpindleFrontendContext) {
     hostDocument.removeEventListener('keydown', closeFavoritePickerOnEscape)
     stopVoicePreview()
     stopPlayback()
-    for (const controller of backgroundSynthesisControllers) controller.abort()
-    backgroundSynthesisControllers.clear()
-    backgroundSynthesisByMessage.clear()
+    cancelBackgroundPlaybackWork(backgroundSynthesisControllers, backgroundSynthesisByMessage)
     flushSave()
     if (saveTimer) clearTimeout(saveTimer)
     unsubscribeActivate()

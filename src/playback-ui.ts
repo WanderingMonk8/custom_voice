@@ -88,6 +88,15 @@ export class PlaybackStartupGuard {
   }
 }
 
+/** Abort all playback-owned synthesis and saves when a newer playback starts. */
+export function cancelBackgroundPlaybackWork(controllers: Set<AbortController>, byMessage: Map<string, AbortController>): number {
+  const pending = new Set([...controllers, ...byMessage.values()])
+  controllers.clear()
+  byMessage.clear()
+  for (const controller of pending) controller.abort()
+  return pending.size
+}
+
 /** One pointer gesture toggles autoplay without also activating the play button. */
 export class PlaybackLongPress<T> {
   private active: { target: T; pointerId: number; x: number; y: number; timer: ReturnType<typeof setTimeout>; fired: boolean } | null = null
