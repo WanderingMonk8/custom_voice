@@ -3472,7 +3472,7 @@ export function setup(ctx: SpindleFrontendContext) {
 
   const pronunciationInput = ctx.components.mountTextArea(pronunciationField.slot, {
     value: '', placeholder: 'Naruto : na-ROO-to\n(eBay) : ee-bay', rows: 3,
-    ariaLabel: 'Pronunciation rules, one per line',
+    ariaLabel: 'Pronunciation rules, separated by commas or line breaks',
     onChange: () => {
       pronunciationRules = pronunciationInput.getValue().slice(0, 8_000)
       pronunciationDirty = true
@@ -3482,7 +3482,7 @@ export function setup(ctx: SpindleFrontendContext) {
   })
   const pronunciationHint = document.createElement('div')
   pronunciationHint.className = 'chat-voice-hint'
-  pronunciationHint.textContent = 'One rule per line: word : pronunciation. Naruto : na-ROO-to matches Naruto, naruto, and NARUTO. Separate variations with /, for example Naruto : na-ROO-to / NA-roo-to; one is chosen for each playback and used throughout the message. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For exact capitalization, enclose the whole word: (eBay) : ee-bay matches eBay, but not Ebay or ebay. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.'
+  pronunciationHint.textContent = 'Separate rules with commas or line breaks: Naruto : na-ROO-to, (eBay) : ee-bay. Naruto matches Naruto, naruto, and NARUTO; parentheses require exact capitalization, so (eBay) does not match Ebay or ebay. Separate variations with /, for example Naruto : na-ROO-to / NA-roo-to; one is chosen for each playback and used throughout the message. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.'
   pronunciationField.slot.append(pronunciationHint)
   async function savePronunciationRules(value: string): Promise<void> {
     try {

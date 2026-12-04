@@ -4,10 +4,10 @@ export interface PronunciationRule {
   caseSensitive: boolean
 }
 
-/** Parse one rule per line; phoneme mode is explicitly opt-in. */
+/** Parse comma- or newline-separated rules; phoneme mode is explicitly opt-in. */
 export function parsePronunciationRules(input: string, random: () => number = Math.random): PronunciationRule[] {
   const rules: PronunciationRule[] = []
-  for (const line of input.split(/\r?\n/u).slice(0, 200)) {
+  for (const line of input.split(/[,\r\n]+/u).slice(0, 200)) {
     const colon = line.indexOf(':')
     if (colon < 1) continue
     let word = line.slice(0, colon).trim()

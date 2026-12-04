@@ -106,6 +106,12 @@ test('pronunciation alternatives are chosen once and reused across segments and 
   assert.equal(applyPronunciationRules('test', phonetic), '<|phoneme_start|>T IH1 S T<|phoneme_end|>')
 })
 
+test('pronunciation rules accept commas and line breaks together', () => {
+  const rules = parsePronunciationRules('Naruto : na-ROO-to / NA-roo-to, (eBay) : ee-bay\nAnn : AN', () => 0)
+  assert.equal(applyPronunciationRules('Naruto, eBay and Ann.', rules), 'na-ROO-to, ee-bay and AN.')
+  assert.equal(applyPronunciationRules('ebay', rules), 'ebay')
+})
+
 test('speech volumes combine, validate and survive plan splitting', () => {
   assert.equal(combinedSpeechVolume(0.5, 0.4), 0.2)
   assert.equal(readSpeechVolume(NaN), 1)
