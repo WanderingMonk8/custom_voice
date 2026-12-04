@@ -2117,15 +2117,15 @@ export function setup(ctx: SpindleFrontendContext) {
   mainSection.body.append(
     context,
     connectionField.field,
-    scanField.field,
-    skippedTagsField.field,
-    explicitSpeakerTagsField.field,
-    pronunciationField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
     tagLlmConnectionField.field,
     tagLlmModelField.field,
+    scanField.field,
+    skippedTagsField.field,
+    explicitSpeakerTagsField.field,
+    pronunciationField.field,
   )
   castSection.body.append(
     narratorField.field,
