@@ -13,5 +13,8 @@
     "esbuild": "^0.25.10",
     "lumiverse-spindle-types": "^0.6.79",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "cmu-pronouncing-dictionary": "^3.0.0"
   }
 }

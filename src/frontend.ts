@@ -12,7 +12,7 @@ import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
-import { applyPronunciationRules, parsePronunciationRules } from './pronunciation'
+import { applyPronunciationRules, convertRespellingToPhonemes, parsePronunciationRules } from './pronunciation'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -3476,14 +3476,33 @@ export function setup(ctx: SpindleFrontendContext) {
     onChange: () => {
       pronunciationRules = pronunciationInput.getValue().slice(0, 8_000)
       pronunciationDirty = true
+      updatePronunciationPreview()
       if (pronunciationSaveTimer) clearTimeout(pronunciationSaveTimer)
       pronunciationSaveTimer = setTimeout(() => { pronunciationSaveTimer = null; void savePronunciationRules(pronunciationRules) }, 500)
     },
   })
   const pronunciationHint = document.createElement('div')
   pronunciationHint.className = 'chat-voice-hint'
-  pronunciationHint.textContent = 'Separate rules with commas or line breaks: Naruto : na-ROO-to, (eBay) : ee-bay. Naruto matches Naruto, naruto, and NARUTO; parentheses require exact capitalization, so (eBay) does not match Ebay or ebay. Separate variations with /, for example Naruto : na-ROO-to / NA-roo-to; one is chosen for each playback and used throughout the message. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.'
-  pronunciationField.slot.append(pronunciationHint)
+  pronunciationHint.textContent = 'Separate rules with commas or line breaks: Naruto : na-ROO-to, (eBay) : ee-bay. Unmarked terms ignore case; parentheses require exact capitalization. Separate alternatives with /; one is chosen per playback. For Fish, an entirely uppercase syllable marks stress: cat-DOG. Unambiguous dictionary syllables are converted to English phonemes; otherwise the original respelling is used. Conversion is shown below and depends on provider phoneme support. You can also enter phoneme: N AH0 R UW1 T OW0 explicitly. Rules affect audio only.'
+  const pronunciationPreview = document.createElement('div')
+  pronunciationPreview.className = 'chat-voice-hint'
+  pronunciationField.slot.append(pronunciationHint, pronunciationPreview)
+  function updatePronunciationPreview(): void {
+    if (!pronunciationRules.trim()) { pronunciationPreview.textContent = ''; return }
+    const fish = ttsTagStyle === 'fish' || ttsTagStyle === 'fish3'
+    const lines: string[] = []
+    for (const entry of pronunciationRules.split(/[,\r\n]+/u).slice(0, 200)) {
+      const colon = entry.indexOf(':')
+      if (colon < 1) continue
+      const term = entry.slice(0, colon).trim()
+      for (const variant of entry.slice(colon + 1).split('/').map(item => item.trim()).filter(Boolean)) {
+        if (/^phoneme\s*:/iu.test(variant)) { lines.push(`${term}: explicit phonemes`); continue }
+        const converted = fish ? convertRespellingToPhonemes(variant) : null
+        lines.push(converted ? `${term} (${variant}): ${converted}` : `${term} (${variant}): original spelling (not converted${fish ? ': ambiguous or unavailable' : ': Fish tags not selected'})`)
+      }
+    }
+    pronunciationPreview.textContent = lines.join(' • ')
+  }
   async function savePronunciationRules(value: string): Promise<void> {
     try {
       await updateVoiceSettings(current => ({ ...current, chatVoicePronunciationRules: value }))
@@ -4328,6 +4347,7 @@ export function setup(ctx: SpindleFrontendContext) {
   function onTtsTagStyleChanged(value: string): void {
     ttsTagStyle = value === 'gemini' || value === 'gemini38' || value === 'fish' || value === 'fish3' ? value : 'off'
     ttsTagPicker.update({ value: ttsTagStyle })
+    updatePronunciationPreview()
     updateTtsTagControls()
     scheduleLlmSettingsSave()
   }
@@ -4583,7 +4603,6 @@ export function setup(ctx: SpindleFrontendContext) {
     const preferences = await loadPlaybackPreferences()
     if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
     if (pronunciationDirty) preferences.pronunciationRules = pronunciationRules
-    const parsedPronunciations = parsePronunciationRules(preferences.pronunciationRules)
     if (speedSettingsDirty) {
       preferences.globalSpeechSpeed = globalSpeechSpeed
       preferences.speechSpeedOffsets = { ...speechSpeedOffsets }
@@ -4606,6 +4625,7 @@ export function setup(ctx: SpindleFrontendContext) {
       preferences.tagLlmConnectionId = tagLlmConnectionId
       preferences.tagLlmModel = tagLlmModel
     }
+    const parsedPronunciations = parsePronunciationRules(preferences.pronunciationRules, Math.random, preferences.ttsTagStyle === 'fish' || preferences.ttsTagStyle === 'fish3')
     if (advancedSettingsSaveTimer || savingAdvancedSettings) {
       preferences.playbackBufferSegments = playbackBufferSegments
       preferences.concurrentGenerations = concurrentGenerationLimit
@@ -7556,6 +7576,7 @@ export function setup(ctx: SpindleFrontendContext) {
         ttsTagPicker.update({ value: ttsTagStyle })
         updateTtsTagControls()
       }
+      updatePronunciationPreview()
       if (
         !savingLlmSettings
         && !llmSettingsSaveTimer

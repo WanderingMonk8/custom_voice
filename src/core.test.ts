@@ -22,7 +22,7 @@ import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
-import { applyPronunciationRules, parsePronunciationRules } from './pronunciation'
+import { applyPronunciationRules, convertRespellingToPhonemes, parsePronunciationRules } from './pronunciation'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -94,6 +94,18 @@ test('pronunciation rules respect casing, word boundaries and vocal markup', () 
   assert.equal(applyPronunciationRules('[soft] NARUTO, Ann and ann; anniversary. <whisper>Naruto</whisper> engineer!', rules), '[soft] na-ROO-to, AN and ann; anniversary. <whisper>na-ROO-to</whisper> <|phoneme_start|>EH1 N JH AH0 N IH1 R<|phoneme_end|>!')
   assert.equal(applyPronunciationRules('eBay Ebay ebay', parsePronunciationRules('(eBay) : ee-bay')), 'ee-bay Ebay ebay')
   assert.equal(parsePronunciationRules('x : phoneme: <unsafe>')[0], undefined)
+})
+
+test('dictionary respellings convert only unambiguous syllables with clear stress', () => {
+  assert.equal(convertRespellingToPhonemes('cat-DOG'), 'K AE0 T D AO1 G')
+  assert.equal(convertRespellingToPhonemes('na-ROO-to'), null)
+  assert.equal(convertRespellingToPhonemes('read-DOG'), null)
+  assert.equal(convertRespellingToPhonemes('cat-dog'), null)
+  assert.equal(convertRespellingToPhonemes('cat-Dog'), null)
+  assert.equal(convertRespellingToPhonemes('constructor-DOG'), null)
+  assert.equal(applyPronunciationRules('Name', parsePronunciationRules('Name: cat-DOG', () => 0, true)), '<|phoneme_start|>K AE0 T D AO1 G<|phoneme_end|>')
+  assert.equal(applyPronunciationRules('Name', parsePronunciationRules('Name: na-ROO-to', () => 0, true)), 'na-ROO-to')
+  assert.equal(applyPronunciationRules('Name', parsePronunciationRules('Name: cat-DOG', () => 0, false)), 'cat-DOG')
 })
 
 test('pronunciation alternatives are chosen once and reused across segments and retries', () => {
