@@ -3043,24 +3043,27 @@ function combinedSpeechVolume(global, individual) {
 }
 
 // src/pronunciation.ts
-function parsePronunciationRules(input) {
+function parsePronunciationRules(input, random = Math.random) {
   const rules = [];
   for (const line of input.split(/\r?\n/u).slice(0, 200)) {
     const colon = line.indexOf(":");
     if (colon < 1) continue;
     let word = line.slice(0, colon).trim();
-    let replacement = line.slice(colon + 1).trim();
+    const rawReplacement = line.slice(colon + 1).trim();
     const marked = /^\(([^()]+)\)$/u.exec(word);
     if (marked) word = marked[1];
-    if (!word || word.length > 200 || !replacement || replacement.length > 400 || /[<>\[\]]/u.test(word)) continue;
-    if (/^phoneme\s*:/iu.test(replacement)) {
-      const phonemes = replacement.replace(/^phoneme\s*:\s*/iu, "").trim().toUpperCase().replace(/\s+/gu, " ");
-      if (!/^[A-Z0-2 ]+$/u.test(phonemes)) continue;
-      replacement = `<|phoneme_start|>${phonemes}<|phoneme_end|>`;
-    } else {
-      if (/[<>\[\]]/u.test(replacement)) continue;
-      replacement = replacement.replace(/\s*-\s*/gu, "-");
-    }
+    if (!word || word.length > 200 || !rawReplacement || rawReplacement.length > 400 || /[<>\[\]]/u.test(word)) continue;
+    const variants = rawReplacement.split("/").map((variant) => {
+      const value = variant.trim();
+      if (!value) return "";
+      if (/^phoneme\s*:/iu.test(value)) {
+        const phonemes = value.replace(/^phoneme\s*:\s*/iu, "").trim().toUpperCase().replace(/\s+/gu, " ");
+        return /^[A-Z0-2 ]+$/u.test(phonemes) ? `<|phoneme_start|>${phonemes}<|phoneme_end|>` : "";
+      }
+      return /[<>\[\]]/u.test(value) ? "" : value.replace(/\s*-\s*/gu, "-");
+    }).filter(Boolean);
+    if (!variants.length) continue;
+    const replacement = variants.length === 1 ? variants[0] : variants[Math.min(variants.length - 1, Math.max(0, Math.floor(random() * variants.length)))];
     rules.push({ word, replacement, caseSensitive: !!marked });
   }
   return rules.sort((a, b) => b.word.length - a.word.length);
@@ -6939,7 +6942,7 @@ function setup(ctx) {
   });
   const pronunciationHint = document.createElement("div");
   pronunciationHint.className = "chat-voice-hint";
-  pronunciationHint.textContent = "One rule per line: word : pronunciation. Naruto : na-ROO-to matches Naruto, naruto, and NARUTO. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For exact capitalization, enclose the whole word: (eBay) : ee-bay matches eBay, but not Ebay or ebay. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.";
+  pronunciationHint.textContent = "One rule per line: word : pronunciation. Naruto : na-ROO-to matches Naruto, naruto, and NARUTO. Separate variations with /, for example Naruto : na-ROO-to / NA-roo-to; one is chosen for each playback and used throughout the message. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For exact capitalization, enclose the whole word: (eBay) : ee-bay matches eBay, but not Ebay or ebay. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.";
   pronunciationField.slot.append(pronunciationHint);
   async function savePronunciationRules(value) {
     try {

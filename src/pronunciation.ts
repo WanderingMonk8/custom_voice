@@ -5,24 +5,27 @@ export interface PronunciationRule {
 }
 
 /** Parse one rule per line; phoneme mode is explicitly opt-in. */
-export function parsePronunciationRules(input: string): PronunciationRule[] {
+export function parsePronunciationRules(input: string, random: () => number = Math.random): PronunciationRule[] {
   const rules: PronunciationRule[] = []
   for (const line of input.split(/\r?\n/u).slice(0, 200)) {
     const colon = line.indexOf(':')
     if (colon < 1) continue
     let word = line.slice(0, colon).trim()
-    let replacement = line.slice(colon + 1).trim()
+    const rawReplacement = line.slice(colon + 1).trim()
     const marked = /^\(([^()]+)\)$/u.exec(word)
     if (marked) word = marked[1]
-    if (!word || word.length > 200 || !replacement || replacement.length > 400 || /[<>\[\]]/u.test(word)) continue
-    if (/^phoneme\s*:/iu.test(replacement)) {
-      const phonemes = replacement.replace(/^phoneme\s*:\s*/iu, '').trim().toUpperCase().replace(/\s+/gu, ' ')
-      if (!/^[A-Z0-2 ]+$/u.test(phonemes)) continue
-      replacement = `<|phoneme_start|>${phonemes}<|phoneme_end|>`
-    } else {
-      if (/[<>\[\]]/u.test(replacement)) continue
-      replacement = replacement.replace(/\s*-\s*/gu, '-')
-    }
+    if (!word || word.length > 200 || !rawReplacement || rawReplacement.length > 400 || /[<>\[\]]/u.test(word)) continue
+    const variants = rawReplacement.split('/').map(variant => {
+      const value = variant.trim()
+      if (!value) return ''
+      if (/^phoneme\s*:/iu.test(value)) {
+        const phonemes = value.replace(/^phoneme\s*:\s*/iu, '').trim().toUpperCase().replace(/\s+/gu, ' ')
+        return /^[A-Z0-2 ]+$/u.test(phonemes) ? `<|phoneme_start|>${phonemes}<|phoneme_end|>` : ''
+      }
+      return /[<>\[\]]/u.test(value) ? '' : value.replace(/\s*-\s*/gu, '-')
+    }).filter(Boolean)
+    if (!variants.length) continue
+    const replacement = variants.length === 1 ? variants[0] : variants[Math.min(variants.length - 1, Math.max(0, Math.floor(random() * variants.length)))]
     rules.push({ word, replacement, caseSensitive: !!marked })
   }
   return rules.sort((a, b) => b.word.length - a.word.length)

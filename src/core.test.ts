@@ -96,6 +96,16 @@ test('pronunciation rules respect casing, word boundaries and vocal markup', () 
   assert.equal(parsePronunciationRules('x : phoneme: <unsafe>')[0], undefined)
 })
 
+test('pronunciation alternatives are chosen once and reused across segments and retries', () => {
+  const rules = parsePronunciationRules('Naruto : na - ROO - to / NA - roo - to', () => 0.9)
+  assert.equal(applyPronunciationRules('Naruto meets NARUTO.', rules), 'NA-roo-to meets NA-roo-to.')
+  assert.equal(applyPronunciationRules('Naruto returns.', rules), 'NA-roo-to returns.')
+  const first = parsePronunciationRules('Naruto : na-ROO-to / NA-roo-to', () => 0)
+  assert.equal(applyPronunciationRules('Naruto', first), 'na-ROO-to')
+  const phonetic = parsePronunciationRules('test : phoneme: T EH1 S T / phoneme: T IH1 S T', () => 0.9)
+  assert.equal(applyPronunciationRules('test', phonetic), '<|phoneme_start|>T IH1 S T<|phoneme_end|>')
+})
+
 test('speech volumes combine, validate and survive plan splitting', () => {
   assert.equal(combinedSpeechVolume(0.5, 0.4), 0.2)
   assert.equal(readSpeechVolume(NaN), 1)
