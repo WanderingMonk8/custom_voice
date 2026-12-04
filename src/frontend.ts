@@ -2122,12 +2122,12 @@ export function setup(ctx: SpindleFrontendContext) {
     ttsTagPlacementField.field,
     tagLlmConnectionField.field,
     tagLlmModelField.field,
-    scanField.field,
     skippedTagsField.field,
     explicitSpeakerTagsField.field,
     pronunciationField.field,
   )
   castSection.body.append(
+    scanField.field,
     narratorField.field,
     userVoiceField.field,
     lumiaOocVoiceField.field,
