@@ -12,6 +12,7 @@ import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
+import { applyPronunciationRules, parsePronunciationRules } from './pronunciation'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -457,6 +458,7 @@ interface PlaybackPreferences {
   savedAudioLimit: number
   skippedTrackerTags: string
   explicitSpeakerTags: string
+  pronunciationRules: string
   speakerParsingMode: 'off' | 'ambiguous'
   ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' | 'fish3'
   ttsTagPlacement: 'jev' | 'llm'
@@ -553,6 +555,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: '',
     explicitSpeakerTags: '',
+    pronunciationRules: '',
     speakerParsingMode: 'ambiguous',
     ttsTagStyle: 'off',
     ttsTagPlacement: 'jev',
@@ -614,6 +617,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
       ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4_000)
       : '',
     explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === 'string' ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4_000) : '',
+    pronunciationRules: typeof row.value?.chatVoicePronunciationRules === 'string' ? row.value.chatVoicePronunciationRules.slice(0, 8_000) : '',
     speakerParsingMode,
     ttsTagStyle,
     ttsTagPlacement,
@@ -1425,6 +1429,7 @@ export function setup(ctx: SpindleFrontendContext) {
   scanRow.append(scanButton)
   const skippedTagsField = createField('Skipped text and tags (global)')
   const explicitSpeakerTagsField = createField('Explicit speaker tags (global)')
+  const pronunciationField = createField('Pronunciation rules (global)')
   const speakerParsingField = createField('Jev speaker assignment (global)')
   const ttsTagField = createField('TTS vocal tags (global)')
   const ttsTagPlacementField = createField('Vocal tag placement')
@@ -2115,6 +2120,7 @@ export function setup(ctx: SpindleFrontendContext) {
     scanField.field,
     skippedTagsField.field,
     explicitSpeakerTagsField.field,
+    pronunciationField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
@@ -2402,6 +2408,9 @@ export function setup(ctx: SpindleFrontendContext) {
   let savingSkippedTrackerTags = false
   let skippedTrackerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let explicitSpeakerTags = ''
+  let pronunciationRules = ''
+  let pronunciationDirty = false
+  let pronunciationSaveTimer: ReturnType<typeof setTimeout> | null = null
   let explicitSpeakerTagsDirty = false
   let explicitSpeakerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let speakerParsingMode: 'off' | 'ambiguous' = 'ambiguous'
@@ -3459,6 +3468,28 @@ export function setup(ctx: SpindleFrontendContext) {
       if (explicitSpeakerTags === value) explicitSpeakerTagsDirty = false
       setStatus('Explicit speaker tags saved.', 'saved')
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save explicit speaker tags.', 'error') }
+  }
+
+  const pronunciationInput = ctx.components.mountTextArea(pronunciationField.slot, {
+    value: '', placeholder: 'Naruto : na-ROO-to\n(eBay) : ee-bay', rows: 3,
+    ariaLabel: 'Pronunciation rules, one per line',
+    onChange: () => {
+      pronunciationRules = pronunciationInput.getValue().slice(0, 8_000)
+      pronunciationDirty = true
+      if (pronunciationSaveTimer) clearTimeout(pronunciationSaveTimer)
+      pronunciationSaveTimer = setTimeout(() => { pronunciationSaveTimer = null; void savePronunciationRules(pronunciationRules) }, 500)
+    },
+  })
+  const pronunciationHint = document.createElement('div')
+  pronunciationHint.className = 'chat-voice-hint'
+  pronunciationHint.textContent = 'One rule per line: word : pronunciation. Naruto : na-ROO-to matches Naruto, naruto, and NARUTO. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For exact capitalization, enclose the whole word: (eBay) : ee-bay matches eBay, but not Ebay or ebay. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.'
+  pronunciationField.slot.append(pronunciationHint)
+  async function savePronunciationRules(value: string): Promise<void> {
+    try {
+      await updateVoiceSettings(current => ({ ...current, chatVoicePronunciationRules: value }))
+      if (pronunciationRules === value) pronunciationDirty = false
+      setStatus('Pronunciation rules saved.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save pronunciation rules.', 'error') }
   }
 
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
@@ -4551,6 +4582,8 @@ export function setup(ctx: SpindleFrontendContext) {
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
     if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
+    if (pronunciationDirty) preferences.pronunciationRules = pronunciationRules
+    const parsedPronunciations = parsePronunciationRules(preferences.pronunciationRules)
     if (speedSettingsDirty) {
       preferences.globalSpeechSpeed = globalSpeechSpeed
       preferences.speechSpeedOffsets = { ...speechSpeedOffsets }
@@ -5468,7 +5501,7 @@ export function setup(ctx: SpindleFrontendContext) {
             )
             return synthesizeVoiceSegment(
               connectionId,
-              text,
+              applyPronunciationRules(text, parsedPronunciations),
               voice,
               plan[index].speed ?? preferences.speed,
               synthesisController.signal,
@@ -5631,7 +5664,7 @@ export function setup(ctx: SpindleFrontendContext) {
               setStatus(`Retrying unusually long speech segment ${index + 1}…`)
             }
             segment = await runSynthesisTask(() => synthesizeVoiceSegment(
-              connectionId, guard.retryText, entry.voice, entry.speed ?? preferences.speed,
+              connectionId, applyPronunciationRules(guard.retryText, parsedPronunciations), entry.voice, entry.speed ?? preferences.speed,
               synthesisController.signal, sharedSynthesisPacer, rateLimitBudget, playbackVoiceGate,
               (delayMs, cumulativeWaitMs) => {
                 rateLimitedForRemainder = true
@@ -7509,6 +7542,10 @@ export function setup(ctx: SpindleFrontendContext) {
         explicitSpeakerTags = preferences.explicitSpeakerTags
         explicitSpeakerTagsInput.update({ value: explicitSpeakerTags })
       }
+      if (!pronunciationDirty) {
+        pronunciationRules = preferences.pronunciationRules
+        pronunciationInput.update({ value: pronunciationRules })
+      }
       if (!savingLlmSettings && !llmSettingsSaveTimer) {
         speakerParsingMode = preferences.speakerParsingMode
         ttsTagStyle = preferences.ttsTagStyle
@@ -8362,6 +8399,7 @@ export function setup(ctx: SpindleFrontendContext) {
       void saveSkippedTrackerTagsPreference(skippedTrackerTags)
     }
     if (explicitSpeakerTagsSaveTimer) { clearTimeout(explicitSpeakerTagsSaveTimer); void saveExplicitSpeakerTags(explicitSpeakerTags) }
+    if (pronunciationSaveTimer) { clearTimeout(pronunciationSaveTimer); void savePronunciationRules(pronunciationRules) }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer)
       void saveLlmParsingPreferences(speakerParsingMode)
@@ -8386,6 +8424,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     skippedTrackerTagsInput.destroy()
     explicitSpeakerTagsInput.destroy()
+    pronunciationInput.destroy()
     speakerParsingPicker.destroy()
     ttsTagPicker.destroy()
     ttsTagPlacementPicker.destroy()

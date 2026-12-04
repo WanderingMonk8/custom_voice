@@ -3042,6 +3042,44 @@ function combinedSpeechVolume(global, individual) {
   return readSpeechVolume(global) * readSpeechVolume(individual);
 }
 
+// src/pronunciation.ts
+function parsePronunciationRules(input) {
+  const rules = [];
+  for (const line of input.split(/\r?\n/u).slice(0, 200)) {
+    const colon = line.indexOf(":");
+    if (colon < 1) continue;
+    let word = line.slice(0, colon).trim();
+    let replacement = line.slice(colon + 1).trim();
+    const marked = /^\(([^()]+)\)$/u.exec(word);
+    if (marked) word = marked[1];
+    if (!word || word.length > 200 || !replacement || replacement.length > 400 || /[<>\[\]]/u.test(word)) continue;
+    if (/^phoneme\s*:/iu.test(replacement)) {
+      const phonemes = replacement.replace(/^phoneme\s*:\s*/iu, "").trim().toUpperCase().replace(/\s+/gu, " ");
+      if (!/^[A-Z0-2 ]+$/u.test(phonemes)) continue;
+      replacement = `<|phoneme_start|>${phonemes}<|phoneme_end|>`;
+    } else {
+      if (/[<>\[\]]/u.test(replacement)) continue;
+      replacement = replacement.replace(/\s*-\s*/gu, "-");
+    }
+    rules.push({ word, replacement, caseSensitive: !!marked });
+  }
+  return rules.sort((a, b) => b.word.length - a.word.length);
+}
+function applyPronunciationRules(text, rules) {
+  if (!rules.length) return text;
+  const alternatives = rules.map((rule) => rule.word.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
+  const matcher = new RegExp(alternatives, "giu");
+  return text.split(/(\[[^\]\r\n]*\]|<[^>\r\n]*>)/gu).map((part) => {
+    if (/^(?:\[[^\]\r\n]*\]|<[^>\r\n]*>)$/u.test(part)) return part;
+    return part.replace(matcher, (match, offset) => {
+      const before = Array.from(part.slice(0, offset)).at(-1) ?? "";
+      const after = Array.from(part.slice(offset + match.length))[0] ?? "";
+      if (before && /[\p{L}\p{N}\p{M}_]/u.test(before) || after && /[\p{L}\p{N}\p{M}_]/u.test(after)) return match;
+      return rules.find((rule) => rule.caseSensitive ? rule.word === match : rule.word.toLocaleLowerCase() === match.toLocaleLowerCase())?.replacement ?? match;
+    });
+  }).join("");
+}
+
 // src/explicit-speaker-tags.ts
 var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
@@ -3717,6 +3755,7 @@ async function loadPlaybackPreferences() {
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: "",
     explicitSpeakerTags: "",
+    pronunciationRules: "",
     speakerParsingMode: "ambiguous",
     ttsTagStyle: "off",
     ttsTagPlacement: "jev",
@@ -3770,6 +3809,7 @@ async function loadPlaybackPreferences() {
     savedAudioLimit: clampSavedAudioLimit(row.value?.chatVoiceSavedAudioLimit),
     skippedTrackerTags: typeof row.value?.chatVoiceSkippedTrackerTags === "string" ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4e3) : "",
     explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === "string" ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4e3) : "",
+    pronunciationRules: typeof row.value?.chatVoicePronunciationRules === "string" ? row.value.chatVoicePronunciationRules.slice(0, 8e3) : "",
     speakerParsingMode,
     ttsTagStyle,
     ttsTagPlacement,
@@ -4485,6 +4525,7 @@ function setup(ctx) {
   scanRow.append(scanButton);
   const skippedTagsField = createField("Skipped text and tags (global)");
   const explicitSpeakerTagsField = createField("Explicit speaker tags (global)");
+  const pronunciationField = createField("Pronunciation rules (global)");
   const speakerParsingField = createField("Jev speaker assignment (global)");
   const ttsTagField = createField("TTS vocal tags (global)");
   const ttsTagPlacementField = createField("Vocal tag placement");
@@ -5316,6 +5357,7 @@ function setup(ctx) {
     scanField.field,
     skippedTagsField.field,
     explicitSpeakerTagsField.field,
+    pronunciationField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
@@ -5596,6 +5638,9 @@ function setup(ctx) {
   let savingSkippedTrackerTags = false;
   let skippedTrackerTagsSaveTimer = null;
   let explicitSpeakerTags = "";
+  let pronunciationRules = "";
+  let pronunciationDirty = false;
+  let pronunciationSaveTimer = null;
   let explicitSpeakerTagsDirty = false;
   let explicitSpeakerTagsSaveTimer = null;
   let speakerParsingMode = "ambiguous";
@@ -6877,6 +6922,34 @@ function setup(ctx) {
       setStatus(error instanceof Error ? error.message : "Could not save explicit speaker tags.", "error");
     }
   }
+  const pronunciationInput = ctx.components.mountTextArea(pronunciationField.slot, {
+    value: "",
+    placeholder: "Naruto : na-ROO-to\n(eBay) : ee-bay",
+    rows: 3,
+    ariaLabel: "Pronunciation rules, one per line",
+    onChange: () => {
+      pronunciationRules = pronunciationInput.getValue().slice(0, 8e3);
+      pronunciationDirty = true;
+      if (pronunciationSaveTimer) clearTimeout(pronunciationSaveTimer);
+      pronunciationSaveTimer = setTimeout(() => {
+        pronunciationSaveTimer = null;
+        void savePronunciationRules(pronunciationRules);
+      }, 500);
+    }
+  });
+  const pronunciationHint = document.createElement("div");
+  pronunciationHint.className = "chat-voice-hint";
+  pronunciationHint.textContent = "One rule per line: word : pronunciation. Naruto : na-ROO-to matches Naruto, naruto, and NARUTO. Capital letters in the pronunciation suggest stress; spaces around hyphens are ignored. For exact capitalization, enclose the whole word: (eBay) : ee-bay matches eBay, but not Ebay or ebay. For Fish English phonemes, use Naruto : phoneme: N AH0 R UW1 T OW0. Simple spellings are hints; phoneme support depends on your TTS provider and model. Rules change spoken audio, not the displayed message.";
+  pronunciationField.slot.append(pronunciationHint);
+  async function savePronunciationRules(value) {
+    try {
+      await updateVoiceSettings((current) => ({ ...current, chatVoicePronunciationRules: value }));
+      if (pronunciationRules === value) pronunciationDirty = false;
+      setStatus("Pronunciation rules saved.", "saved");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save pronunciation rules.", "error");
+    }
+  }
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
     value: "ambiguous",
     options: [
@@ -7771,6 +7844,8 @@ function setup(ctx) {
       const connectionVersionAtLoad = globalConnectionVersion;
       const preferences = await loadPlaybackPreferences();
       if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags;
+      if (pronunciationDirty) preferences.pronunciationRules = pronunciationRules;
+      const parsedPronunciations = parsePronunciationRules(preferences.pronunciationRules);
       if (speedSettingsDirty) {
         preferences.globalSpeechSpeed = globalSpeechSpeed;
         preferences.speechSpeedOffsets = { ...speechSpeedOffsets };
@@ -8616,7 +8691,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               );
               return synthesizeVoiceSegment(
                 connectionId,
-                text,
+                applyPronunciationRules(text, parsedPronunciations),
                 voice,
                 plan[index].speed ?? preferences.speed,
                 synthesisController.signal,
@@ -8765,7 +8840,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               }
               segment = await runSynthesisTask(() => synthesizeVoiceSegment(
                 connectionId,
-                guard.retryText,
+                applyPronunciationRules(guard.retryText, parsedPronunciations),
                 entry.voice,
                 entry.speed ?? preferences.speed,
                 synthesisController.signal,
@@ -10656,6 +10731,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         explicitSpeakerTags = preferences.explicitSpeakerTags;
         explicitSpeakerTagsInput.update({ value: explicitSpeakerTags });
       }
+      if (!pronunciationDirty) {
+        pronunciationRules = preferences.pronunciationRules;
+        pronunciationInput.update({ value: pronunciationRules });
+      }
       if (!savingLlmSettings && !llmSettingsSaveTimer) {
         speakerParsingMode = preferences.speakerParsingMode;
         ttsTagStyle = preferences.ttsTagStyle;
@@ -11474,6 +11553,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       clearTimeout(explicitSpeakerTagsSaveTimer);
       void saveExplicitSpeakerTags(explicitSpeakerTags);
     }
+    if (pronunciationSaveTimer) {
+      clearTimeout(pronunciationSaveTimer);
+      void savePronunciationRules(pronunciationRules);
+    }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer);
       void saveLlmParsingPreferences(speakerParsingMode);
@@ -11498,6 +11581,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     }
     skippedTrackerTagsInput.destroy();
     explicitSpeakerTagsInput.destroy();
+    pronunciationInput.destroy();
     speakerParsingPicker.destroy();
     ttsTagPicker.destroy();
     ttsTagPlacementPicker.destroy();

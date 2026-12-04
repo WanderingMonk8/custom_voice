@@ -22,6 +22,7 @@ import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
+import { applyPronunciationRules, parsePronunciationRules } from './pronunciation'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -86,6 +87,13 @@ test('favorite gender editor offers only male and female while preserving unknow
     assert.equal(options.some(option => option.value === 'unspecified'), false)
     assert.equal(options.some(option => option.value === '' && option.disabled), gender === 'unknown')
   }
+})
+
+test('pronunciation rules respect casing, word boundaries and vocal markup', () => {
+  const rules = parsePronunciationRules('Naruto : na - ROO - to\n(Ann) : AN\nengineer : phoneme: EH1 N JH AH0 N IH1 R')
+  assert.equal(applyPronunciationRules('[soft] NARUTO, Ann and ann; anniversary. <whisper>Naruto</whisper> engineer!', rules), '[soft] na-ROO-to, AN and ann; anniversary. <whisper>na-ROO-to</whisper> <|phoneme_start|>EH1 N JH AH0 N IH1 R<|phoneme_end|>!')
+  assert.equal(applyPronunciationRules('eBay Ebay ebay', parsePronunciationRules('(eBay) : ee-bay')), 'ee-bay Ebay ebay')
+  assert.equal(parsePronunciationRules('x : phoneme: <unsafe>')[0], undefined)
 })
 
 test('speech volumes combine, validate and survive plan splitting', () => {
