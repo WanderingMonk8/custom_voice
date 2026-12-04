@@ -1284,6 +1284,10 @@ export function setup(ctx: SpindleFrontendContext) {
     .chat-voice-primary-section[open] > .chat-voice-primary-summary::after { transform:rotate(-90deg); }
     .chat-voice-primary-summary:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:-2px; }
     .chat-voice-primary-body { display:flex; flex-direction:column; gap:12px; padding:14px; min-width:0; }
+    details.chat-voice-field { display:block; }
+    details.chat-voice-field[open] > .chat-voice-collapsible-label { margin-bottom:7px; }
+    .chat-voice-collapsible-label { cursor:pointer; user-select:none; }
+    .chat-voice-collapsible-label:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:2px; }
     .chat-voice-number-input {
       box-sizing:border-box; width:100%; min-height:36px; padding:7px 10px;
       border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius);
@@ -1385,6 +1389,17 @@ export function setup(ctx: SpindleFrontendContext) {
     return { field, label, slot }
   }
 
+  function createCollapsibleField(labelText: string) {
+    const field = document.createElement('details')
+    field.className = 'chat-voice-field'
+    const label = document.createElement('summary')
+    label.className = 'chat-voice-label chat-voice-collapsible-label'
+    label.textContent = labelText
+    const slot = document.createElement('div')
+    field.append(label, slot)
+    return { field, label, slot }
+  }
+
   const connectionField = createField('TTS connection (global)')
   const saveAudioField = createField('Audio storage')
   saveAudioField.slot.className = 'chat-voice-storage'
@@ -1427,9 +1442,9 @@ export function setup(ctx: SpindleFrontendContext) {
   scanButton.textContent = 'Scan'
   scanButton.disabled = true
   scanRow.append(scanButton)
-  const skippedTagsField = createField('Skipped text and tags (global)')
-  const explicitSpeakerTagsField = createField('Explicit speaker tags (global)')
-  const pronunciationField = createField('Pronunciation rules (global)')
+  const skippedTagsField = createCollapsibleField('Skipped text and tags (global)')
+  const explicitSpeakerTagsField = createCollapsibleField('Explicit speaker tags (global)')
+  const pronunciationField = createCollapsibleField('Pronunciation rules (global)')
   const speakerParsingField = createField('Jev speaker assignment (global)')
   const ttsTagField = createField('TTS vocal tags (global)')
   const ttsTagPlacementField = createField('Vocal tag placement')
