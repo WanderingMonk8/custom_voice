@@ -11,6 +11,8 @@ import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue
 import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
+import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
+import { applyPronunciationRules, convertRespellingToPhonemes, parsePronunciationRules } from './pronunciation'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -445,6 +447,8 @@ interface PlaybackPreferences {
   ambienceSoundVolume: number
   narratorVolume: number
   characterVolume: number
+  globalSpeechVolume: number
+  speechVolumes: Record<string, number>
   speed: number
   globalSpeechSpeed: number
   speechSpeedOffsets: Record<string, number>
@@ -454,6 +458,7 @@ interface PlaybackPreferences {
   savedAudioLimit: number
   skippedTrackerTags: string
   explicitSpeakerTags: string
+  pronunciationRules: string
   speakerParsingMode: 'off' | 'ambiguous'
   ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' | 'fish3'
   ttsTagPlacement: 'jev' | 'llm'
@@ -539,6 +544,8 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     ambienceSoundVolume: DEFAULT_AMBIENCE_VOLUME,
     narratorVolume: 1,
     characterVolume: 1,
+    globalSpeechVolume: 1,
+    speechVolumes: {},
     speed: 1,
     globalSpeechSpeed: 0,
     speechSpeedOffsets: {},
@@ -548,6 +555,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: '',
     explicitSpeakerTags: '',
+    pronunciationRules: '',
     speakerParsingMode: 'ambiguous',
     ttsTagStyle: 'off',
     ttsTagPlacement: 'jev',
@@ -596,6 +604,8 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     ambienceSoundVolume: readSoundVolume(row.value?.chatVoiceAmbienceSoundVolume, DEFAULT_AMBIENCE_VOLUME),
     narratorVolume: readSoundVolume(row.value?.chatVoiceNarratorVolume, 1),
     characterVolume: readSoundVolume(row.value?.chatVoiceCharacterVolume, 1),
+    globalSpeechVolume: readSpeechVolume(row.value?.chatVoiceGlobalSpeechVolume),
+    speechVolumes: readSpeechVolumes(row.value?.chatVoiceSpeechVolumes),
     speed: Math.min(4, Math.max(0.25, speed)),
     globalSpeechSpeed: readSpeechSpeedOffset(row.value?.chatVoiceGlobalSpeechSpeed),
     speechSpeedOffsets: readSpeechSpeedOffsets(row.value?.chatVoiceSpeechSpeedOffsets),
@@ -607,6 +617,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
       ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4_000)
       : '',
     explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === 'string' ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4_000) : '',
+    pronunciationRules: typeof row.value?.chatVoicePronunciationRules === 'string' ? row.value.chatVoicePronunciationRules.slice(0, 8_000) : '',
     speakerParsingMode,
     ttsTagStyle,
     ttsTagPlacement,
@@ -1273,6 +1284,10 @@ export function setup(ctx: SpindleFrontendContext) {
     .chat-voice-primary-section[open] > .chat-voice-primary-summary::after { transform:rotate(-90deg); }
     .chat-voice-primary-summary:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:-2px; }
     .chat-voice-primary-body { display:flex; flex-direction:column; gap:12px; padding:14px; min-width:0; }
+    details.chat-voice-field { display:block; }
+    details.chat-voice-field[open] > .chat-voice-collapsible-label { margin-bottom:7px; }
+    .chat-voice-collapsible-label { cursor:pointer; user-select:none; }
+    .chat-voice-collapsible-label:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:2px; }
     .chat-voice-number-input {
       box-sizing:border-box; width:100%; min-height:36px; padding:7px 10px;
       border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius);
@@ -1374,6 +1389,17 @@ export function setup(ctx: SpindleFrontendContext) {
     return { field, label, slot }
   }
 
+  function createCollapsibleField(labelText: string) {
+    const field = document.createElement('details')
+    field.className = 'chat-voice-field'
+    const label = document.createElement('summary')
+    label.className = 'chat-voice-label chat-voice-collapsible-label'
+    label.textContent = labelText
+    const slot = document.createElement('div')
+    field.append(label, slot)
+    return { field, label, slot }
+  }
+
   const connectionField = createField('TTS connection (global)')
   const saveAudioField = createField('Audio storage')
   saveAudioField.slot.className = 'chat-voice-storage'
@@ -1416,8 +1442,9 @@ export function setup(ctx: SpindleFrontendContext) {
   scanButton.textContent = 'Scan'
   scanButton.disabled = true
   scanRow.append(scanButton)
-  const skippedTagsField = createField('Skipped text and tags (global)')
-  const explicitSpeakerTagsField = createField('Explicit speaker tags (global)')
+  const skippedTagsField = createCollapsibleField('Skipped text and tags (global)')
+  const explicitSpeakerTagsField = createCollapsibleField('Explicit speaker tags (global)')
+  const pronunciationField = createCollapsibleField('Pronunciation rules (global)')
   const speakerParsingField = createField('Jev speaker assignment (global)')
   const ttsTagField = createField('TTS vocal tags (global)')
   const ttsTagPlacementField = createField('Vocal tag placement')
@@ -1905,21 +1932,6 @@ export function setup(ctx: SpindleFrontendContext) {
   autoSoundLookupHint.textContent = 'Sends short sound search terms to Freesound and downloads matching previews. Sounds are cached separately from favorites. Requires a Freesound API key.'
   const missingSoundsHint = document.createElement('div'); missingSoundsHint.className = 'chat-voice-hint'
   missingSoundsHint.textContent = 'When sound effects are enabled, the scene planner may suggest search terms for sounds missing from favorites. Suggestions appear in Library → Freesound; Freesound is contacted only when you search.'
-  function makeSoundVolume(label: string, initial: number): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
-    const container = document.createElement('label')
-    container.className = 'chat-voice-advanced'
-    const value = document.createElement('span')
-    value.textContent = `${label}: ${Math.round(initial * 100)}%`
-    const input = document.createElement('input')
-    input.type = 'range'; input.min = '0'; input.max = '100'; input.step = '1'; input.value = String(Math.round(initial * 100))
-    input.setAttribute('aria-label', label)
-    container.append(value, input)
-    return { container, input, value }
-  }
-  const eventSoundVolumeControl = makeSoundVolume('Event volume', DEFAULT_EVENT_VOLUME)
-  const ambienceSoundVolumeControl = makeSoundVolume('Ambience volume', DEFAULT_AMBIENCE_VOLUME)
-  const narratorVolumeControl = makeSoundVolume('Narrator volume', 1)
-  const characterVolumeControl = makeSoundVolume('Character voices volume', 1)
   function makeSpeechSpeedControl(label: string): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
     const container = document.createElement('label')
     container.className = 'chat-voice-advanced'
@@ -1931,14 +1943,23 @@ export function setup(ctx: SpindleFrontendContext) {
     container.append(value, input)
     return { container, input, value }
   }
+  function makeSpeechVolumeControl(label: string): { container: HTMLElement; input: HTMLInputElement; value: HTMLElement } {
+    const control = makeSpeechSpeedControl(label)
+    control.input.min = '0'; control.input.max = '200'; control.input.step = '5'; control.input.value = '100'
+    control.value.textContent = `${label}: 100%`
+    return control
+  }
+  const globalSpeechVolumeControl = makeSpeechVolumeControl('Global speech volume')
+  const eventSoundVolumeControl = makeSpeechVolumeControl('Event volume')
+  const ambienceSoundVolumeControl = makeSpeechVolumeControl('Ambience volume')
   const globalSpeechSpeedControl = makeSpeechSpeedControl('Global speech speed')
   const volumeHint = document.createElement('div')
   volumeHint.className = 'chat-voice-hint'
-  volumeHint.textContent = 'Volume applies to previews and newly generated audio. Saved recordings are unchanged until regenerated.'
+  volumeHint.textContent = 'Global and individual voice levels combine. Above 100% amplifies audio and may cause distortion. Changes affect previews and newly generated audio; saved recordings are unchanged until regenerated.'
   const speedHint = document.createElement('div')
   speedHint.className = 'chat-voice-hint'
   speedHint.textContent = 'Speech speed combines the global adjustment with each voice’s adjustment. Changes apply to previews and newly generated audio; saved recordings are unchanged.'
-  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, narratorVolumeControl.container, characterVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, globalSpeechSpeedControl.container, speedHint, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote)
+  soundEffectsPanel.append(eventSoundsLabel, ambienceSoundsLabel, globalSpeechVolumeControl.container, eventSoundVolumeControl.container, ambienceSoundVolumeControl.container, globalSpeechSpeedControl.container, speedHint, volumeHint, soundStartupWaitLabel, missingSoundsLabel, missingSoundsHint, autoSoundLookupLabel, autoSoundLookupHint, effectsNote)
   const soundTabButtons: HTMLButtonElement[] = []
   const soundPanels = [soundEffectsPanel, soundLibraryPanel, soundAdvancedPanel]
   for (const [index, label] of ['Effects', 'Library', 'Advanced'].entries()) {
@@ -2111,16 +2132,17 @@ export function setup(ctx: SpindleFrontendContext) {
   mainSection.body.append(
     context,
     connectionField.field,
-    scanField.field,
-    skippedTagsField.field,
-    explicitSpeakerTagsField.field,
     speakerParsingField.field,
     ttsTagField.field,
     ttsTagPlacementField.field,
     tagLlmConnectionField.field,
     tagLlmModelField.field,
+    skippedTagsField.field,
+    explicitSpeakerTagsField.field,
+    pronunciationField.field,
   )
   castSection.body.append(
+    scanField.field,
     narratorField.field,
     userVoiceField.field,
     lumiaOocVoiceField.field,
@@ -2368,6 +2390,7 @@ export function setup(ctx: SpindleFrontendContext) {
   let communityAutoSeeded = false
   let previewController: AbortController | null = null
   let previewAudio: HTMLAudioElement | null = null
+  let voicePreviewContext: AudioContext | null = null
   let previewUrl: string | null = null
   const favoritePickers = new Set<HTMLSelectElement>()
   const favoritePickerViews = new WeakMap<HTMLSelectElement, { details: HTMLDetailsElement; summary: HTMLElement; options: HTMLDivElement }>()
@@ -2400,6 +2423,9 @@ export function setup(ctx: SpindleFrontendContext) {
   let savingSkippedTrackerTags = false
   let skippedTrackerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let explicitSpeakerTags = ''
+  let pronunciationRules = ''
+  let pronunciationDirty = false
+  let pronunciationSaveTimer: ReturnType<typeof setTimeout> | null = null
   let explicitSpeakerTagsDirty = false
   let explicitSpeakerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let speakerParsingMode: 'off' | 'ambiguous' = 'ambiguous'
@@ -2580,6 +2606,11 @@ export function setup(ctx: SpindleFrontendContext) {
   let ambienceSoundVolume = DEFAULT_AMBIENCE_VOLUME
   let narratorVolume = 1
   let characterVolume = 1
+  let globalSpeechVolume = 1
+  let speechVolumes: Record<string, number> = {}
+  let volumeSettingsDirty = false
+  let volumeSettingsRevision = 0
+  const roleVolumeControls = new Map<string, ReturnType<typeof makeSpeechVolumeControl>>()
   let globalSpeechSpeed = 0
   let speechSpeedOffsets: Record<string, number> = {}
   let previewBaseSpeed = 1
@@ -2637,26 +2668,70 @@ export function setup(ctx: SpindleFrontendContext) {
       .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save speech speed.', 'error'))
   })
   function updateSoundVolumeControl(control: { input: HTMLInputElement; value: HTMLElement }, label: string, volume: number): void {
-    control.input.value = String(Math.round(volume * 100))
-    control.value.textContent = `${label}: ${Math.round(volume * 100)}%`
+    const percent = Math.round(volume * 100)
+    control.input.value = String(percent)
+    control.value.textContent = `${label}: ${percent}%`
   }
+  function individualSpeechVolume(chatId: string, id: string): number {
+    return speechVolumes[speechSpeedKey(chatId, id)] ?? (id === '@narrator' ? narratorVolume : characterVolume)
+  }
+  function refreshRoleVolumeControls(): void {
+    for (const [id, control] of roleVolumeControls) {
+      control.input.disabled = !activeChat
+      updateSoundVolumeControl(control, 'Voice volume', activeChat ? individualSpeechVolume(activeChat.id, id) : 1)
+    }
+  }
+  function makeIndividualVolumeControl(id: string, label: string, role = false): HTMLElement {
+    const control = makeSpeechVolumeControl('Voice volume')
+    control.input.setAttribute('aria-label', `${label} volume`)
+    const chatId = activeChat?.id ?? ''
+    const getChatId = () => role ? activeChat?.id ?? '' : chatId
+    control.input.disabled = !getChatId()
+    updateSoundVolumeControl(control, 'Voice volume', individualSpeechVolume(getChatId(), id))
+    if (role) roleVolumeControls.set(id, control)
+    control.input.addEventListener('input', () => {
+      const value = readSpeechVolume(control.input.valueAsNumber / 100)
+      speechVolumes[speechSpeedKey(getChatId(), id)] = value
+      volumeSettingsDirty = true
+      volumeSettingsRevision++
+      updateSoundVolumeControl(control, 'Voice volume', value)
+    })
+    control.input.addEventListener('change', () => {
+      const key = speechSpeedKey(getChatId(), id)
+      const value = speechVolumes[key] ?? 1
+      const revision = volumeSettingsRevision
+      void updateVoiceSettings(current => ({ ...current, chatVoiceSpeechVolumes: { ...readSpeechVolumes(current.chatVoiceSpeechVolumes), [key]: value } }))
+        .then(() => { if (revision === volumeSettingsRevision) volumeSettingsDirty = false })
+        .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save voice volume.', 'error'))
+    })
+    return control.container
+  }
+  globalSpeechVolumeControl.input.addEventListener('input', () => {
+    globalSpeechVolume = readSpeechVolume(globalSpeechVolumeControl.input.valueAsNumber / 100)
+    volumeSettingsDirty = true
+    volumeSettingsRevision++
+    updateSoundVolumeControl(globalSpeechVolumeControl, 'Global speech volume', globalSpeechVolume)
+  })
+  globalSpeechVolumeControl.input.addEventListener('change', () => {
+    const value = globalSpeechVolume
+    const revision = volumeSettingsRevision
+    void updateVoiceSettings(current => ({ ...current, chatVoiceGlobalSpeechVolume: value }))
+      .then(() => { if (revision === volumeSettingsRevision) volumeSettingsDirty = false })
+      .catch(error => setStatus(error instanceof Error ? error.message : 'Could not save speech volume.', 'error'))
+  })
   for (const [control, kind, label] of [
     [eventSoundVolumeControl, 'event', 'Event volume'],
     [ambienceSoundVolumeControl, 'ambience', 'Ambience volume'],
-    [narratorVolumeControl, 'narrator', 'Narrator volume'],
-    [characterVolumeControl, 'character', 'Character voices volume'],
   ] as const) {
     control.input.addEventListener('input', () => {
-      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : kind === 'ambience' ? DEFAULT_AMBIENCE_VOLUME : 1)
+      const volume = readSoundVolume(control.input.valueAsNumber / 100, kind === 'event' ? DEFAULT_EVENT_VOLUME : DEFAULT_AMBIENCE_VOLUME)
       if (kind === 'event') eventSoundVolume = volume
       else if (kind === 'ambience') ambienceSoundVolume = volume
-      else if (kind === 'narrator') narratorVolume = volume
-      else characterVolume = volume
       updateSoundVolumeControl(control, label, volume)
     })
     control.input.addEventListener('change', () => {
-      const volume = kind === 'event' ? eventSoundVolume : kind === 'ambience' ? ambienceSoundVolume : kind === 'narrator' ? narratorVolume : characterVolume
-      const key = kind === 'event' ? 'chatVoiceEventSoundVolume' : kind === 'ambience' ? 'chatVoiceAmbienceSoundVolume' : kind === 'narrator' ? 'chatVoiceNarratorVolume' : 'chatVoiceCharacterVolume'
+      const volume = kind === 'event' ? eventSoundVolume : ambienceSoundVolume
+      const key = kind === 'event' ? 'chatVoiceEventSoundVolume' : 'chatVoiceAmbienceSoundVolume'
       savingSoundVolumes++
       void updateVoiceSettings(current => ({ ...current, [key]: volume }))
         .catch(error => { setStatus(error instanceof Error ? error.message : 'Could not save sound volume.', 'error') })
@@ -3069,7 +3144,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index))
           const source = context.createBufferSource()
           const gain = context.createGain()
-          gain.gain.value = soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === 'ambience' ? ambienceSoundVolume : eventSoundVolume)
+          gain.gain.value = Math.min(4, soundCategoryGain(channels, result.favorite.kind) * (result.favorite.kind === 'ambience' ? ambienceSoundVolume : eventSoundVolume))
           source.buffer = decoded; source.connect(gain); gain.connect(context.destination)
           soundPreviewSource = source
           source.onended = () => { if (generation === soundPreviewGeneration) stopSoundPreview() }
@@ -3363,6 +3438,9 @@ export function setup(ctx: SpindleFrontendContext) {
   narratorField.slot.appendChild(makeIndividualSpeedControl('@narrator', 'Narrator', true))
   userVoiceField.slot.appendChild(makeIndividualSpeedControl(USER_SPEAKER_ID, 'User', true))
   lumiaOocVoiceField.slot.appendChild(makeIndividualSpeedControl(LUMIA_OOC_SPEAKER_ID, 'Lumia / OOC', true))
+  narratorField.slot.appendChild(makeIndividualVolumeControl('@narrator', 'Narrator', true))
+  userVoiceField.slot.appendChild(makeIndividualVolumeControl(USER_SPEAKER_ID, 'User', true))
+  lumiaOocVoiceField.slot.appendChild(makeIndividualVolumeControl(LUMIA_OOC_SPEAKER_ID, 'Lumia / OOC', true))
   const lumiaOocHint = document.createElement('div')
   lumiaOocHint.className = 'chat-voice-hint'
   lumiaOocHint.textContent = 'Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.'
@@ -3405,6 +3483,47 @@ export function setup(ctx: SpindleFrontendContext) {
       if (explicitSpeakerTags === value) explicitSpeakerTagsDirty = false
       setStatus('Explicit speaker tags saved.', 'saved')
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save explicit speaker tags.', 'error') }
+  }
+
+  const pronunciationInput = ctx.components.mountTextArea(pronunciationField.slot, {
+    value: '', placeholder: 'Naruto : na-ROO-to\n(eBay) : ee-bay', rows: 3,
+    ariaLabel: 'Pronunciation rules, separated by commas or line breaks',
+    onChange: () => {
+      pronunciationRules = pronunciationInput.getValue().slice(0, 8_000)
+      pronunciationDirty = true
+      updatePronunciationPreview()
+      if (pronunciationSaveTimer) clearTimeout(pronunciationSaveTimer)
+      pronunciationSaveTimer = setTimeout(() => { pronunciationSaveTimer = null; void savePronunciationRules(pronunciationRules) }, 500)
+    },
+  })
+  const pronunciationHint = document.createElement('div')
+  pronunciationHint.className = 'chat-voice-hint'
+  pronunciationHint.textContent = 'Separate rules with commas or line breaks: Naruto : na-ROO-to, (eBay) : ee-bay. Unmarked terms ignore case; parentheses require exact capitalization. Separate alternatives with /; one is chosen per playback. For Fish, an entirely uppercase syllable marks stress: cat-DOG. Unambiguous dictionary syllables are converted to English phonemes; otherwise the original respelling is used. Conversion is shown below and depends on provider phoneme support. You can also enter phoneme: N AH0 R UW1 T OW0 explicitly. Rules affect audio only.'
+  const pronunciationPreview = document.createElement('div')
+  pronunciationPreview.className = 'chat-voice-hint'
+  pronunciationField.slot.append(pronunciationHint, pronunciationPreview)
+  function updatePronunciationPreview(): void {
+    if (!pronunciationRules.trim()) { pronunciationPreview.textContent = ''; return }
+    const fish = ttsTagStyle === 'fish' || ttsTagStyle === 'fish3'
+    const lines: string[] = []
+    for (const entry of pronunciationRules.split(/[,\r\n]+/u).slice(0, 200)) {
+      const colon = entry.indexOf(':')
+      if (colon < 1) continue
+      const term = entry.slice(0, colon).trim()
+      for (const variant of entry.slice(colon + 1).split('/').map(item => item.trim()).filter(Boolean)) {
+        if (/^phoneme\s*:/iu.test(variant)) { lines.push(`${term}: explicit phonemes`); continue }
+        const converted = fish ? convertRespellingToPhonemes(variant) : null
+        lines.push(converted ? `${term} (${variant}): ${converted}` : `${term} (${variant}): original spelling (not converted${fish ? ': ambiguous or unavailable' : ': Fish tags not selected'})`)
+      }
+    }
+    pronunciationPreview.textContent = lines.join(' • ')
+  }
+  async function savePronunciationRules(value: string): Promise<void> {
+    try {
+      await updateVoiceSettings(current => ({ ...current, chatVoicePronunciationRules: value }))
+      if (pronunciationRules === value) pronunciationDirty = false
+      setStatus('Pronunciation rules saved.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save pronunciation rules.', 'error') }
   }
 
   const speakerParsingPicker = ctx.components.mountSelect(speakerParsingField.slot, {
@@ -4243,6 +4362,7 @@ export function setup(ctx: SpindleFrontendContext) {
   function onTtsTagStyleChanged(value: string): void {
     ttsTagStyle = value === 'gemini' || value === 'gemini38' || value === 'fish' || value === 'fish3' ? value : 'off'
     ttsTagPicker.update({ value: ttsTagStyle })
+    updatePronunciationPreview()
     updateTtsTagControls()
     scheduleLlmSettingsSave()
   }
@@ -4497,9 +4617,14 @@ export function setup(ctx: SpindleFrontendContext) {
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
     if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
+    if (pronunciationDirty) preferences.pronunciationRules = pronunciationRules
     if (speedSettingsDirty) {
       preferences.globalSpeechSpeed = globalSpeechSpeed
       preferences.speechSpeedOffsets = { ...speechSpeedOffsets }
+    }
+    if (volumeSettingsDirty) {
+      preferences.globalSpeechVolume = globalSpeechVolume
+      preferences.speechVolumes = { ...speechVolumes }
     }
     if (!ownsStartup()) return
     if (savingSoundVolumes) {
@@ -4515,6 +4640,7 @@ export function setup(ctx: SpindleFrontendContext) {
       preferences.tagLlmConnectionId = tagLlmConnectionId
       preferences.tagLlmModel = tagLlmModel
     }
+    const parsedPronunciations = parsePronunciationRules(preferences.pronunciationRules, Math.random, preferences.ttsTagStyle === 'fish' || preferences.ttsTagStyle === 'fish3')
     if (advancedSettingsSaveTimer || savingAdvancedSettings) {
       preferences.playbackBufferSegments = playbackBufferSegments
       preferences.concurrentGenerations = concurrentGenerationLimit
@@ -4713,7 +4839,7 @@ export function setup(ctx: SpindleFrontendContext) {
             soundAssetKinds.set(id, 'ambience')
             soundAssetNames.set(id, favorite.name)
             partialAmbience.add(id)
-            eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume })
+            eventAssets.set(id, { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: buffer, normalizationGain: Math.min(4, soundCategoryGain(channels, 'ambience') * preferences.ambienceSoundVolume) })
             onSoundAssetReady(id)
           }, (channels, startFrame, sampleRate) => {
             if (!soundWorkClosed && partialAmbience.has(id) && !appendPartialAmbience(id, channels, startFrame, sampleRate)) {
@@ -4739,7 +4865,7 @@ export function setup(ctx: SpindleFrontendContext) {
           const provenance = asset.favorite.provenance
           if (provenance && isFreesoundImportLicense(provenance.license)) soundCreditAssets.set(id, { title: provenance.title || asset.favorite.name, creator: provenance.creator, soundId: provenance.soundId, license: isFreesoundCc0(provenance.license) ? 'https://creativecommons.org/publicdomain/zero/1.0/' : provenance.license })
           const categoryVolume = asset.favorite.kind === 'ambience' ? preferences.ambienceSoundVolume : preferences.eventSoundVolume
-          const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume }
+          const complete = { data: new ArrayBuffer(0), mime: 'audio/wav', decodedBuffer: cropped, normalizationGain: Math.min(4, (asset.progressiveGain ?? soundCategoryGain(channels, asset.favorite.kind)) * categoryVolume) }
           eventAssets.set(id, complete)
           partialAmbience.delete(id)
           progressiveBacklog.take(id)
@@ -5013,6 +5139,7 @@ export function setup(ctx: SpindleFrontendContext) {
             : segment.ttsText ?? segment.text,
           voice,
           speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speakerId ?? '@narrator')] ?? 0),
+          volume: combinedSpeechVolume(preferences.globalSpeechVolume, preferences.speechVolumes[speechSpeedKey(playbackChat.id, speakerId ?? '@narrator')] ?? (speakerId ? preferences.characterVolume : preferences.narratorVolume)),
           ...(speakerId ? { originalSpeech: segment.text } : {}),
           ...(segment.ttsTag ? { tagId: segment.ttsTag.id } : {}),
         }
@@ -5312,7 +5439,7 @@ export function setup(ctx: SpindleFrontendContext) {
         for (const segmentIndex of group.segmentIndexes) {
           for (const index of segmentPlanIndexes[segmentIndex] ?? []) {
             const speedId = match.castSpeakerId ?? (match.ghostId ? `ghost:${match.ghostId}` : group.speakerId)
-            plan[index] = { ...plan[index], voice: match.voiceId, speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speedId)] ?? 0) }
+            plan[index] = { ...plan[index], voice: match.voiceId, speed: combinedSpeechSpeed(preferences.speed, preferences.globalSpeechSpeed, preferences.speechSpeedOffsets[speechSpeedKey(playbackChat.id, speedId)] ?? 0), volume: combinedSpeechVolume(preferences.globalSpeechVolume, preferences.speechVolumes[speechSpeedKey(playbackChat.id, speedId)] ?? preferences.characterVolume) }
           }
         }
         appendSpeakerDebugLog(`Uncast voice ${group.id}: gender=${match.gender}, ghost=${match.ghostId ?? 'none'}, cast=${match.castSpeakerId ?? 'none'}, voice=${JSON.stringify(match.voiceId)}.`)
@@ -5409,7 +5536,7 @@ export function setup(ctx: SpindleFrontendContext) {
             )
             return synthesizeVoiceSegment(
               connectionId,
-              text,
+              applyPronunciationRules(text, parsedPronunciations),
               voice,
               plan[index].speed ?? preferences.speed,
               synthesisController.signal,
@@ -5572,7 +5699,7 @@ export function setup(ctx: SpindleFrontendContext) {
               setStatus(`Retrying unusually long speech segment ${index + 1}…`)
             }
             segment = await runSynthesisTask(() => synthesizeVoiceSegment(
-              connectionId, guard.retryText, entry.voice, entry.speed ?? preferences.speed,
+              connectionId, applyPronunciationRules(guard.retryText, parsedPronunciations), entry.voice, entry.speed ?? preferences.speed,
               synthesisController.signal, sharedSynthesisPacer, rateLimitBudget, playbackVoiceGate,
               (delayMs, cumulativeWaitMs) => {
                 rateLimitedForRemainder = true
@@ -5605,8 +5732,8 @@ export function setup(ctx: SpindleFrontendContext) {
           if (synthesisController.signal.aborted) return { ok: false, error: new DOMException('Playback stopped.', 'AbortError') }
           const decodedBuffer = result.segment.decodedBuffer!
           const voiceKey = plan[index].voice.trim().toLowerCase() || '__connection-default__'
-          const normalizationGain = normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
-            * (plan[index].originalSpeech === undefined ? preferences.narratorVolume : preferences.characterVolume)
+          const normalizationGain = Math.min(4, normalizedVoiceGain(decodedBuffer, voiceKey, voiceLoudnessProfiles)
+            * (plan[index].volume ?? 1))
           return {
             ok: true,
             segment: { ...result.segment, decodedBuffer, normalizationGain },
@@ -6244,6 +6371,8 @@ export function setup(ctx: SpindleFrontendContext) {
       previewAudio.load()
       previewAudio = null
     }
+    if (voicePreviewContext) void voicePreviewContext.close().catch(() => undefined)
+    voicePreviewContext = null
     if (previewUrl) URL.revokeObjectURL(previewUrl)
     previewUrl = null
   }
@@ -6276,6 +6405,14 @@ export function setup(ctx: SpindleFrontendContext) {
       if (controller.signal.aborted || previewController !== controller) return
       previewUrl = URL.createObjectURL(new Blob([segment.data], { type: segment.mime }))
       const audio = new Audio(previewUrl)
+      const contextClass = window.AudioContext ?? (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!contextClass) throw new Error('Web Audio is unavailable in this browser.')
+      const context = new contextClass()
+      voicePreviewContext = context
+      const source = context.createMediaElementSource(audio)
+      const gain = context.createGain()
+      gain.gain.value = combinedSpeechVolume(globalSpeechVolume, speakerId && activeChat ? individualSpeechVolume(activeChat.id, speakerId) : 1)
+      source.connect(gain); gain.connect(context.destination)
       previewAudio = audio
       audio.onended = () => {
         if (previewAudio === audio) {
@@ -6283,6 +6420,8 @@ export function setup(ctx: SpindleFrontendContext) {
           setStatus('Voice preview finished.', 'saved')
         }
       }
+      await context.resume()
+      if (controller.signal.aborted || previewController !== controller) return
       await audio.play()
       if (previewController === controller) setStatus(`Playing preview for ${voiceLabel}.`)
     } catch (error) {
@@ -7152,7 +7291,7 @@ export function setup(ctx: SpindleFrontendContext) {
       picker.dataset.speakerSpeedId = character.id
       picker.setAttribute('aria-label', `Favorite voice for ${character.name}`)
       heading.append(title, meta)
-      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name))
+      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name), makeIndividualVolumeControl(character.id, character.name))
       characterList.appendChild(card)
       const input = ctx.components.mountTextInput(slot, {
         value: character.voice,
@@ -7247,7 +7386,7 @@ export function setup(ctx: SpindleFrontendContext) {
       picker.className = 'chat-voice-favorite-select'
       picker.dataset.speakerSpeedId = `ghost:${ghost.id}`
       picker.setAttribute('aria-label', `Favorite voice for ${name.textContent}`)
-      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || 'Temporary character'))
+      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || 'Temporary character'), makeIndividualVolumeControl(`ghost:${ghost.id}`, name.textContent || 'Temporary character'))
       characterList.appendChild(card)
       const input = ctx.components.mountTextInput(slot, {
         value: ghost.voiceId,
@@ -7316,6 +7455,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     activeChat = next
     refreshRoleSpeedControls()
+    refreshRoleVolumeControls()
     context.textContent = next ? `Active chat: ${next.name}` : 'Open a chat to configure its voices.'
     const selectedConnectionId = lumiverseConnectionId
     connectionPicker.update({
@@ -7386,8 +7526,13 @@ export function setup(ctx: SpindleFrontendContext) {
         characterVolume = preferences.characterVolume
         updateSoundVolumeControl(eventSoundVolumeControl, 'Event volume', eventSoundVolume)
         updateSoundVolumeControl(ambienceSoundVolumeControl, 'Ambience volume', ambienceSoundVolume)
-        updateSoundVolumeControl(narratorVolumeControl, 'Narrator volume', narratorVolume)
-        updateSoundVolumeControl(characterVolumeControl, 'Character voices volume', characterVolume)
+      }
+      if (!volumeSettingsDirty) {
+        globalSpeechVolume = preferences.globalSpeechVolume
+        speechVolumes = preferences.speechVolumes
+        updateSoundVolumeControl(globalSpeechVolumeControl, 'Global speech volume', globalSpeechVolume)
+        refreshRoleVolumeControls()
+        if (activeChat && !editingCharacterVoiceId) renderCharacters(activeChat.characters)
       }
       llmConnections = loadedLlmConnections
       if (!favoritesSaving && !editingFavoriteVoiceId) {
@@ -7432,6 +7577,10 @@ export function setup(ctx: SpindleFrontendContext) {
         explicitSpeakerTags = preferences.explicitSpeakerTags
         explicitSpeakerTagsInput.update({ value: explicitSpeakerTags })
       }
+      if (!pronunciationDirty) {
+        pronunciationRules = preferences.pronunciationRules
+        pronunciationInput.update({ value: pronunciationRules })
+      }
       if (!savingLlmSettings && !llmSettingsSaveTimer) {
         speakerParsingMode = preferences.speakerParsingMode
         ttsTagStyle = preferences.ttsTagStyle
@@ -7442,6 +7591,7 @@ export function setup(ctx: SpindleFrontendContext) {
         ttsTagPicker.update({ value: ttsTagStyle })
         updateTtsTagControls()
       }
+      updatePronunciationPreview()
       if (
         !savingLlmSettings
         && !llmSettingsSaveTimer
@@ -8285,6 +8435,7 @@ export function setup(ctx: SpindleFrontendContext) {
       void saveSkippedTrackerTagsPreference(skippedTrackerTags)
     }
     if (explicitSpeakerTagsSaveTimer) { clearTimeout(explicitSpeakerTagsSaveTimer); void saveExplicitSpeakerTags(explicitSpeakerTags) }
+    if (pronunciationSaveTimer) { clearTimeout(pronunciationSaveTimer); void savePronunciationRules(pronunciationRules) }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer)
       void saveLlmParsingPreferences(speakerParsingMode)
@@ -8309,6 +8460,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     skippedTrackerTagsInput.destroy()
     explicitSpeakerTagsInput.destroy()
+    pronunciationInput.destroy()
     speakerParsingPicker.destroy()
     ttsTagPicker.destroy()
     ttsTagPlacementPicker.destroy()

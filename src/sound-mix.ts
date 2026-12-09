@@ -65,7 +65,7 @@ export const DEFAULT_EVENT_VOLUME = 0.8
 export const DEFAULT_AMBIENCE_VOLUME = 0.25
 
 export function readSoundVolume(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : fallback
 }
 
 /** Accumulates the same category-level statistics across independently decoded chunks. */

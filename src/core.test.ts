@@ -21,6 +21,8 @@ import { runTagPlacementQueue, vocalCueDiagnostics } from './tag-placement-queue
 import { isTtsRateLimited } from './tts-rate-limit'
 import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
+import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
+import { applyPronunciationRules, convertRespellingToPhonemes, parsePronunciationRules } from './pronunciation'
 import { applyExplicitSpeakerTags, explicitSpeakerTagRules, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { evaluateSpeakerReviews } from './speaker-review-evaluation'
 
@@ -85,6 +87,52 @@ test('favorite gender editor offers only male and female while preserving unknow
     assert.equal(options.some(option => option.value === 'unspecified'), false)
     assert.equal(options.some(option => option.value === '' && option.disabled), gender === 'unknown')
   }
+})
+
+test('pronunciation rules respect casing, word boundaries and vocal markup', () => {
+  const rules = parsePronunciationRules('Naruto : na - ROO - to\n(Ann) : AN\nengineer : phoneme: EH1 N JH AH0 N IH1 R')
+  assert.equal(applyPronunciationRules('[soft] NARUTO, Ann and ann; anniversary. <whisper>Naruto</whisper> engineer!', rules), '[soft] na-ROO-to, AN and ann; anniversary. <whisper>na-ROO-to</whisper> <|phoneme_start|>EH1 N JH AH0 N IH1 R<|phoneme_end|>!')
+  assert.equal(applyPronunciationRules('eBay Ebay ebay', parsePronunciationRules('(eBay) : ee-bay')), 'ee-bay Ebay ebay')
+  assert.equal(parsePronunciationRules('x : phoneme: <unsafe>')[0], undefined)
+})
+
+test('dictionary respellings convert only unambiguous syllables with clear stress', () => {
+  assert.equal(convertRespellingToPhonemes('cat-DOG'), 'K AE0 T D AO1 G')
+  assert.equal(convertRespellingToPhonemes('na-ROO-to'), null)
+  assert.equal(convertRespellingToPhonemes('read-DOG'), null)
+  assert.equal(convertRespellingToPhonemes('cat-dog'), null)
+  assert.equal(convertRespellingToPhonemes('cat-Dog'), null)
+  assert.equal(convertRespellingToPhonemes('constructor-DOG'), null)
+  assert.equal(applyPronunciationRules('Name', parsePronunciationRules('Name: cat-DOG', () => 0, true)), '<|phoneme_start|>K AE0 T D AO1 G<|phoneme_end|>')
+  assert.equal(applyPronunciationRules('Name', parsePronunciationRules('Name: na-ROO-to', () => 0, true)), 'na-ROO-to')
+  assert.equal(applyPronunciationRules('Name', parsePronunciationRules('Name: cat-DOG', () => 0, false)), 'cat-DOG')
+})
+
+test('pronunciation alternatives are chosen once and reused across segments and retries', () => {
+  const rules = parsePronunciationRules('Naruto : na - ROO - to / NA - roo - to', () => 0.9)
+  assert.equal(applyPronunciationRules('Naruto meets NARUTO.', rules), 'NA-roo-to meets NA-roo-to.')
+  assert.equal(applyPronunciationRules('Naruto returns.', rules), 'NA-roo-to returns.')
+  const first = parsePronunciationRules('Naruto : na-ROO-to / NA-roo-to', () => 0)
+  assert.equal(applyPronunciationRules('Naruto', first), 'na-ROO-to')
+  const phonetic = parsePronunciationRules('test : phoneme: T EH1 S T / phoneme: T IH1 S T', () => 0.9)
+  assert.equal(applyPronunciationRules('test', phonetic), '<|phoneme_start|>T IH1 S T<|phoneme_end|>')
+})
+
+test('pronunciation rules accept commas and line breaks together', () => {
+  const rules = parsePronunciationRules('Naruto : na-ROO-to / NA-roo-to, (eBay) : ee-bay\nAnn : AN', () => 0)
+  assert.equal(applyPronunciationRules('Naruto, eBay and Ann.', rules), 'na-ROO-to, ee-bay and AN.')
+  assert.equal(applyPronunciationRules('ebay', rules), 'ebay')
+})
+
+test('speech volumes combine, validate and survive plan splitting', () => {
+  assert.equal(combinedSpeechVolume(0.5, 0.4), 0.2)
+  assert.equal(readSpeechVolume(NaN), 1)
+  assert.equal(readSpeechVolume(3), 2)
+  assert.equal(combinedSpeechVolume(2, 2), 4)
+  assert.deepEqual(readSpeechVolumes({ a: 0.4, b: 'bad', c: 1.5 }), { a: 0.4, c: 1.5 })
+  const plan = splitLargeVoicePlanSegments(mergeVoicePlan([{ voice: 'v', text: 'word '.repeat(120), volume: 0.4 }]), 100)
+  assert.ok(plan.length > 1)
+  assert.ok(plan.every(item => item.volume === 0.4))
 })
 
 test('speech speed adjustments combine and remain bounded', () => {
@@ -1027,7 +1075,8 @@ test('sound normalization uses category targets and limits boost and peaks', () 
 test('sound volume settings default safely and clamp to the valid range', () => {
   assert.equal(readSoundVolume(undefined, DEFAULT_AMBIENCE_VOLUME), 0.25)
   assert.equal(readSoundVolume(null, DEFAULT_EVENT_VOLUME), 0.8)
-  assert.equal(readSoundVolume(2, DEFAULT_EVENT_VOLUME), 1)
+  assert.equal(readSoundVolume(1.5, DEFAULT_EVENT_VOLUME), 1.5)
+  assert.equal(readSoundVolume(3, DEFAULT_EVENT_VOLUME), 2)
   assert.equal(readSoundVolume(-1, DEFAULT_AMBIENCE_VOLUME), 0)
   assert.equal(readSoundVolume(NaN, DEFAULT_AMBIENCE_VOLUME), 0.25)
 })
