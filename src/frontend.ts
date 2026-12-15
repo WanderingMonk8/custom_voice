@@ -5986,7 +5986,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (!eventCues.length) { stopContinuousAmbience(true); return [] }
         const chosen: SynthesizedVoiceSegment[] = []
         const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames)
-        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length)
+        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length, eventSourceText)
         const instructions = ambienceInstructionsAtBoundary(mapped, boundary)
         const wanted = new Map(instructions.map(instruction => [instruction.assetId, instruction]))
         for (const [id, current] of activeAmbience) {
@@ -6107,7 +6107,7 @@ export function setup(ctx: SpindleFrontendContext) {
       timelineEnd = audioContext.currentTime
       if (preferences.eventSounds || preferences.ambienceSounds) {
         const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames)
-        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length)
+        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length, eventSourceText)
         const aligned = mapped.length
         appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${effectiveCues.length}, inferred explicit stops=${effectiveCues.length - eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`)
         effectiveCues.forEach((cue, index) => {

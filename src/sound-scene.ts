@@ -291,6 +291,35 @@ function isNarratedSceneAnchor(message: string, offset: number): boolean {
   return quote === null
 }
 
+/**
+ * Narrated actions that end a continuous sound. "turn/shut/click … off" needs
+ * the trailing particle; the rest are verbs of their own.
+ */
+const AMBIENCE_STOP_ACTION = /(?:\b(?:turn(?:s|ed)?|switch(?:es|ed)?|shut(?:s)?|click(?:s|ed)?|cut(?:s)?)\b[^.!?]{0,80}\boff\b|\b(?:stop(?:s|ped)?|ceas(?:es|ed)|halt(?:s|ed)?|falls? silent|fell silent|go(?:es)? quiet|went quiet|dies? (?:down|out|away)|died (?:down|out|away)|fad(?:es|ed) (?:out|away)|wind(?:s|ed)? down|let(?:s)? up|trails? off|trailed off)\b)/iu
+
+/** The word in that action that marks the stop, used to locate its clause. */
+const AMBIENCE_STOP_WORD = /\b(?:off|stop(?:s|ped)?|ceas(?:es|ed)|halt(?:s|ed)?|silent|quiet|die(?:s|d)?|fad(?:es|ed)?|wind(?:s|ed)?|trail(?:s|ed)?)\b/giu
+
+/**
+ * The comma-delimited span around a narrated off-action ("…shuts the water off
+ * too hard,"). Anchoring this clause instead of the whole sentence lets the stop
+ * line up with the single rendered clip that speaks it.
+ */
+function offActionClause(sentence: string): { anchor: string; start: number } | null {
+  const matches = [...sentence.matchAll(AMBIENCE_STOP_WORD)]
+  const action = matches[matches.length - 1]
+  if (!action || action.index === undefined) return null
+  const actionEnd = action.index + action[0].length
+  const separators = [...sentence.matchAll(/[,;—–]/gu)].map(match => match.index ?? 0)
+  const preceding = separators.filter(index => index < action.index!).pop()
+  const following = separators.find(index => index >= actionEnd)
+  const start = preceding === undefined ? 0 : preceding + 1
+  const stop = following === undefined ? sentence.length : following + 1
+  const anchor = sentence.slice(start, stop).trim()
+  if (anchor.length < 3 || anchor.length >= sentence.length) return null
+  return { anchor, start: sentence.indexOf(anchor, start) }
+}
+
 /** Infer a targeted stop only for an explicit narrated action and one matching active asset. */
 export function addExplicitAmbienceStops(
   message: string,
@@ -310,12 +339,17 @@ export function addExplicitAmbienceStops(
     if (!anchor || anchor.length > 200 || message.indexOf(anchor) !== message.lastIndexOf(anchor)
       || !isNarratedSceneAnchor(message, offset) || /[?"“”]/u.test(anchor)
       || /\b(?:not|never|didn['’]t|doesn['’]t|don['’]t|would|could|might|if|unless|before|remember(?:ed|s)?|imagin(?:ed|es))\b/iu.test(anchor)) continue
-    const offAction = /\b(?:turn(?:s|ed)?|switch(?:es|ed)?|shut(?:s)?)\b[^.!?]{0,80}\boff\b/iu.test(anchor)
-      || /\b(?:stop(?:s|ped)?|ceas(?:es|ed)|falls? silent|fell silent|go(?:es)? quiet|went quiet|dies? down|died down)\b/iu.test(anchor)
-    if (!offAction) continue
+    if (!AMBIENCE_STOP_ACTION.test(anchor)) continue
     const anchorWords = words(anchor)
     const sourceTerms = new Set([...anchorWords].filter(word => word.length >= 4 && !new Set(['then', 'turns', 'turned', 'switches', 'switched', 'stops', 'stopped', 'silent', 'quiet', 'down', 'without', 'herself', 'himself', 'their', 'shuts']).has(word)))
     for (const group of aliases) if (group.some(term => anchorWords.has(term))) for (const term of group) sourceTerms.add(term)
+    // Anchor the clause that carries the off-action, not the whole sentence:
+    // speech is rendered clip by clip, and a stop can only line up with a clip
+    // that contains its anchor. Fall back to the sentence when the clause is
+    // not unique in the message.
+    const clause = offActionClause(anchor)
+    const stopAnchor = clause && message.indexOf(clause.anchor) === message.lastIndexOf(clause.anchor) ? clause.anchor : anchor
+    const stopOffset = clause && stopAnchor === clause.anchor ? offset + clause.start : offset
     const active = new Map<string, SoundSceneCue>()
     for (const cue of [...cues, ...additions].sort((a, b) => a.offset - b.offset)) {
       if (cue.offset >= offset || cue.kind !== 'ambience') continue
@@ -329,7 +363,7 @@ export function addExplicitAmbienceStops(
     })
     if (matching.length !== 1 || cues.some(cue => cue.kind === 'ambience' && cue.action === 'stop'
       && cue.assetId === matching[0] && cue.offset >= offset && cue.offset < offset + anchor.length)) continue
-    additions.push({ kind: 'ambience', action: 'stop', assetId: matching[0], anchor, offset, position: 'after' })
+    additions.push({ kind: 'ambience', action: 'stop', assetId: matching[0], anchor: stopAnchor, offset: stopOffset, position: 'after' })
   }
   return [...cues, ...additions].sort((a, b) => a.offset - b.offset)
 }
@@ -422,7 +456,7 @@ export function alignSoundSourceSegments(message: string, clipTexts: readonly st
 }
 
 /** Map validated source anchors to clip boundaries; never split or overlap a voice clip. */
-export function mapSoundCueBoundaries(cues: readonly SoundSceneCue[], segments: readonly (SoundSceneSegment | null)[], messageLength: number): Array<{ cue: SoundSceneCue; boundary: number; adjustment?: 'ambience-start-before-source-clip' }> {
+export function mapSoundCueBoundaries(cues: readonly SoundSceneCue[], segments: readonly (SoundSceneSegment | null)[], messageLength: number, message?: string): Array<{ cue: SoundSceneCue; boundary: number; adjustment?: 'ambience-start-before-source-clip' }> {
   let lastEnd = 0
   for (const segment of segments) {
     if (!segment) continue
@@ -433,7 +467,26 @@ export function mapSoundCueBoundaries(cues: readonly SoundSceneCue[], segments: 
   const mapped: Array<{ cue: SoundSceneCue; boundary: number; adjustment?: 'ambience-start-before-source-clip' }> = []
   for (const cue of cues) {
     const end = cue.offset + cue.anchor.length
-    const index = segments.findIndex(segment => segment !== null && cue.offset >= segment.start && end <= segment.end)
+    let index = segments.findIndex(segment => segment !== null && cue.offset >= segment.start && end <= segment.end)
+    if (index < 0) {
+      // Speech is rendered in clip-sized pieces, so a long anchor (usually a
+      // whole sentence) can cross a clip split even though the words are
+      // grounded. Align to the clip that speaks the anchor's first words
+      // instead of dropping the cue: a stop inferred from "she shuts the water
+      // off, flinches…" still belongs where that action is spoken. This needs
+      // the source text, so a mismatched anchor is still rejected.
+      const grounded = message !== undefined
+        && cue.offset < message.length
+        && message.slice(cue.offset, end) === cue.anchor
+      if (grounded) {
+        index = segments.findIndex(segment => segment !== null && cue.offset >= segment.start && cue.offset < segment.end)
+        if (index < 0) {
+          // The anchor starts in narration that is not rendered as a clip (for
+          // example with narration audio skipped); use the next played clip.
+          index = segments.findIndex(segment => segment !== null && segment.start >= cue.offset)
+        }
+      }
+    }
     if (index < 0) continue
     // Ambience is a background layer: begin with the narration that
     // establishes it, even when the planner asks for "after". Events and

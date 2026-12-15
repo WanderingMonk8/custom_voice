@@ -905,6 +905,58 @@ test('explicit narrated stops target only the matching active ambience, includin
   assert.equal(rainCues[1]?.action, 'stop')
 })
 
+test('aligns an inferred stop that belongs to one clause of a split sentence', () => {
+  // Reported case: the stop was inferred from "She shuts the water off too
+  // hard, flinches at the noise, ...", but that sentence is rendered as two
+  // clips, so the whole-sentence anchor fit neither and the stop never fired.
+  const message = 'Water runs in the sink. She shuts the water off too hard, flinches at the noise, and turns back with a smile already rebuilt.'
+  const sink = { kind: 'ambience' as const, action: 'play' as const, assetId: 'sink', anchor: 'Water runs in the sink', offset: 0, position: 'before' as const }
+  const names = new Map([['sink', 'Bathroom Sink Water Running']])
+  const cues = addExplicitAmbienceStops(message, [sink], names)
+  assert.equal(cues.length, 2)
+  assert.deepEqual(cues[1], {
+    kind: 'ambience', action: 'stop', assetId: 'sink',
+    anchor: 'She shuts the water off too hard,',
+    offset: message.indexOf('She shuts the water off too hard,'),
+    position: 'after',
+  })
+  const clips = ['Water runs in the sink.', 'She shuts the water off too hard,', 'flinches at the noise, and turns back with a smile already rebuilt.']
+  const spans = alignSoundSourceSegments(message, clips)
+  assert.deepEqual(mapSoundCueBoundaries(cues, spans, message.length, message).map(item => [item.cue.action, item.boundary]), [['play', 0], ['stop', 2]])
+  // A whole-sentence stop still aligns when no clause split is involved.
+  const plain = 'Water runs. Then she turns the tap off.'
+  assert.equal(addExplicitAmbienceStops(plain, [{ ...sink, assetId: 'tap', anchor: 'Water runs', offset: 0 }], new Map([['tap', 'Kitchen Faucet']]))[1]?.anchor, 'Then she turns the tap off.')
+  // The clause around the last off-action wins when a sentence carries two.
+  const twoActions = 'Water runs. She turns the lamp off, and the water stops.'
+  const twoCues = addExplicitAmbienceStops(twoActions, [{ kind: 'ambience', action: 'play', assetId: 'w', anchor: 'Water runs', offset: 0, position: 'before' }], new Map([['w', 'Running water']]))
+  assert.equal(twoCues[1]?.anchor, 'and the water stops.')
+  // The same rule covers other narrated endings of a continuous sound.
+  const endings: Array<[string, string]> = [
+    ['Water runs. The water fades out.', 'The water fades out.'],
+    ['Water runs. The water dies away.', 'The water dies away.'],
+    ['Water runs. The water trails off.', 'The water trails off.'],
+    ['Rain falls. The rain lets up.', 'The rain lets up.'],
+    ['The engine idles. The engine cuts off.', 'The engine cuts off.'],
+  ]
+  for (const [text, expected] of endings) {
+    const cuesFor = addExplicitAmbienceStops(text, [{ kind: 'ambience', action: 'play', assetId: 'w', anchor: text.slice(0, text.indexOf('.')), offset: 0, position: 'before' }], new Map([['w', 'Running water engine rain']]))
+    assert.equal(cuesFor[1]?.anchor, expected, text)
+  }
+})
+
+test('aligns a cue whose anchor crosses a clip split instead of dropping it', () => {
+  const message = 'She shuts the water off too hard, the room is quiet for a while, flinches at the noise.'
+  const clips = ['She shuts the water off too hard,', 'flinches at the noise.']
+  const spans = alignSoundSourceSegments(message, clips)
+  const crossing = { kind: 'ambience' as const, action: 'stop' as const, assetId: 'water', anchor: 'She shuts the water off too hard, the room is quiet', offset: 0, position: 'after' as const }
+  assert.deepEqual(mapSoundCueBoundaries([crossing], spans, message.length, message).map(item => item.boundary), [1])
+  // An anchor inside narration that is not rendered as a clip uses the next clip.
+  const skipped = { ...crossing, anchor: 'the room is quiet for a while', offset: message.indexOf('the room is quiet'), position: 'before' as const }
+  assert.deepEqual(mapSoundCueBoundaries([skipped], spans, message.length, message).map(item => item.boundary), [1])
+  // Without the source text a crossing anchor is still rejected, not guessed.
+  assert.deepEqual(mapSoundCueBoundaries([crossing], spans, message.length), [])
+})
+
 test('scene sound parser rejects unscoped stops and unsupported scene-change anchors', () => {
   const sound = { version: 1 as const, id: 'piano', name: 'piano', description: '', tags: [], kind: 'ambience' as const, mime: 'audio/wav', bytes: 1, createdAt: new Date().toISOString() }
   const message = 'Piano played. She looked outside. The piano stopped. The next morning she arrived at the station.'
