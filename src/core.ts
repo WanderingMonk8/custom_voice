@@ -785,15 +785,144 @@ export function hasNewAnonymousVoiceCue(text: string): boolean {
   return NEW_UNCAST_VOICE_CUE_PATTERN.test(narrativeOnly(text))
 }
 
+/**
+ * Person nouns that can name a speaker by description instead of by name
+ * ("the lacrosse guy", "the girl in the robotics hoodie", "his mother").
+ */
+let describedPersonNouns: Set<string> | null = null
+const describedPersonNounSet = (): Set<string> => {
+  describedPersonNouns ??= new Set(
+    [...LABEL_GENDER_TOKENS.keys()].filter(word => ![
+      'she', 'her', 'hers', 'herself', 'he', 'him', 'his', 'himself', 'male', 'female',
+    ].includes(word)),
+  )
+  return describedPersonNouns
+}
+let describedPersonNounPattern: string | null = null
+const describedPersonNounAlternation = (): string => {
+  describedPersonNounPattern ??= [...describedPersonNounSet()].sort((left, right) => right.length - left.length).join('|')
+  return describedPersonNounPattern
+}
+const isDescribedPersonNoun = (word: string): boolean => describedPersonNounSet().has(word)
+
+/** Gendered person nouns mentioned in narration; one gender class means one person. */
+function narratedPersonGender(narrative: string): 'male' | 'female' | null {
+  const genders = new Set<'male' | 'female'>()
+  for (const word of narrative.toLowerCase().match(/[\p{L}'’-]+/gu) ?? []) {
+    const gender = LABEL_GENDER_TOKENS.get(word.replace(POSSESSIVE_SUFFIX, ''))
+    if (gender === 'male' || gender === 'female') genders.add(gender)
+  }
+  return genders.size === 1 ? [...genders][0]! : null
+}
+
+/** The single person narration describes before a quote, when it is unambiguous. */
+function narrationPersonHead(text: string): { head: string; gender: 'male' | 'female' | null } | null {
+  const narrative = cleanPlaybackText(narrativeOnly(text))
+  const heads = new Set<string>()
+  for (const word of narrative.toLowerCase().match(/[\p{L}'’-]+/gu) ?? []) {
+    const bare = word.replace(POSSESSIVE_SUFFIX, '')
+    if (isDescribedPersonNoun(bare)) heads.add(bare)
+  }
+  if (heads.size !== 1) return null
+  const [head] = [...heads]
+  const gender = LABEL_GENDER_TOKENS.get(head!)
+  return { head: head!, gender: gender === 'male' || gender === 'female' ? gender : null }
+}
+
+/**
+ * A speech tag that introduces a speaker by description rather than by name:
+ * "the lacrosse guy said", "his mother answers", "Ken's defender said". Pronouns
+ * ("she said") refer to the current speaker and never match.
+ */
+export function describedSpeakerCue(text: string): { head: string; gender: 'male' | 'female' | null } | null {
+  const narrative = cleanPlaybackText(narrativeOnly(text))
+  if (!narrative || !NARRATIVE_SPEECH_VERB_PATTERN.test(narrative)) return null
+  const patterns = [
+    // "the girl in the robotics hoodie says", "the older woman said"
+    new RegExp(`\\bthe\\s+(?:[\\p{L}-]+\\s+){0,3}?(${describedPersonNounAlternation()})\\b[^.!?\\n]{0,40}?\\b${SPEECH_VERBS}\\b`, 'iu'),
+    // "his mother answers", "her brother said"
+    new RegExp(`\\b(?:his|her|their)\\s+(?:[\\p{L}-]+\\s+){0,2}?(${describedPersonNounAlternation()})\\b[^.!?\\n]{0,40}?\\b${SPEECH_VERBS}\\b`, 'iu'),
+    // "Ken's defender said" — a possessive name plus any role noun.
+    new RegExp(`\\b\\p{Lu}[\\p{Ll}\\p{M}'’-]*['’]s\\s+(?:[\\p{L}-]+\\s+){0,2}?([\\p{Ll}][\\p{L}-]{2,})\\s+\\b${SPEECH_VERBS}\\b`, 'iu'),
+  ]
+  for (const pattern of patterns) {
+    const match = narrative.match(pattern)
+    if (!match) continue
+    const head = match[1].toLowerCase()
+    return { head, gender: narratedPersonGender(narrative) ?? (LABEL_GENDER_TOKENS.get(head) ?? null) }
+  }
+  return null
+}
+
+/** The proper name that a narration tag attributes speech to, if any. */
+function narrativeNameCue(text: string): string | null {
+  const narrative = cleanPlaybackText(narrativeOnly(text))
+  if (!narrative || !NARRATIVE_SPEECH_VERB_PATTERN.test(narrative)) return null
+  const patterns = [
+    new RegExp(`^\\s*(?:[,;:.—-]+\\s*)?(\\p{Lu}[\\p{Ll}\\p{M}'’-]{1,39})\\s+${SPEECH_VERBS}\\b`, 'u'),
+    new RegExp(`(?:^|[.!?]\\s+|[,;—-]\\s+)(\\p{Lu}[\\p{Ll}\\p{M}'’-]{1,39})\\s+${SPEECH_VERBS}\\b`, 'u'),
+  ]
+  for (const pattern of patterns) {
+    const match = narrative.match(pattern)
+    const name = match ? normalizeSpeakerName(match[1]) : ''
+    if (name && !NON_NAME_PARAGRAPH_LEADS.has(name.toLowerCase())) return name.toLowerCase()
+  }
+  return null
+}
+
+/** Any narration that hands the next quotation to a new, identified person. */
+function speakerTagCue(text: string): { head: string; gender: 'male' | 'female' | null } | null {
+  const name = narrativeNameCue(text)
+  if (name) return { head: `name:${name}`, gender: narrationPersonHead(text)?.gender ?? null }
+  return describedSpeakerCue(text)
+}
+
 export function collectUncastVoiceGroups(segments: PlaybackSegment[]): UncastVoiceGroup[] {
   const groups: UncastVoiceGroup[] = []
   const named = new Map<string, UncastVoiceGroup>()
   let anonymous: UncastVoiceGroup | null = null
+  const isNarrationSegment = (segment: PlaybackSegment | undefined): boolean =>
+    !!segment && (segment.debugPath?.some(step => step.startsWith('segment-type:narration')) ?? false)
+  const isUncastQuote = (index: number): boolean => {
+    const segment = segments[index]
+    return !!segment && segment.speakerId === UNCAST_SPEAKER_ID && !isNarrationSegment(segment)
+  }
+  // A quoted tag can hand a whole exchange to a new, described person:
+  //     "Luigi's drifting," Ken's defender said — the lacrosse guy, …
+  //     "Give the man his lap."
+  // The tag follows the first quotation but names the speaker of both, so the
+  // run splits at that first quotation. Without this the next speaker inherits
+  // the previous one's voice (a man read in the robotic girl's voice).
+  const describedAnchors = new Map<number, { head: string; gender: 'male' | 'female' | null }>()
+  {
+    let runHead: string | null = null
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index]
+      if (isNarrationSegment(segment)) continue
+      if (segment.speakerId !== UNCAST_SPEAKER_ID) {
+        // A cast speaker interrupts the run; the next unnamed person is new.
+        if (segment.speakerId !== null) runHead = null
+        continue
+      }
+      const tag = segments[index - 1]
+      const cue = tag && tag.speakerId === null ? speakerTagCue(tag.text) : null
+      if (!runHead) {
+        const lead = tag && tag.speakerId === null ? narrationPersonHead(tag.text) : null
+        runHead = lead?.head ?? cue?.head ?? null
+      }
+      if (!cue || cue.head === runHead) continue
+      // "A," Tag said, "B" is one speaker, so a mid-run tag also owns the
+      // quotation it directly follows.
+      const boundary = index >= 2 && isUncastQuote(index - 2) ? index - 2 : index
+      describedAnchors.set(boundary, cue)
+      runHead = cue.head
+    }
+  }
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index]
     const id = segment.speakerId
     // Never treat narration as dialogue, even if a malformed upstream segment carries a speaker ID.
-    if (segment.debugPath?.some(step => step.startsWith('segment-type:narration'))) continue
+    if (isNarrationSegment(segment)) continue
     if (id === null) continue
     if (id !== UNCAST_SPEAKER_ID && !id.startsWith('unconfigured:') && !id.startsWith('ghost:')) { anonymous = null; continue }
     if (id !== UNCAST_SPEAKER_ID) anonymous = null
@@ -803,6 +932,10 @@ export function collectUncastVoiceGroups(segments: PlaybackSegment[]): UncastVoi
     // An explicit announcement of a different voice is not just evidence for
     // attribution; it cannot belong to the same uninterrupted anonymous run.
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && hasNewAnonymousVoiceCue(segments[index - 1].text)) anonymous = null
+    // Narration that tags the next quotation with a name or a described person
+    // (including the tag that trails the quotation it introduces) starts a new
+    // run. Dashed appositives alone still do not split.
+    if (id === UNCAST_SPEAKER_ID && describedAnchors.has(index)) anonymous = null
     // Named actions and adjacent replies can signal a change of speaker.
     // Split for review; the action alone does not identify the quotation.
     // Dashed appositives (the man — Ellis —) are context candidates for
@@ -875,7 +1008,17 @@ export function collectUncastVoiceGroups(segments: PlaybackSegment[]): UncastVoi
     .filter(group => group.speakerId === UNCAST_SPEAKER_ID)
     .sort((a, b) => Math.min(...a.segmentIndexes) - Math.min(...b.segmentIndexes))
   for (const group of unnamedInOrder) {
-    const anchor = backwardNarrationAnchorGender(segments, Math.min(...group.segmentIndexes))
+    const first = Math.min(...group.segmentIndexes)
+    // A tag that trails the quotation introduces this very speaker ("…," Ken's
+    // defender said — the lacrosse guy"), so its described person outranks the
+    // narration before the quote, which may describe someone else entirely.
+    const trailing = describedAnchors.get(first)
+    if (trailing?.gender) {
+      group.pronounGender = trailing.gender
+      group.anchorStrong = true
+      continue
+    }
+    const anchor = backwardNarrationAnchorGender(segments, first)
     group.pronounGender = anchor?.gender
     group.anchorStrong = anchor?.strong
   }

@@ -582,14 +582,123 @@ var NEW_UNCAST_VOICE_CUE_PATTERN = /(?:\b(?:a|an|another)\s+(?:new|different|oth
 function hasNewAnonymousVoiceCue(text) {
   return NEW_UNCAST_VOICE_CUE_PATTERN.test(narrativeOnly(text));
 }
+var describedPersonNouns = null;
+var describedPersonNounSet = () => {
+  describedPersonNouns ??= new Set(
+    [...LABEL_GENDER_TOKENS.keys()].filter((word) => ![
+      "she",
+      "her",
+      "hers",
+      "herself",
+      "he",
+      "him",
+      "his",
+      "himself",
+      "male",
+      "female"
+    ].includes(word))
+  );
+  return describedPersonNouns;
+};
+var describedPersonNounPattern = null;
+var describedPersonNounAlternation = () => {
+  describedPersonNounPattern ??= [...describedPersonNounSet()].sort((left, right) => right.length - left.length).join("|");
+  return describedPersonNounPattern;
+};
+var isDescribedPersonNoun = (word) => describedPersonNounSet().has(word);
+function narratedPersonGender(narrative) {
+  const genders = /* @__PURE__ */ new Set();
+  for (const word of narrative.toLowerCase().match(/[\p{L}'’-]+/gu) ?? []) {
+    const gender = LABEL_GENDER_TOKENS.get(word.replace(POSSESSIVE_SUFFIX, ""));
+    if (gender === "male" || gender === "female") genders.add(gender);
+  }
+  return genders.size === 1 ? [...genders][0] : null;
+}
+function narrationPersonHead(text) {
+  const narrative = cleanPlaybackText(narrativeOnly(text));
+  const heads = /* @__PURE__ */ new Set();
+  for (const word of narrative.toLowerCase().match(/[\p{L}'’-]+/gu) ?? []) {
+    const bare = word.replace(POSSESSIVE_SUFFIX, "");
+    if (isDescribedPersonNoun(bare)) heads.add(bare);
+  }
+  if (heads.size !== 1) return null;
+  const [head] = [...heads];
+  const gender = LABEL_GENDER_TOKENS.get(head);
+  return { head, gender: gender === "male" || gender === "female" ? gender : null };
+}
+function describedSpeakerCue(text) {
+  const narrative = cleanPlaybackText(narrativeOnly(text));
+  if (!narrative || !NARRATIVE_SPEECH_VERB_PATTERN.test(narrative)) return null;
+  const patterns = [
+    // "the girl in the robotics hoodie says", "the older woman said"
+    new RegExp(`\\bthe\\s+(?:[\\p{L}-]+\\s+){0,3}?(${describedPersonNounAlternation()})\\b[^.!?\\n]{0,40}?\\b${SPEECH_VERBS}\\b`, "iu"),
+    // "his mother answers", "her brother said"
+    new RegExp(`\\b(?:his|her|their)\\s+(?:[\\p{L}-]+\\s+){0,2}?(${describedPersonNounAlternation()})\\b[^.!?\\n]{0,40}?\\b${SPEECH_VERBS}\\b`, "iu"),
+    // "Ken's defender said" — a possessive name plus any role noun.
+    new RegExp(`\\b\\p{Lu}[\\p{Ll}\\p{M}'\u2019-]*['\u2019]s\\s+(?:[\\p{L}-]+\\s+){0,2}?([\\p{Ll}][\\p{L}-]{2,})\\s+\\b${SPEECH_VERBS}\\b`, "iu")
+  ];
+  for (const pattern of patterns) {
+    const match = narrative.match(pattern);
+    if (!match) continue;
+    const head = match[1].toLowerCase();
+    return { head, gender: narratedPersonGender(narrative) ?? (LABEL_GENDER_TOKENS.get(head) ?? null) };
+  }
+  return null;
+}
+function narrativeNameCue(text) {
+  const narrative = cleanPlaybackText(narrativeOnly(text));
+  if (!narrative || !NARRATIVE_SPEECH_VERB_PATTERN.test(narrative)) return null;
+  const patterns = [
+    new RegExp(`^\\s*(?:[,;:.\u2014-]+\\s*)?(\\p{Lu}[\\p{Ll}\\p{M}'\u2019-]{1,39})\\s+${SPEECH_VERBS}\\b`, "u"),
+    new RegExp(`(?:^|[.!?]\\s+|[,;\u2014-]\\s+)(\\p{Lu}[\\p{Ll}\\p{M}'\u2019-]{1,39})\\s+${SPEECH_VERBS}\\b`, "u")
+  ];
+  for (const pattern of patterns) {
+    const match = narrative.match(pattern);
+    const name = match ? normalizeSpeakerName(match[1]) : "";
+    if (name && !NON_NAME_PARAGRAPH_LEADS.has(name.toLowerCase())) return name.toLowerCase();
+  }
+  return null;
+}
+function speakerTagCue(text) {
+  const name = narrativeNameCue(text);
+  if (name) return { head: `name:${name}`, gender: narrationPersonHead(text)?.gender ?? null };
+  return describedSpeakerCue(text);
+}
 function collectUncastVoiceGroups(segments) {
   const groups = [];
   const named = /* @__PURE__ */ new Map();
   let anonymous = null;
+  const isNarrationSegment = (segment) => !!segment && (segment.debugPath?.some((step) => step.startsWith("segment-type:narration")) ?? false);
+  const isUncastQuote = (index) => {
+    const segment = segments[index];
+    return !!segment && segment.speakerId === UNCAST_SPEAKER_ID && !isNarrationSegment(segment);
+  };
+  const describedAnchors = /* @__PURE__ */ new Map();
+  {
+    let runHead = null;
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index];
+      if (isNarrationSegment(segment)) continue;
+      if (segment.speakerId !== UNCAST_SPEAKER_ID) {
+        if (segment.speakerId !== null) runHead = null;
+        continue;
+      }
+      const tag = segments[index - 1];
+      const cue = tag && tag.speakerId === null ? speakerTagCue(tag.text) : null;
+      if (!runHead) {
+        const lead = tag && tag.speakerId === null ? narrationPersonHead(tag.text) : null;
+        runHead = lead?.head ?? cue?.head ?? null;
+      }
+      if (!cue || cue.head === runHead) continue;
+      const boundary = index >= 2 && isUncastQuote(index - 2) ? index - 2 : index;
+      describedAnchors.set(boundary, cue);
+      runHead = cue.head;
+    }
+  }
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index];
     const id = segment.speakerId;
-    if (segment.debugPath?.some((step) => step.startsWith("segment-type:narration"))) continue;
+    if (isNarrationSegment(segment)) continue;
     if (id === null) continue;
     if (id !== UNCAST_SPEAKER_ID && !id.startsWith("unconfigured:") && !id.startsWith("ghost:")) {
       anonymous = null;
@@ -598,6 +707,7 @@ function collectUncastVoiceGroups(segments) {
     if (id !== UNCAST_SPEAKER_ID) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && segments[index - 1].text.length > 240) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && hasNewAnonymousVoiceCue(segments[index - 1].text)) anonymous = null;
+    if (id === UNCAST_SPEAKER_ID && describedAnchors.has(index)) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && hasStrongNarrativeName(segments[index - 1].text)) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === UNCAST_SPEAKER_ID && segments[index - 2]?.speakerId === null && hasStrongNarrativeName(segments[index - 2].text)) anonymous = null;
     let group = id === UNCAST_SPEAKER_ID ? anonymous : named.get(id);
@@ -664,7 +774,14 @@ function collectUncastVoiceGroups(segments) {
   }
   const unnamedInOrder = groups.filter((group) => group.speakerId === UNCAST_SPEAKER_ID).sort((a, b) => Math.min(...a.segmentIndexes) - Math.min(...b.segmentIndexes));
   for (const group of unnamedInOrder) {
-    const anchor = backwardNarrationAnchorGender(segments, Math.min(...group.segmentIndexes));
+    const first = Math.min(...group.segmentIndexes);
+    const trailing = describedAnchors.get(first);
+    if (trailing?.gender) {
+      group.pronounGender = trailing.gender;
+      group.anchorStrong = true;
+      continue;
+    }
+    const anchor = backwardNarrationAnchorGender(segments, first);
     group.pronounGender = anchor?.gender;
     group.anchorStrong = anchor?.strong;
   }

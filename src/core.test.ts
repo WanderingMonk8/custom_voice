@@ -4864,6 +4864,40 @@ test('reviews uncast turns separately when a long narrative may introduce someon
   assert.deepEqual(groups.map(group => group.segmentIndexes), [[0], [2]])
 })
 
+test('separates a described speaker whose tag trails their first quotation', () => {
+  // Reported scene: "Luigi's drifting," Ken's defender said — the lacrosse guy,
+  // back from the fridge with a fresh can and no sympathy. "Give the man his
+  // lap." The tag names a new man, but it trails his first quotation, so the
+  // whole exchange was merged into the preceding robotics girl's group and read
+  // in her voice.
+  const segments = [
+    { speakerId: null, text: "The shell cracked into Donkey Kong's kart, and the girl in the robotics hoodie came off the arm of the couch." },
+    { speakerId: UNCAST_SPEAKER_ID, text: 'THAT WAS MY SHELL. That was my shell and it hit the computer.' },
+    { speakerId: null, text: 'She pointed at the screen, then at Ken, then at the screen again.' },
+    { speakerId: UNCAST_SPEAKER_ID, text: 'He was in front of you. Why are you in the railing.' },
+    { speakerId: UNCAST_SPEAKER_ID, text: "Luigi's drifting," },
+    { speakerId: null, text: "Ken's defender said — the lacrosse guy, back from the fridge with a fresh can and no sympathy." },
+    { speakerId: UNCAST_SPEAKER_ID, text: 'Give the man his lap.' },
+    { speakerId: UNCAST_SPEAKER_ID, text: 'He fell off Rainbow Road on lap one .' },
+  ]
+  const groups = collectUncastVoiceGroups(segments)
+  assert.deepEqual(groups.map(group => group.segmentIndexes), [[1, 3], [4, 6, 7]])
+  // The trailing tag names the man, so the second group resolves male even
+  // though the girl's narration lies between the two runs.
+  assert.equal(groups[1].pronounGender, 'male')
+  assert.equal(groups[1].anchorStrong, true)
+})
+
+test('keeps a described tag from splitting when it repeats the same person', () => {
+  const segments = [
+    { speakerId: null, text: 'The girl in the robotics hoodie looked up.' },
+    { speakerId: UNCAST_SPEAKER_ID, text: 'First line.' },
+    { speakerId: null, text: 'The girl in the robotics hoodie said, without looking away,' },
+    { speakerId: UNCAST_SPEAKER_ID, text: 'Second line.' },
+  ]
+  assert.deepEqual(collectUncastVoiceGroups(segments).map(group => group.segmentIndexes), [[1, 3]])
+})
+
 test('separates named-action dialogue and adjacent replies before resolving Dennis continuity', () => {
   const segments = [
     { speakerId: UNCAST_SPEAKER_ID, text: 'Next two, get your orders ready.' },
