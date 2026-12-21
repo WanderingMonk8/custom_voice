@@ -54,8 +54,6 @@ export function isSupportedSoundDuration(seconds: number): boolean {
   return Number.isFinite(seconds) && seconds > 0 && seconds <= MAX_FAVORITE_SOUND_SECONDS
 }
 export const SOUND_TRANSFER_CHUNK_BYTES = 1024 * 1024
-export const MAX_FAVORITE_SOUNDS = 200
-export const MAX_FAVORITE_LIBRARY_BYTES = 100 * 1024 * 1024
 const ID_PATTERN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u
 const writes = new Map<string, Promise<void>>()
 
@@ -130,10 +128,6 @@ export class SoundLibrary {
       || (input.kind !== 'ambience' && input.kind !== 'event')) throw new Error('Invalid favorite sound metadata.')
     if (!(data instanceof Uint8Array) || data.length < 1 || data.length > MAX_FAVORITE_SOUND_BYTES || !validAudio(data, mime)) {
       throw new Error('Invalid or oversized audio file.')
-    }
-    const existing = await this.list(userId)
-    if (existing.length >= MAX_FAVORITE_SOUNDS || existing.reduce((total, item) => total + item.bytes, 0) + data.byteLength > MAX_FAVORITE_LIBRARY_BYTES) {
-      throw new Error('Sound library is full. Remove a favorite before adding another.')
     }
     const id = this.makeId().toLowerCase()
     const metaPath = recordPath(id)

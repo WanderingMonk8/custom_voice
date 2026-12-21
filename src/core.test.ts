@@ -550,6 +550,27 @@ test('sound library accepts an ambience file larger than the old 24 MiB limit', 
   assert.equal((await library.read(favorite.id, 'alice')).data.length, audio.length)
 })
 
+test('sound library has no aggregate item or byte quota', async () => {
+  const storage = new FakeSoundStorage()
+  const library = new SoundLibrary(storage)
+  const wav = new TextEncoder().encode('RIFF0000WAVEaudio')
+  for (let index = 0; index < 205; index++) {
+    await library.add({ name: `Sound ${index}`, kind: 'event', mime: 'audio/wav' }, wav, 'alice')
+  }
+  assert.equal((await library.list('alice')).length, 205)
+  const shared = new FakeSoundStorage()
+  const id = (suffix: number) => `00000000-0000-7000-8000-${String(suffix).padStart(12, '0')}`
+  for (const suffix of [1, 2, 3]) {
+    shared.files.set(`alice/sound-effects/v1/favorites/${id(suffix)}.json`, JSON.stringify({
+      version: 1, id: id(suffix), name: `Large ${suffix}`, description: '', tags: [],
+      kind: 'ambience', mime: 'audio/wav', bytes: 40 * 1024 * 1024, createdAt: new Date().toISOString(),
+    }))
+    shared.files.set(`alice/sound-effects/v1/audio/${id(suffix)}.audio`, new Uint8Array([1]))
+  }
+  const added = await new SoundLibrary(shared).add({ name: 'Extra', kind: 'event', mime: 'audio/wav' }, wav, 'alice')
+  assert.equal(added.name, 'Extra')
+})
+
 test('sound transfer reassembles a file larger than 24 MiB in 1 MiB chunks', () => {
   const uploads = new SoundUploadTransfers(() => 'large')
   const input = new Uint8Array(24 * 1024 * 1024 + 17)
