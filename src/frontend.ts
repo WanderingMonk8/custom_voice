@@ -1216,6 +1216,17 @@ export function setup(ctx: SpindleFrontendContext) {
     .chat-voice-character-meta { display:flex; align-items:center; gap:6px; }
     .chat-voice-character-name { color:var(--lumiverse-text); font-size:12px; font-weight:600; }
     .chat-voice-character-count { color:var(--lumiverse-text-muted); font-size:11px; white-space:nowrap; }
+    .chat-voice-speaker-tuning { border-top:1px solid var(--lumiverse-border); padding-top:6px; }
+    .chat-voice-speaker-tuning-summary {
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+      cursor:pointer; list-style:none; color:var(--lumiverse-text-muted);
+      font-size:11px; font-weight:600; padding:2px 0;
+    }
+    .chat-voice-speaker-tuning-summary::-webkit-details-marker { display:none; }
+    .chat-voice-speaker-tuning-summary::after { content:'>'; transform:rotate(90deg); transition:transform .15s ease; }
+    .chat-voice-speaker-tuning[open] > .chat-voice-speaker-tuning-summary::after { transform:rotate(-90deg); }
+    .chat-voice-speaker-tuning-summary:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:2px; }
+    .chat-voice-speaker-tuning-body { display:flex; flex-direction:column; gap:7px; padding-top:7px; }
     .chat-voice-selected-voice { width:100%; min-height:36px; padding:7px 9px; text-align:left;
       border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius);
       background:var(--lumiverse-fill-subtle); color:var(--lumiverse-text); font:inherit; font-size:12px;
@@ -2617,6 +2628,9 @@ export function setup(ctx: SpindleFrontendContext) {
   let speedSettingsDirty = false
   let speedSettingsRevision = 0
   const roleSpeedControls = new Map<string, ReturnType<typeof makeSpeechSpeedControl>>()
+  // Persisted open/closed state for the collapsible speed & volume sections, so
+  // a cast re-render (which rebuilds each card) does not re-collapse them.
+  const openSpeakerTuning = new Set<string>()
   const speedLabel = (label: string, value: number) => `${label}: ${value > 0 ? '+' : ''}${value}%`
   function updateSpeechSpeedControl(control: ReturnType<typeof makeSpeechSpeedControl>, label: string, value: number): void {
     control.input.value = String(value)
@@ -3429,18 +3443,33 @@ export function setup(ctx: SpindleFrontendContext) {
     })
     return picker
   }
+  /** Wrap a speaker's speed and volume under one collapsed disclosure. */
+  function makeSpeakerTuningSection(id: string, label: string, role = false): HTMLElement {
+    const details = document.createElement('details')
+    details.className = 'chat-voice-speaker-tuning'
+    details.open = openSpeakerTuning.has(id)
+    const summary = document.createElement('summary')
+    summary.className = 'chat-voice-speaker-tuning-summary'
+    summary.textContent = 'Speed & volume'
+    const body = document.createElement('div')
+    body.className = 'chat-voice-speaker-tuning-body'
+    body.append(makeIndividualSpeedControl(id, label, role), makeIndividualVolumeControl(id, label, role))
+    details.append(summary, body)
+    details.addEventListener('toggle', () => {
+      if (details.open) openSpeakerTuning.add(id)
+      else openSpeakerTuning.delete(id)
+    })
+    return details
+  }
   const narratorFavoritePicker = createRoleFavoritePicker('narrator')
   const userFavoritePicker = createRoleFavoritePicker('user')
   const lumiaOocFavoritePicker = createRoleFavoritePicker('lumia')
   narratorField.slot.appendChild(narratorFavoritePicker)
   userVoiceField.slot.appendChild(userFavoritePicker)
   lumiaOocVoiceField.slot.appendChild(lumiaOocFavoritePicker)
-  narratorField.slot.appendChild(makeIndividualSpeedControl('@narrator', 'Narrator', true))
-  userVoiceField.slot.appendChild(makeIndividualSpeedControl(USER_SPEAKER_ID, 'User', true))
-  lumiaOocVoiceField.slot.appendChild(makeIndividualSpeedControl(LUMIA_OOC_SPEAKER_ID, 'Lumia / OOC', true))
-  narratorField.slot.appendChild(makeIndividualVolumeControl('@narrator', 'Narrator', true))
-  userVoiceField.slot.appendChild(makeIndividualVolumeControl(USER_SPEAKER_ID, 'User', true))
-  lumiaOocVoiceField.slot.appendChild(makeIndividualVolumeControl(LUMIA_OOC_SPEAKER_ID, 'Lumia / OOC', true))
+  narratorField.slot.appendChild(makeSpeakerTuningSection('@narrator', 'Narrator', true))
+  userVoiceField.slot.appendChild(makeSpeakerTuningSection(USER_SPEAKER_ID, 'User', true))
+  lumiaOocVoiceField.slot.appendChild(makeSpeakerTuningSection(LUMIA_OOC_SPEAKER_ID, 'Lumia / OOC', true))
   const lumiaOocHint = document.createElement('div')
   lumiaOocHint.className = 'chat-voice-hint'
   lumiaOocHint.textContent = 'Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.'
@@ -5986,7 +6015,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (!eventCues.length) { stopContinuousAmbience(true); return [] }
         const chosen: SynthesizedVoiceSegment[] = []
         const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames)
-        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length)
+        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length, eventSourceText)
         const instructions = ambienceInstructionsAtBoundary(mapped, boundary)
         const wanted = new Map(instructions.map(instruction => [instruction.assetId, instruction]))
         for (const [id, current] of activeAmbience) {
@@ -6107,7 +6136,7 @@ export function setup(ctx: SpindleFrontendContext) {
       timelineEnd = audioContext.currentTime
       if (preferences.eventSounds || preferences.ambienceSounds) {
         const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames)
-        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length)
+        const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length, eventSourceText)
         const aligned = mapped.length
         appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${effectiveCues.length}, inferred explicit stops=${effectiveCues.length - eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`)
         effectiveCues.forEach((cue, index) => {
@@ -7291,7 +7320,7 @@ export function setup(ctx: SpindleFrontendContext) {
       picker.dataset.speakerSpeedId = character.id
       picker.setAttribute('aria-label', `Favorite voice for ${character.name}`)
       heading.append(title, meta)
-      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name), makeIndividualVolumeControl(character.id, character.name))
+      card.append(heading, renameForm, voiceDisplay, slot, picker, makeSpeakerTuningSection(character.id, character.name))
       characterList.appendChild(card)
       const input = ctx.components.mountTextInput(slot, {
         value: character.voice,
@@ -7386,7 +7415,7 @@ export function setup(ctx: SpindleFrontendContext) {
       picker.className = 'chat-voice-favorite-select'
       picker.dataset.speakerSpeedId = `ghost:${ghost.id}`
       picker.setAttribute('aria-label', `Favorite voice for ${name.textContent}`)
-      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || 'Temporary character'), makeIndividualVolumeControl(`ghost:${ghost.id}`, name.textContent || 'Temporary character'))
+      card.append(heading, voiceDisplay, slot, picker, makeSpeakerTuningSection(`ghost:${ghost.id}`, name.textContent || 'Temporary character'))
       characterList.appendChild(card)
       const input = ctx.components.mountTextInput(slot, {
         value: ghost.voiceId,

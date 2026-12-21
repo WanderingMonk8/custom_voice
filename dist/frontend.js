@@ -582,14 +582,123 @@ var NEW_UNCAST_VOICE_CUE_PATTERN = /(?:\b(?:a|an|another)\s+(?:new|different|oth
 function hasNewAnonymousVoiceCue(text) {
   return NEW_UNCAST_VOICE_CUE_PATTERN.test(narrativeOnly(text));
 }
+var describedPersonNouns = null;
+var describedPersonNounSet = () => {
+  describedPersonNouns ??= new Set(
+    [...LABEL_GENDER_TOKENS.keys()].filter((word) => ![
+      "she",
+      "her",
+      "hers",
+      "herself",
+      "he",
+      "him",
+      "his",
+      "himself",
+      "male",
+      "female"
+    ].includes(word))
+  );
+  return describedPersonNouns;
+};
+var describedPersonNounPattern = null;
+var describedPersonNounAlternation = () => {
+  describedPersonNounPattern ??= [...describedPersonNounSet()].sort((left, right) => right.length - left.length).join("|");
+  return describedPersonNounPattern;
+};
+var isDescribedPersonNoun = (word) => describedPersonNounSet().has(word);
+function narratedPersonGender(narrative) {
+  const genders = /* @__PURE__ */ new Set();
+  for (const word of narrative.toLowerCase().match(/[\p{L}'’-]+/gu) ?? []) {
+    const gender = LABEL_GENDER_TOKENS.get(word.replace(POSSESSIVE_SUFFIX, ""));
+    if (gender === "male" || gender === "female") genders.add(gender);
+  }
+  return genders.size === 1 ? [...genders][0] : null;
+}
+function narrationPersonHead(text) {
+  const narrative = cleanPlaybackText(narrativeOnly(text));
+  const heads = /* @__PURE__ */ new Set();
+  for (const word of narrative.toLowerCase().match(/[\p{L}'’-]+/gu) ?? []) {
+    const bare = word.replace(POSSESSIVE_SUFFIX, "");
+    if (isDescribedPersonNoun(bare)) heads.add(bare);
+  }
+  if (heads.size !== 1) return null;
+  const [head] = [...heads];
+  const gender = LABEL_GENDER_TOKENS.get(head);
+  return { head, gender: gender === "male" || gender === "female" ? gender : null };
+}
+function describedSpeakerCue(text) {
+  const narrative = cleanPlaybackText(narrativeOnly(text));
+  if (!narrative || !NARRATIVE_SPEECH_VERB_PATTERN.test(narrative)) return null;
+  const patterns = [
+    // "the girl in the robotics hoodie says", "the older woman said"
+    new RegExp(`\\bthe\\s+(?:[\\p{L}-]+\\s+){0,3}?(${describedPersonNounAlternation()})\\b[^.!?\\n]{0,40}?\\b${SPEECH_VERBS}\\b`, "iu"),
+    // "his mother answers", "her brother said"
+    new RegExp(`\\b(?:his|her|their)\\s+(?:[\\p{L}-]+\\s+){0,2}?(${describedPersonNounAlternation()})\\b[^.!?\\n]{0,40}?\\b${SPEECH_VERBS}\\b`, "iu"),
+    // "Ken's defender said" — a possessive name plus any role noun.
+    new RegExp(`\\b\\p{Lu}[\\p{Ll}\\p{M}'\u2019-]*['\u2019]s\\s+(?:[\\p{L}-]+\\s+){0,2}?([\\p{Ll}][\\p{L}-]{2,})\\s+\\b${SPEECH_VERBS}\\b`, "iu")
+  ];
+  for (const pattern of patterns) {
+    const match = narrative.match(pattern);
+    if (!match) continue;
+    const head = match[1].toLowerCase();
+    return { head, gender: narratedPersonGender(narrative) ?? (LABEL_GENDER_TOKENS.get(head) ?? null) };
+  }
+  return null;
+}
+function narrativeNameCue(text) {
+  const narrative = cleanPlaybackText(narrativeOnly(text));
+  if (!narrative || !NARRATIVE_SPEECH_VERB_PATTERN.test(narrative)) return null;
+  const patterns = [
+    new RegExp(`^\\s*(?:[,;:.\u2014-]+\\s*)?(\\p{Lu}[\\p{Ll}\\p{M}'\u2019-]{1,39})\\s+${SPEECH_VERBS}\\b`, "u"),
+    new RegExp(`(?:^|[.!?]\\s+|[,;\u2014-]\\s+)(\\p{Lu}[\\p{Ll}\\p{M}'\u2019-]{1,39})\\s+${SPEECH_VERBS}\\b`, "u")
+  ];
+  for (const pattern of patterns) {
+    const match = narrative.match(pattern);
+    const name = match ? normalizeSpeakerName(match[1]) : "";
+    if (name && !NON_NAME_PARAGRAPH_LEADS.has(name.toLowerCase())) return name.toLowerCase();
+  }
+  return null;
+}
+function speakerTagCue(text) {
+  const name = narrativeNameCue(text);
+  if (name) return { head: `name:${name}`, gender: narrationPersonHead(text)?.gender ?? null };
+  return describedSpeakerCue(text);
+}
 function collectUncastVoiceGroups(segments) {
   const groups = [];
   const named = /* @__PURE__ */ new Map();
   let anonymous = null;
+  const isNarrationSegment = (segment) => !!segment && (segment.debugPath?.some((step) => step.startsWith("segment-type:narration")) ?? false);
+  const isUncastQuote = (index) => {
+    const segment = segments[index];
+    return !!segment && segment.speakerId === UNCAST_SPEAKER_ID && !isNarrationSegment(segment);
+  };
+  const describedAnchors = /* @__PURE__ */ new Map();
+  {
+    let runHead = null;
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index];
+      if (isNarrationSegment(segment)) continue;
+      if (segment.speakerId !== UNCAST_SPEAKER_ID) {
+        if (segment.speakerId !== null) runHead = null;
+        continue;
+      }
+      const tag = segments[index - 1];
+      const cue = tag && tag.speakerId === null ? speakerTagCue(tag.text) : null;
+      if (!runHead) {
+        const lead = tag && tag.speakerId === null ? narrationPersonHead(tag.text) : null;
+        runHead = lead?.head ?? cue?.head ?? null;
+      }
+      if (!cue || cue.head === runHead) continue;
+      const boundary = index >= 2 && isUncastQuote(index - 2) ? index - 2 : index;
+      describedAnchors.set(boundary, cue);
+      runHead = cue.head;
+    }
+  }
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index];
     const id = segment.speakerId;
-    if (segment.debugPath?.some((step) => step.startsWith("segment-type:narration"))) continue;
+    if (isNarrationSegment(segment)) continue;
     if (id === null) continue;
     if (id !== UNCAST_SPEAKER_ID && !id.startsWith("unconfigured:") && !id.startsWith("ghost:")) {
       anonymous = null;
@@ -598,6 +707,7 @@ function collectUncastVoiceGroups(segments) {
     if (id !== UNCAST_SPEAKER_ID) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && segments[index - 1].text.length > 240) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && hasNewAnonymousVoiceCue(segments[index - 1].text)) anonymous = null;
+    if (id === UNCAST_SPEAKER_ID && describedAnchors.has(index)) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === null && hasStrongNarrativeName(segments[index - 1].text)) anonymous = null;
     if (id === UNCAST_SPEAKER_ID && segments[index - 1]?.speakerId === UNCAST_SPEAKER_ID && segments[index - 2]?.speakerId === null && hasStrongNarrativeName(segments[index - 2].text)) anonymous = null;
     let group = id === UNCAST_SPEAKER_ID ? anonymous : named.get(id);
@@ -664,7 +774,14 @@ function collectUncastVoiceGroups(segments) {
   }
   const unnamedInOrder = groups.filter((group) => group.speakerId === UNCAST_SPEAKER_ID).sort((a, b) => Math.min(...a.segmentIndexes) - Math.min(...b.segmentIndexes));
   for (const group of unnamedInOrder) {
-    const anchor = backwardNarrationAnchorGender(segments, Math.min(...group.segmentIndexes));
+    const first = Math.min(...group.segmentIndexes);
+    const trailing = describedAnchors.get(first);
+    if (trailing?.gender) {
+      group.pronounGender = trailing.gender;
+      group.anchorStrong = true;
+      continue;
+    }
+    const anchor = backwardNarrationAnchorGender(segments, first);
     group.pronounGender = anchor?.gender;
     group.anchorStrong = anchor?.strong;
   }
@@ -2832,6 +2949,22 @@ function isNarratedSceneAnchor(message, offset) {
   }
   return quote === null;
 }
+var AMBIENCE_STOP_ACTION = /(?:\b(?:turn(?:s|ed)?|switch(?:es|ed)?|shut(?:s)?|click(?:s|ed)?|cut(?:s)?)\b[^.!?]{0,80}\boff\b|\b(?:stop(?:s|ped)?|ceas(?:es|ed)|halt(?:s|ed)?|falls? silent|fell silent|go(?:es)? quiet|went quiet|dies? (?:down|out|away)|died (?:down|out|away)|fad(?:es|ed) (?:out|away)|wind(?:s|ed)? down|let(?:s)? up|trails? off|trailed off)\b)/iu;
+var AMBIENCE_STOP_WORD = /\b(?:off|stop(?:s|ped)?|ceas(?:es|ed)|halt(?:s|ed)?|silent|quiet|die(?:s|d)?|fad(?:es|ed)?|wind(?:s|ed)?|trail(?:s|ed)?)\b/giu;
+function offActionClause(sentence) {
+  const matches = [...sentence.matchAll(AMBIENCE_STOP_WORD)];
+  const action = matches[matches.length - 1];
+  if (!action || action.index === void 0) return null;
+  const actionEnd = action.index + action[0].length;
+  const separators = [...sentence.matchAll(/[,;—–]/gu)].map((match) => match.index ?? 0);
+  const preceding = separators.filter((index) => index < action.index).pop();
+  const following = separators.find((index) => index >= actionEnd);
+  const start = preceding === void 0 ? 0 : preceding + 1;
+  const stop = following === void 0 ? sentence.length : following + 1;
+  const anchor = sentence.slice(start, stop).trim();
+  if (anchor.length < 3 || anchor.length >= sentence.length) return null;
+  return { anchor, start: sentence.indexOf(anchor, start) };
+}
 function addExplicitAmbienceStops(message, cues, names) {
   const aliases = [
     ["tap", "faucet"],
@@ -2850,11 +2983,13 @@ function addExplicitAmbienceStops(message, cues, names) {
     const anchor = match[0].trim();
     const offset = match.index + match[0].indexOf(anchor);
     if (!anchor || anchor.length > 200 || message.indexOf(anchor) !== message.lastIndexOf(anchor) || !isNarratedSceneAnchor(message, offset) || /[?"“”]/u.test(anchor) || /\b(?:not|never|didn['’]t|doesn['’]t|don['’]t|would|could|might|if|unless|before|remember(?:ed|s)?|imagin(?:ed|es))\b/iu.test(anchor)) continue;
-    const offAction = /\b(?:turn(?:s|ed)?|switch(?:es|ed)?|shut(?:s)?)\b[^.!?]{0,80}\boff\b/iu.test(anchor) || /\b(?:stop(?:s|ped)?|ceas(?:es|ed)|falls? silent|fell silent|go(?:es)? quiet|went quiet|dies? down|died down)\b/iu.test(anchor);
-    if (!offAction) continue;
+    if (!AMBIENCE_STOP_ACTION.test(anchor)) continue;
     const anchorWords = words(anchor);
     const sourceTerms = new Set([...anchorWords].filter((word) => word.length >= 4 && !(/* @__PURE__ */ new Set(["then", "turns", "turned", "switches", "switched", "stops", "stopped", "silent", "quiet", "down", "without", "herself", "himself", "their", "shuts"])).has(word)));
     for (const group of aliases) if (group.some((term) => anchorWords.has(term))) for (const term of group) sourceTerms.add(term);
+    const clause = offActionClause(anchor);
+    const stopAnchor = clause && message.indexOf(clause.anchor) === message.lastIndexOf(clause.anchor) ? clause.anchor : anchor;
+    const stopOffset = clause && stopAnchor === clause.anchor ? offset + clause.start : offset;
     const active = /* @__PURE__ */ new Map();
     for (const cue of [...cues, ...additions].sort((a, b) => a.offset - b.offset)) {
       if (cue.offset >= offset || cue.kind !== "ambience") continue;
@@ -2867,7 +3002,7 @@ function addExplicitAmbienceStops(message, cues, names) {
       return [...sourceTerms].some((term) => assetWords.has(term));
     });
     if (matching.length !== 1 || cues.some((cue) => cue.kind === "ambience" && cue.action === "stop" && cue.assetId === matching[0] && cue.offset >= offset && cue.offset < offset + anchor.length)) continue;
-    additions.push({ kind: "ambience", action: "stop", assetId: matching[0], anchor, offset, position: "after" });
+    additions.push({ kind: "ambience", action: "stop", assetId: matching[0], anchor: stopAnchor, offset: stopOffset, position: "after" });
   }
   return [...cues, ...additions].sort((a, b) => a.offset - b.offset);
 }
@@ -2942,7 +3077,7 @@ function alignSoundSourceSegments(message, clipTexts) {
   }
   return matches.map((match, index) => invalid.has(index) ? null : match);
 }
-function mapSoundCueBoundaries(cues, segments, messageLength) {
+function mapSoundCueBoundaries(cues, segments, messageLength, message) {
   let lastEnd = 0;
   for (const segment of segments) {
     if (!segment) continue;
@@ -2952,7 +3087,16 @@ function mapSoundCueBoundaries(cues, segments, messageLength) {
   const mapped = [];
   for (const cue of cues) {
     const end = cue.offset + cue.anchor.length;
-    const index = segments.findIndex((segment) => segment !== null && cue.offset >= segment.start && end <= segment.end);
+    let index = segments.findIndex((segment) => segment !== null && cue.offset >= segment.start && end <= segment.end);
+    if (index < 0) {
+      const grounded = message !== void 0 && cue.offset < message.length && message.slice(cue.offset, end) === cue.anchor;
+      if (grounded) {
+        index = segments.findIndex((segment) => segment !== null && cue.offset >= segment.start && cue.offset < segment.end);
+        if (index < 0) {
+          index = segments.findIndex((segment) => segment !== null && segment.start >= cue.offset);
+        }
+      }
+    }
     if (index < 0) continue;
     const ambienceStart = cue.kind === "ambience" && cue.action === "play" && cue.position === "after";
     mapped.push({
@@ -139502,6 +139646,17 @@ function setup(ctx) {
     .chat-voice-character-meta { display:flex; align-items:center; gap:6px; }
     .chat-voice-character-name { color:var(--lumiverse-text); font-size:12px; font-weight:600; }
     .chat-voice-character-count { color:var(--lumiverse-text-muted); font-size:11px; white-space:nowrap; }
+    .chat-voice-speaker-tuning { border-top:1px solid var(--lumiverse-border); padding-top:6px; }
+    .chat-voice-speaker-tuning-summary {
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+      cursor:pointer; list-style:none; color:var(--lumiverse-text-muted);
+      font-size:11px; font-weight:600; padding:2px 0;
+    }
+    .chat-voice-speaker-tuning-summary::-webkit-details-marker { display:none; }
+    .chat-voice-speaker-tuning-summary::after { content:'>'; transform:rotate(90deg); transition:transform .15s ease; }
+    .chat-voice-speaker-tuning[open] > .chat-voice-speaker-tuning-summary::after { transform:rotate(-90deg); }
+    .chat-voice-speaker-tuning-summary:focus-visible { outline:2px solid var(--lumiverse-accent, #7a68f4); outline-offset:2px; }
+    .chat-voice-speaker-tuning-body { display:flex; flex-direction:column; gap:7px; padding-top:7px; }
     .chat-voice-selected-voice { width:100%; min-height:36px; padding:7px 9px; text-align:left;
       border:1px solid var(--lumiverse-border); border-radius:var(--lumiverse-radius);
       background:var(--lumiverse-fill-subtle); color:var(--lumiverse-text); font:inherit; font-size:12px;
@@ -140977,6 +141132,7 @@ function setup(ctx) {
   let speedSettingsDirty = false;
   let speedSettingsRevision = 0;
   const roleSpeedControls = /* @__PURE__ */ new Map();
+  const openSpeakerTuning = /* @__PURE__ */ new Set();
   const speedLabel = (label, value) => `${label}: ${value > 0 ? "+" : ""}${value}%`;
   function updateSpeechSpeedControl(control, label, value) {
     control.input.value = String(value);
@@ -142061,18 +142217,32 @@ function setup(ctx) {
     });
     return picker;
   }
+  function makeSpeakerTuningSection(id, label, role = false) {
+    const details = document.createElement("details");
+    details.className = "chat-voice-speaker-tuning";
+    details.open = openSpeakerTuning.has(id);
+    const summary = document.createElement("summary");
+    summary.className = "chat-voice-speaker-tuning-summary";
+    summary.textContent = "Speed & volume";
+    const body = document.createElement("div");
+    body.className = "chat-voice-speaker-tuning-body";
+    body.append(makeIndividualSpeedControl(id, label, role), makeIndividualVolumeControl(id, label, role));
+    details.append(summary, body);
+    details.addEventListener("toggle", () => {
+      if (details.open) openSpeakerTuning.add(id);
+      else openSpeakerTuning.delete(id);
+    });
+    return details;
+  }
   const narratorFavoritePicker = createRoleFavoritePicker("narrator");
   const userFavoritePicker = createRoleFavoritePicker("user");
   const lumiaOocFavoritePicker = createRoleFavoritePicker("lumia");
   narratorField.slot.appendChild(narratorFavoritePicker);
   userVoiceField.slot.appendChild(userFavoritePicker);
   lumiaOocVoiceField.slot.appendChild(lumiaOocFavoritePicker);
-  narratorField.slot.appendChild(makeIndividualSpeedControl("@narrator", "Narrator", true));
-  userVoiceField.slot.appendChild(makeIndividualSpeedControl(USER_SPEAKER_ID, "User", true));
-  lumiaOocVoiceField.slot.appendChild(makeIndividualSpeedControl(LUMIA_OOC_SPEAKER_ID, "Lumia / OOC", true));
-  narratorField.slot.appendChild(makeIndividualVolumeControl("@narrator", "Narrator", true));
-  userVoiceField.slot.appendChild(makeIndividualVolumeControl(USER_SPEAKER_ID, "User", true));
-  lumiaOocVoiceField.slot.appendChild(makeIndividualVolumeControl(LUMIA_OOC_SPEAKER_ID, "Lumia / OOC", true));
+  narratorField.slot.appendChild(makeSpeakerTuningSection("@narrator", "Narrator", true));
+  userVoiceField.slot.appendChild(makeSpeakerTuningSection(USER_SPEAKER_ID, "User", true));
+  lumiaOocVoiceField.slot.appendChild(makeSpeakerTuningSection(LUMIA_OOC_SPEAKER_ID, "Lumia / OOC", true));
   const lumiaOocHint = document.createElement("div");
   lumiaOocHint.className = "chat-voice-hint";
   lumiaOocHint.textContent = "Used for unnamed <lumia_ooc> comments. A blank voice uses the TTS connection default.";
@@ -144360,7 +144530,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           }
           const chosen = [];
           const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames);
-          const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length);
+          const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length, eventSourceText);
           const instructions = ambienceInstructionsAtBoundary(mapped, boundary);
           const wanted = new Map(instructions.map((instruction) => [instruction.assetId, instruction]));
           for (const [id, current] of activeAmbience) {
@@ -144490,7 +144660,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         timelineEnd = audioContext.currentTime;
         if (preferences.eventSounds || preferences.ambienceSounds) {
           const effectiveCues = addExplicitAmbienceStops(eventSourceText, eventCues, soundAssetNames);
-          const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length);
+          const mapped = mapSoundCueBoundaries(effectiveCues, eventSpans, eventSourceText.length, eventSourceText);
           const aligned = mapped.length;
           appendSpeakerDebugLog(`Sound effects at playback end: planner=${eventPlanState}, cues=${effectiveCues.length}, inferred explicit stops=${effectiveCues.length - eventCues.length}, aligned cues=${aligned}, assets ready=${eventAssets.size}, asset failures=${eventAssetFailures}, selected event boundaries=${selectedEvents.size}, continuous ambience tracks=${mixedAmbienceKeys.size}, asset states=${JSON.stringify(Object.fromEntries(soundLoadStatus))}.`);
           effectiveCues.forEach((cue, index) => {
@@ -145654,7 +145824,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       picker.dataset.speakerSpeedId = character.id;
       picker.setAttribute("aria-label", `Favorite voice for ${character.name}`);
       heading.append(title, meta);
-      card.append(heading, renameForm, voiceDisplay, slot, picker, makeIndividualSpeedControl(character.id, character.name), makeIndividualVolumeControl(character.id, character.name));
+      card.append(heading, renameForm, voiceDisplay, slot, picker, makeSpeakerTuningSection(character.id, character.name));
       characterList.appendChild(card);
       const input = ctx.components.mountTextInput(slot, {
         value: character.voice,
@@ -145760,7 +145930,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       picker.className = "chat-voice-favorite-select";
       picker.dataset.speakerSpeedId = `ghost:${ghost.id}`;
       picker.setAttribute("aria-label", `Favorite voice for ${name.textContent}`);
-      card.append(heading, voiceDisplay, slot, picker, makeIndividualSpeedControl(`ghost:${ghost.id}`, name.textContent || "Temporary character"), makeIndividualVolumeControl(`ghost:${ghost.id}`, name.textContent || "Temporary character"));
+      card.append(heading, voiceDisplay, slot, picker, makeSpeakerTuningSection(`ghost:${ghost.id}`, name.textContent || "Temporary character"));
       characterList.appendChild(card);
       const input = ctx.components.mountTextInput(slot, {
         value: ghost.voiceId,
