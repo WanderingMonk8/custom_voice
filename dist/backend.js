@@ -83,8 +83,6 @@ var RECORDS = `${ROOT}/favorites`;
 var AUDIO = `${ROOT}/audio`;
 var MAX_FAVORITE_SOUND_BYTES = 48 * 1024 * 1024;
 var SOUND_TRANSFER_CHUNK_BYTES = 1024 * 1024;
-var MAX_FAVORITE_SOUNDS = 200;
-var MAX_FAVORITE_LIBRARY_BYTES = 100 * 1024 * 1024;
 var ID_PATTERN = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 var writes = /* @__PURE__ */ new Map();
 function normalizeProvenance(value) {
@@ -151,10 +149,6 @@ var SoundLibrary = class {
       if (!name || name.length > 120 || description.length > 500 || tags.length > 20 || tags.some((tag) => !tag || tag.length > 40) || input.kind !== "ambience" && input.kind !== "event") throw new Error("Invalid favorite sound metadata.");
       if (!(data instanceof Uint8Array) || data.length < 1 || data.length > MAX_FAVORITE_SOUND_BYTES || !validAudio(data, mime)) {
         throw new Error("Invalid or oversized audio file.");
-      }
-      const existing = await this.list(userId);
-      if (existing.length >= MAX_FAVORITE_SOUNDS || existing.reduce((total, item) => total + item.bytes, 0) + data.byteLength > MAX_FAVORITE_LIBRARY_BYTES) {
-        throw new Error("Sound library is full. Remove a favorite before adding another.");
       }
       const id = this.makeId().toLowerCase();
       const metaPath = recordPath(id);

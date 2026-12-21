@@ -58,7 +58,6 @@ function isSupportedSoundDuration(seconds) {
   return Number.isFinite(seconds) && seconds > 0 && seconds <= MAX_FAVORITE_SOUND_SECONDS;
 }
 var SOUND_TRANSFER_CHUNK_BYTES = 1024 * 1024;
-var MAX_FAVORITE_LIBRARY_BYTES = 100 * 1024 * 1024;
 
 // src/sound-preview-cache.ts
 var SoundPreviewCache = class {
