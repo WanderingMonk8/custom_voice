@@ -7531,6 +7531,17 @@ export function setup(ctx: SpindleFrontendContext) {
       lumiaOocDisplay.hidden = false
     }
     activeChat = next
+    if (next) {
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:cast-updated', {
+        chatId: next.id,
+        cast: next.characters.map((ch) => ({
+          actorId: ch.id,
+          name: ch.name,
+          aliases: [],
+          voiceId: ch.voice || undefined,
+        })),
+      })
+    }
     refreshRoleSpeedControls()
     refreshRoleVolumeControls()
     context.textContent = next ? `Active chat: ${next.name}` : 'Open a chat to configure its voices.'
