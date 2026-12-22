@@ -138409,6 +138409,70 @@ function applyPronunciationRules(text, rules) {
   }).join("");
 }
 
+// src/limelight-bridge.ts
+function emitCustomVoiceEvent(events, eventName, payload) {
+  const emitter = events;
+  if (emitter && typeof emitter.emit === "function") {
+    emitter.emit(eventName, payload);
+  }
+}
+function attachRmsAnalyser(context, source, onRms, intervalMs = 40) {
+  const analyser = context.createAnalyser();
+  analyser.fftSize = 256;
+  const samples = new Uint8Array(analyser.fftSize);
+  source.connect(analyser);
+  const timer = globalThis.setInterval(() => {
+    analyser.getByteTimeDomainData(samples);
+    let sum = 0;
+    for (let i = 0; i < samples.length; i += 1) {
+      const normalized = (samples[i] - 128) / 128;
+      sum += normalized * normalized;
+    }
+    const rms = Math.min(1, Math.sqrt(sum / samples.length) * 2.5);
+    onRms(rms);
+  }, intervalMs);
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    globalThis.clearInterval(timer);
+    try {
+      source.disconnect(analyser);
+    } catch {
+    }
+    onRms(0);
+  };
+}
+var ManualSegmentGate = class {
+  waiters = /* @__PURE__ */ new Map();
+  waitFor(messageId, index, signal) {
+    if (signal?.aborted) return Promise.resolve();
+    const key = `${messageId}\0${index}`;
+    return new Promise((resolve) => {
+      const finish = () => {
+        this.waiters.delete(key);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      this.waiters.set(key, finish);
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  }
+  release(messageId, index) {
+    const key = `${messageId}\0${index}`;
+    const fn = this.waiters.get(key);
+    if (!fn) return false;
+    fn();
+    return true;
+  }
+  releaseAll() {
+    for (const fn of Array.from(this.waiters.values())) {
+      fn();
+    }
+    this.waiters.clear();
+  }
+};
+
 // src/explicit-speaker-tags.ts
 var LUMIA_OOC_SPEAKER_ID = "__chat_voice_lumia_ooc__";
 function explicitSpeakerTagRules(settings) {
@@ -143068,7 +143132,7 @@ function setup(ctx) {
     updatePlaybackButtons();
     return playback.persistenceState === "pending";
   }
-  async function playDecodedBuffer(playback, segment, volume, onStart) {
+  async function playDecodedBuffer(playback, segment, volume, onStart, onRms) {
     if (playback.controller.signal.aborted) throw new DOMException("Playback stopped.", "AbortError");
     const buffer = segment.decodedBuffer ?? await playback.context.decodeAudioData(segment.data.slice(0));
     if (playback.controller.signal.aborted) throw new DOMException("Playback stopped.", "AbortError");
@@ -143079,8 +143143,10 @@ function setup(ctx) {
       source.buffer = buffer;
       source.connect(gain);
       gain.connect(playback.context.destination);
+      const stopRms = onRms ? attachRmsAnalyser(playback.context, gain, onRms, 40) : null;
       playback.source = source;
       const abort = () => {
+        stopRms?.();
         try {
           source.stop();
         } catch {
@@ -143089,6 +143155,7 @@ function setup(ctx) {
       };
       playback.controller.signal.addEventListener("abort", abort, { once: true });
       source.onended = () => {
+        stopRms?.();
         playback.controller.signal.removeEventListener("abort", abort);
         playback.source = null;
         resolve();
@@ -143163,7 +143230,7 @@ function setup(ctx) {
       return attachment.type === "audio" && (attachment.swipe_id === void 0 || attachment.swipe_id === message.swipe_id);
     });
   }
-  async function playMessage(messageId, nativeRegenerationAction = false, automatic = false, expectedSwipe) {
+  async function playMessage(messageId, nativeRegenerationAction = false, automatic = false, expectedSwipe, limelightOptions) {
     stopSoundPreview();
     if (activePlayback?.messageId === messageId) {
       if (automatic) return;
@@ -144594,7 +144661,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           }
           if (previousAudioEndedAt !== null) appendSpeakerDebugLog(`Sound timing: gap before ${kind}=${Math.max(0, now - previousAudioEndedAt)}ms (callback-to-scheduling estimate).`);
         };
-        const playMeasured = async (segment, kind) => {
+        const playMeasured = async (segment, kind, speaker) => {
+          const onRms = kind === "voice" && speaker ? (rms) => emitCustomVoiceEvent(ctx.events, "custom_voice:audio-frame", { speaker, rms }) : void 0;
           await playDecodedBuffer(playback, segment, preferences.volume, () => {
             playbackStarted(kind);
             const buffer = segment.decodedBuffer;
@@ -144602,10 +144670,29 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             const start = audioContext.currentTime;
             timelineOrigin ??= start;
             capturedTimeline.push({ channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: segment.normalizationGain ?? 1, startSeconds: start, endSeconds: start + buffer.duration });
-          });
+          }, onRms);
           previousAudioEndedAt = Date.now();
         };
+        emitCustomVoiceEvent(ctx.events, "custom_voice:playback-plan", {
+          messageId,
+          segments: plan.map((seg, idx) => {
+            const isNarrator = !seg.voice || seg.voice === activeChat?.narratorVoice;
+            return {
+              index: idx,
+              speaker: seg.voice || "narrator",
+              text: seg.text,
+              isNarrator,
+              estimatedDurationMs: Math.max(400, Math.round(seg.text.length * 55))
+            };
+          })
+        });
         for (let index = 0; index < plan.length; index += 1) {
+          const isNarratorSeg = !plan[index].voice || plan[index].voice === activeChat?.narratorVoice;
+          if (limelightOptions?.skipNarrator && isNarratorSeg) continue;
+          if (limelightOptions?.manualSegmentAdvance) {
+            await limelightGate.waitFor(messageId, index, playback.controller.signal);
+            if (playback.controller.signal.aborted) break;
+          }
           const events = selectEventsAt(index);
           if (events.length) selectedEvents.set(index, events);
           const current = await playBoundaryThenWaitForVoice(events, (event) => playMeasured(event, "event"), processed[index]);
@@ -144636,7 +144723,15 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           );
           if (index === 0) appendSpeakerDebugLog(`Time from playback setup to first audio dispatch: ${Date.now() - playbackSetupFinishedAt}ms (includes speaker review, tag placement and buffering).`);
           setStatus(`Playing ${index + 1} of ${plan.length} voice segment${plan.length === 1 ? "" : "s"}\u2026`);
-          await playMeasured(current.segment, "voice");
+          const speakerId = plan[index].voice || "narrator";
+          const durationMs = current.segment.decodedBuffer ? Math.round(current.segment.decodedBuffer.duration * 1e3) : Math.max(400, Math.round(plan[index].text.length * 55));
+          emitCustomVoiceEvent(ctx.events, "custom_voice:segment-start", {
+            messageId,
+            index,
+            speaker: speakerId,
+            durationMs
+          });
+          await playMeasured(current.segment, "voice", speakerId);
         }
         const lastEvents = selectEventsAt(plan.length);
         if (lastEvents.length) selectedEvents.set(plan.length, lastEvents);
@@ -144701,6 +144796,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           await playback.context.close().catch(() => void 0);
           updatePlaybackButtons();
         }
+        emitCustomVoiceEvent(ctx.events, "custom_voice:playback-end", {
+          messageId,
+          reason: playback.controller.signal.aborted ? "stopped" : "completed"
+        });
       }
     } finally {
       if (startupToken !== null) playbackStartup.finish(startupToken);
@@ -146773,6 +146872,17 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   });
   savedUserControlObserver.observe(hostDocument.body, { childList: true, subtree: true });
   ensureSavedUserBubbleControls();
+  const limelightGate = new ManualSegmentGate();
+  const unsubscribeLimelightPlayMessage = ctx.events.on("custom_voice:play-message", (rawPayload) => {
+    const payload = rawPayload;
+    if (!payload?.messageId) return;
+    void playMessage(payload.messageId, false, false, void 0, payload);
+  });
+  const unsubscribeLimelightPlaySegment = ctx.events.on("custom_voice:play-segment", (rawPayload) => {
+    const payload = rawPayload;
+    if (!payload?.messageId || typeof payload.index !== "number") return;
+    limelightGate.release(payload.messageId, payload.index);
+  });
   const unsubscribeChatSwitched = ctx.events.on("CHAT_SWITCHED", (rawPayload) => {
     const switchedChatId = rawPayload?.chatId ?? null;
     autoPlaybackEpoch += 1;
@@ -146871,6 +146981,9 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     flushSave();
     if (saveTimer) clearTimeout(saveTimer);
     unsubscribeActivate();
+    limelightGate.releaseAll();
+    unsubscribeLimelightPlayMessage();
+    unsubscribeLimelightPlaySegment();
     unsubscribeChatSwitched();
     unsubscribeMessageRendered();
     unsubscribeGenerationEnded();

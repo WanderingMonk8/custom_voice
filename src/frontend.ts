@@ -13,6 +13,7 @@ import { favoriteGenderOptions } from './favorite-gender'
 import { combinedSpeechSpeed, readSpeechSpeedOffset, readSpeechSpeedOffsets, speechSpeedKey } from './speech-speed'
 import { combinedSpeechVolume, readSpeechVolume, readSpeechVolumes } from './speech-volume'
 import { applyPronunciationRules, convertRespellingToPhonemes, parsePronunciationRules } from './pronunciation'
+import { attachRmsAnalyser, emitCustomVoiceEvent, ManualSegmentGate, type LimelightPlayMessageOptions } from './limelight-bridge'
 import { applyExplicitSpeakerTags, LUMIA_OOC_SPEAKER_ID } from './explicit-speaker-tags'
 import { ProgressiveWavBacklog, ProgressiveWavDecoder, progressiveWavChunkSchedule } from './progressive-wav'
 import { selectSoundLibraryTab } from './sound-library-tabs'
@@ -4456,6 +4457,7 @@ export function setup(ctx: SpindleFrontendContext) {
     segment: SynthesizedVoiceSegment,
     volume: number,
     onStart?: () => void,
+    onRms?: (rms: number) => void,
   ): Promise<AudioBuffer> {
     if (playback.controller.signal.aborted) throw new DOMException('Playback stopped.', 'AbortError')
     const buffer = segment.decodedBuffer
@@ -4468,13 +4470,16 @@ export function setup(ctx: SpindleFrontendContext) {
       source.buffer = buffer
       source.connect(gain)
       gain.connect(playback.context.destination)
+      const stopRms = onRms ? attachRmsAnalyser(playback.context, gain, onRms, 40) : null
       playback.source = source
       const abort = () => {
+        stopRms?.()
         try { source.stop() } catch { /* already stopped */ }
         reject(new DOMException('Playback stopped.', 'AbortError'))
       }
       playback.controller.signal.addEventListener('abort', abort, { once: true })
       source.onended = () => {
+        stopRms?.()
         playback.controller.signal.removeEventListener('abort', abort)
         playback.source = null
         resolve()
@@ -4568,7 +4573,13 @@ export function setup(ctx: SpindleFrontendContext) {
     })
   }
 
-  async function playMessage(messageId: string, nativeRegenerationAction = false, automatic = false, expectedSwipe?: AutoplaySwipeSnapshot): Promise<void> {
+  async function playMessage(
+    messageId: string,
+    nativeRegenerationAction = false,
+    automatic = false,
+    expectedSwipe?: AutoplaySwipeSnapshot,
+    limelightOptions?: LimelightPlayMessageOptions,
+  ): Promise<void> {
     stopSoundPreview()
     if (activePlayback?.messageId === messageId) {
       if (automatic) return
@@ -6076,7 +6087,10 @@ export function setup(ctx: SpindleFrontendContext) {
         if (!firstSoundStarted) { firstSoundStarted = true; appendSpeakerDebugLog(`Sound timing: first ${kind} audio scheduled ${now - playbackSetupFinishedAt}ms after playback setup.`) }
         if (previousAudioEndedAt !== null) appendSpeakerDebugLog(`Sound timing: gap before ${kind}=${Math.max(0, now - previousAudioEndedAt)}ms (callback-to-scheduling estimate).`)
       }
-      const playMeasured = async (segment: SynthesizedVoiceSegment, kind: string) => {
+      const playMeasured = async (segment: SynthesizedVoiceSegment, kind: string, speaker?: string) => {
+        const onRms = kind === 'voice' && speaker
+          ? (rms: number) => emitCustomVoiceEvent(ctx.events, 'custom_voice:audio-frame', { speaker, rms })
+          : undefined
         await playDecodedBuffer(playback, segment, preferences.volume, () => {
           playbackStarted(kind)
           const buffer = segment.decodedBuffer
@@ -6084,11 +6098,31 @@ export function setup(ctx: SpindleFrontendContext) {
           const start = audioContext.currentTime
           timelineOrigin ??= start
           capturedTimeline.push({ channels: copyPlaybackChannels(Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel))), sampleRate: buffer.sampleRate, gain: segment.normalizationGain ?? 1, startSeconds: start, endSeconds: start + buffer.duration })
-        })
+        }, onRms)
         previousAudioEndedAt = Date.now()
       }
 
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-plan', {
+        messageId,
+        segments: plan.map((seg, idx) => {
+          const isNarrator = !seg.voice || seg.voice === activeChat?.narratorVoice
+          return {
+            index: idx,
+            speaker: seg.voice || 'narrator',
+            text: seg.text,
+            isNarrator,
+            estimatedDurationMs: Math.max(400, Math.round(seg.text.length * 55)),
+          }
+        }),
+      })
+
       for (let index = 0; index < plan.length; index += 1) {
+        const isNarratorSeg = !plan[index].voice || plan[index].voice === activeChat?.narratorVoice
+        if (limelightOptions?.skipNarrator && isNarratorSeg) continue
+        if (limelightOptions?.manualSegmentAdvance) {
+          await limelightGate.waitFor(messageId, index, playback.controller.signal)
+          if (playback.controller.signal.aborted) break
+        }
         const events = selectEventsAt(index)
         if (events.length) selectedEvents.set(index, events)
         const current = await playBoundaryThenWaitForVoice(events, event => playMeasured(event, 'event'), processed[index])
@@ -6120,7 +6154,17 @@ export function setup(ctx: SpindleFrontendContext) {
         )
         if (index === 0) appendSpeakerDebugLog(`Time from playback setup to first audio dispatch: ${Date.now() - playbackSetupFinishedAt}ms (includes speaker review, tag placement and buffering).`)
         setStatus(`Playing ${index + 1} of ${plan.length} voice segment${plan.length === 1 ? '' : 's'}…`)
-        await playMeasured(current.segment, 'voice')
+        const speakerId = plan[index].voice || 'narrator'
+        const durationMs = current.segment.decodedBuffer
+          ? Math.round(current.segment.decodedBuffer.duration * 1000)
+          : Math.max(400, Math.round(plan[index].text.length * 55))
+        emitCustomVoiceEvent(ctx.events, 'custom_voice:segment-start', {
+          messageId,
+          index,
+          speaker: speakerId,
+          durationMs,
+        })
+        await playMeasured(current.segment, 'voice', speakerId)
       }
       const lastEvents = selectEventsAt(plan.length)
       if (lastEvents.length) selectedEvents.set(plan.length, lastEvents)
@@ -6187,6 +6231,10 @@ export function setup(ctx: SpindleFrontendContext) {
         await playback.context.close().catch(() => undefined)
         updatePlaybackButtons()
       }
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-end', {
+        messageId,
+        reason: playback.controller.signal.aborted ? 'stopped' : 'completed',
+      })
     }
     } finally {
       if (startupToken !== null) playbackStartup.finish(startupToken)
@@ -8306,6 +8354,18 @@ export function setup(ctx: SpindleFrontendContext) {
   savedUserControlObserver.observe(hostDocument.body, { childList: true, subtree: true })
   ensureSavedUserBubbleControls()
 
+  const limelightGate = new ManualSegmentGate()
+  const unsubscribeLimelightPlayMessage = ctx.events.on('custom_voice:play-message' as never, (rawPayload: unknown) => {
+    const payload = rawPayload as LimelightPlayMessageOptions | undefined
+    if (!payload?.messageId) return
+    void playMessage(payload.messageId, false, false, undefined, payload)
+  })
+  const unsubscribeLimelightPlaySegment = ctx.events.on('custom_voice:play-segment' as never, (rawPayload: unknown) => {
+    const payload = rawPayload as { messageId?: string; index?: number } | undefined
+    if (!payload?.messageId || typeof payload.index !== 'number') return
+    limelightGate.release(payload.messageId, payload.index)
+  })
+
   const unsubscribeChatSwitched = ctx.events.on('CHAT_SWITCHED', (rawPayload: unknown) => {
     const switchedChatId = (rawPayload as { chatId?: string | null })?.chatId ?? null
     autoPlaybackEpoch += 1
@@ -8395,6 +8455,9 @@ export function setup(ctx: SpindleFrontendContext) {
     flushSave()
     if (saveTimer) clearTimeout(saveTimer)
     unsubscribeActivate()
+    limelightGate.releaseAll()
+    unsubscribeLimelightPlayMessage()
+    unsubscribeLimelightPlaySegment()
     unsubscribeChatSwitched()
     unsubscribeMessageRendered()
     unsubscribeGenerationEnded()
