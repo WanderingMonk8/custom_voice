@@ -143291,6 +143291,8 @@ function setup(ctx) {
           segments: cached.map((c) => ({
             index: c.index,
             speaker: c.speaker,
+            speakerId: c.speakerId ?? c.speaker,
+            speakerName: c.speakerName ?? c.speaker,
             text: c.text,
             isNarrator: false,
             estimatedDurationMs: c.durationMs
@@ -143313,6 +143315,8 @@ function setup(ctx) {
             messageId,
             index: clip.index,
             speaker: clip.speaker,
+            speakerId: clip.speakerId ?? clip.speaker,
+            speakerName: clip.speakerName ?? clip.speaker,
             durationMs
           });
           const onRms = (rms) => emitCustomVoiceEvent(ctx.events, "custom_voice:audio-frame", { speaker: clip.speaker, rms });
@@ -144948,6 +144952,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             rememberLimelightClip(cacheKey, {
               index,
               speaker: speakerId,
+              speakerId: meta.speakerId,
+              speakerName: meta.speakerName,
               text: plan[index].text,
               durationMs,
               data: current.segment.data.slice(0),

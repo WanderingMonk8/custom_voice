@@ -4565,6 +4565,8 @@ export function setup(ctx: SpindleFrontendContext) {
   interface LimelightCachedClip {
     index: number
     speaker: string
+    speakerId?: string
+    speakerName?: string
     text: string
     durationMs: number
     data: ArrayBuffer
@@ -4634,6 +4636,8 @@ export function setup(ctx: SpindleFrontendContext) {
           segments: cached.map(c => ({
             index: c.index,
             speaker: c.speaker,
+            speakerId: c.speakerId ?? c.speaker,
+            speakerName: c.speakerName ?? c.speaker,
             text: c.text,
             isNarrator: false,
             estimatedDurationMs: c.durationMs,
@@ -4656,6 +4660,8 @@ export function setup(ctx: SpindleFrontendContext) {
             messageId,
             index: clip.index,
             speaker: clip.speaker,
+            speakerId: clip.speakerId ?? clip.speaker,
+            speakerName: clip.speakerName ?? clip.speaker,
             durationMs,
           })
           const onRms = (rms: number) => emitCustomVoiceEvent(ctx.events, 'custom_voice:audio-frame', { speaker: clip.speaker, rms })
@@ -6380,6 +6386,8 @@ export function setup(ctx: SpindleFrontendContext) {
           rememberLimelightClip(cacheKey, {
             index,
             speaker: speakerId,
+            speakerId: meta.speakerId,
+            speakerName: meta.speakerName,
             text: plan[index].text,
             durationMs,
             data: current.segment.data.slice(0),
