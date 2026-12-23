@@ -144869,13 +144869,13 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           previousAudioEndedAt = Date.now();
         };
         const resolvedNarratorVoice = config.narratorVoice || activeChat?.narratorVoice || defaultNarratorVoice || "";
-        const resolveSpeakerMeta = (seg) => {
-          const sid = seg.speakerId ?? "";
-          const cleaned = sid.replace(/^(unconfigured|ghost|cast):/i, "").trim();
+        const resolveSpeakerMeta = (seg, segIdx) => {
+          const attributed = (segIdx !== void 0 ? matchingSegments[segIdx]?.speakerId : null) ?? seg.speakerId ?? "";
+          const cleaned = attributed.replace(/^(unconfigured|ghost|cast):/i, "").trim();
           const castList = activeChat?.characters;
-          const castMatch = castList?.find((c) => c.id === sid);
+          const castMatch = castList?.find((c) => c.id === attributed);
           return {
-            speakerId: sid || seg.voice || "narrator",
+            speakerId: attributed || seg.voice || "narrator",
             speakerName: castMatch?.name || cleaned || seg.voice || "narrator"
           };
         };
@@ -144883,7 +144883,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           messageId,
           segments: plan.map((seg, idx) => {
             const isNarrator = !seg.voice || Boolean(resolvedNarratorVoice) && seg.voice === resolvedNarratorVoice;
-            const meta = resolveSpeakerMeta(seg);
+            const meta = resolveSpeakerMeta(seg, idx);
             return {
               index: idx,
               speaker: seg.voice || "narrator",
@@ -144933,7 +144933,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           if (index === 0) appendSpeakerDebugLog(`Time from playback setup to first audio dispatch: ${Date.now() - playbackSetupFinishedAt}ms (includes speaker review, tag placement and buffering).`);
           setStatus(`Playing ${index + 1} of ${plan.length} voice segment${plan.length === 1 ? "" : "s"}\u2026`);
           const speakerId = plan[index].voice || "narrator";
-          const meta = resolveSpeakerMeta(plan[index]);
+          const meta = resolveSpeakerMeta(plan[index], index);
           const durationMs = current.segment.decodedBuffer ? Math.round(current.segment.decodedBuffer.duration * 1e3) : Math.max(400, Math.round(plan[index].text.length * 55));
           emitCustomVoiceEvent(ctx.events, "custom_voice:segment-start", {
             messageId,
