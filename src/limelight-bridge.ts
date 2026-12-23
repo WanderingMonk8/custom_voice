@@ -73,10 +73,14 @@ export function attachRmsAnalyser(
  */
 export class ManualSegmentGate {
   private waiters = new Map<string, () => void>();
+  private released = new Set<string>();
 
   waitFor(messageId: string, index: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return Promise.resolve();
     const key = `${messageId}\u0000${index}`;
+    if (this.released.delete(key)) {
+      return Promise.resolve();
+    }
     return new Promise<void>((resolve) => {
       const finish = () => {
         this.waiters.delete(key);
@@ -91,8 +95,16 @@ export class ManualSegmentGate {
   release(messageId: string, index: number): boolean {
     const key = `${messageId}\u0000${index}`;
     const fn = this.waiters.get(key);
-    if (!fn) return false;
-    fn();
+    if (fn) {
+      fn();
+      return true;
+    }
+    // Remember early releases (e.g. fired synchronously during playback-plan)
+    if (this.released.size > 256) {
+      const first = this.released.values().next().value;
+      if (first !== undefined) this.released.delete(first);
+    }
+    this.released.add(key);
     return true;
   }
 
@@ -101,5 +113,6 @@ export class ManualSegmentGate {
       fn();
     }
     this.waiters.clear();
+    this.released.clear();
   }
 }

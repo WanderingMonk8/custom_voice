@@ -138445,9 +138445,13 @@ function attachRmsAnalyser(context, source, onRms, intervalMs = 40) {
 }
 var ManualSegmentGate = class {
   waiters = /* @__PURE__ */ new Map();
+  released = /* @__PURE__ */ new Set();
   waitFor(messageId, index, signal) {
     if (signal?.aborted) return Promise.resolve();
     const key = `${messageId}\0${index}`;
+    if (this.released.delete(key)) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       const finish = () => {
         this.waiters.delete(key);
@@ -138461,8 +138465,15 @@ var ManualSegmentGate = class {
   release(messageId, index) {
     const key = `${messageId}\0${index}`;
     const fn = this.waiters.get(key);
-    if (!fn) return false;
-    fn();
+    if (fn) {
+      fn();
+      return true;
+    }
+    if (this.released.size > 256) {
+      const first = this.released.values().next().value;
+      if (first !== void 0) this.released.delete(first);
+    }
+    this.released.add(key);
     return true;
   }
   releaseAll() {
@@ -138470,6 +138481,7 @@ var ManualSegmentGate = class {
       fn();
     }
     this.waiters.clear();
+    this.released.clear();
   }
 };
 
