@@ -143233,6 +143233,184 @@ function setup(ctx) {
       );
     }
   }
+  const limelightCachedClips = /* @__PURE__ */ new Map();
+  function rememberLimelightClip(cacheKey, clip) {
+    const existing = limelightCachedClips.get(cacheKey) ?? [];
+    const idx = existing.findIndex((item) => item.index === clip.index);
+    if (idx >= 0) existing[idx] = clip;
+    else existing.push(clip);
+    existing.sort((a, b) => a.index - b.index);
+    if (!limelightCachedClips.has(cacheKey) && limelightCachedClips.size >= 20) {
+      const oldest = limelightCachedClips.keys().next().value;
+      if (oldest !== void 0) limelightCachedClips.delete(oldest);
+    }
+    limelightCachedClips.set(cacheKey, existing);
+  }
+  function findSavedAudioAttachmentId(message) {
+    const attachments = message.extra?.attachments;
+    if (!Array.isArray(attachments)) return null;
+    const found = attachments.find((candidate) => {
+      if (!candidate || typeof candidate !== "object") return false;
+      const att = candidate;
+      return att.type === "audio" && typeof att.image_id === "string" && att.image_id.length > 0 && (att.swipe_id === void 0 || att.swipe_id === message.swipe_id);
+    });
+    return found?.image_id ?? null;
+  }
+  async function tryPlayLimelightSavedAudio(chatId, message, limelightOptions) {
+    const messageId = message.id;
+    const cacheKey = `${chatId}\0${messageId}\0${message.swipe_id ?? 0}`;
+    const cached = limelightCachedClips.get(cacheKey);
+    const contextClass = window.AudioContext ?? window.webkitAudioContext;
+    if (!contextClass) return false;
+    if (cached && cached.length > 0) {
+      const controller2 = new AbortController();
+      const audioContext2 = new contextClass();
+      let finishAudible2 = () => {
+      };
+      const audibleDone2 = new Promise((resolve) => {
+        finishAudible2 = resolve;
+      });
+      const playback2 = {
+        messageId,
+        controller: controller2,
+        synthesisController: null,
+        context: audioContext2,
+        source: null,
+        persistenceState: "disabled",
+        persistenceError: null,
+        playbackStopped: false,
+        playbackFinished: false,
+        audibleDone: audibleDone2,
+        finishAudible: finishAudible2
+      };
+      activePlayback = playback2;
+      try {
+        if (audioContext2.state === "suspended") await audioContext2.resume();
+        emitCustomVoiceEvent(ctx.events, "custom_voice:playback-plan", {
+          messageId,
+          segments: cached.map((c) => ({
+            index: c.index,
+            speaker: c.speaker,
+            text: c.text,
+            isNarrator: false,
+            estimatedDurationMs: c.durationMs
+          }))
+        });
+        for (const clip of cached) {
+          if (controller2.signal.aborted) break;
+          if (limelightOptions.manualSegmentAdvance) {
+            await limelightGate.waitFor(messageId, clip.index, controller2.signal);
+            if (controller2.signal.aborted) break;
+          }
+          const decoded = await audioContext2.decodeAudioData(clip.data.slice(0));
+          const seg = {
+            data: clip.data.slice(0),
+            mime: clip.mime,
+            decodedBuffer: decoded
+          };
+          const durationMs = Math.round(decoded.duration * 1e3);
+          emitCustomVoiceEvent(ctx.events, "custom_voice:segment-start", {
+            messageId,
+            index: clip.index,
+            speaker: clip.speaker,
+            durationMs
+          });
+          const onRms = (rms) => emitCustomVoiceEvent(ctx.events, "custom_voice:audio-frame", { speaker: clip.speaker, rms });
+          await playDecodedBuffer(playback2, seg, 1, void 0, onRms);
+        }
+        playback2.playbackFinished = true;
+        emitCustomVoiceEvent(ctx.events, "custom_voice:playback-end", { messageId, reason: controller2.signal.aborted ? "stopped" : "completed" });
+      } catch {
+        emitCustomVoiceEvent(ctx.events, "custom_voice:playback-end", { messageId, reason: "error" });
+      } finally {
+        finishAudible2();
+        if (activePlayback === playback2) activePlayback = null;
+        try {
+          await audioContext2.close();
+        } catch {
+        }
+      }
+      setStatus("Replaying saved Limelight voice audio\u2026", "saved");
+      return true;
+    }
+    const attachmentId = findSavedAudioAttachmentId(message);
+    if (!attachmentId) return false;
+    let audioBytes = null;
+    const urls = [
+      `/api/v1/images/${encodeURIComponent(attachmentId)}`,
+      `/api/v1/media/${encodeURIComponent(attachmentId)}`,
+      `/api/v1/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { credentials: "same-origin" });
+        if (res.ok) {
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength > 0) {
+            audioBytes = buf;
+            break;
+          }
+        }
+      } catch {
+      }
+    }
+    if (!audioBytes) return false;
+    const controller = new AbortController();
+    const audioContext = new contextClass();
+    let finishAudible = () => {
+    };
+    const audibleDone = new Promise((resolve) => {
+      finishAudible = resolve;
+    });
+    const playback = {
+      messageId,
+      controller,
+      synthesisController: null,
+      context: audioContext,
+      source: null,
+      persistenceState: "disabled",
+      persistenceError: null,
+      playbackStopped: false,
+      playbackFinished: false,
+      audibleDone,
+      finishAudible
+    };
+    activePlayback = playback;
+    try {
+      if (audioContext.state === "suspended") await audioContext.resume();
+      const decoded = await audioContext.decodeAudioData(audioBytes.slice(0));
+      const durationMs = Math.round(decoded.duration * 1e3);
+      emitCustomVoiceEvent(ctx.events, "custom_voice:playback-plan", {
+        messageId,
+        segments: [{ index: 0, speaker: "primary", text: message.content, isNarrator: false, estimatedDurationMs: durationMs }]
+      });
+      if (limelightOptions.manualSegmentAdvance) {
+        await limelightGate.waitFor(messageId, 0, controller.signal);
+        if (controller.signal.aborted) return true;
+      }
+      emitCustomVoiceEvent(ctx.events, "custom_voice:segment-start", {
+        messageId,
+        index: 0,
+        speaker: "primary",
+        durationMs
+      });
+      const onRms = (rms) => emitCustomVoiceEvent(ctx.events, "custom_voice:audio-frame", { speaker: "primary", rms });
+      await playDecodedBuffer(playback, { data: audioBytes.slice(0), mime: "audio/wav", decodedBuffer: decoded }, 1, void 0, onRms);
+      playback.playbackFinished = true;
+      emitCustomVoiceEvent(ctx.events, "custom_voice:playback-end", { messageId, reason: controller.signal.aborted ? "stopped" : "completed" });
+    } catch {
+      emitCustomVoiceEvent(ctx.events, "custom_voice:playback-end", { messageId, reason: "error" });
+    } finally {
+      finishAudible();
+      if (activePlayback === playback) activePlayback = null;
+      try {
+        await audioContext.close();
+      } catch {
+      }
+    }
+    setStatus("Replaying saved voice attachment\u2026", "saved");
+    return true;
+  }
   function hasSavedAudioForCurrentSwipe(message) {
     const attachments = message.extra?.attachments;
     if (!Array.isArray(attachments)) return false;
@@ -143288,6 +143466,10 @@ function setup(ctx) {
         return;
       }
       if (automatic) cancelPreviousWork();
+      if (limelightOptions?.preferSavedAudio && !message.is_user) {
+        const replayed = await tryPlayLimelightSavedAudio(requestedChatId, message, limelightOptions);
+        if (replayed) return;
+      }
       const regeneratingSavedAudio = !message.is_user && (nativeRegenerationAction || !automatic && hasSavedAudioForCurrentSwipe(message));
       if (regeneratingSavedAudio) {
         const { confirmed } = await ctx.ui.showConfirm({
@@ -144745,6 +144927,17 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
             speaker: speakerId,
             durationMs
           });
+          if (limelightOptions && current.segment.data && current.segment.data.byteLength > 0) {
+            const cacheKey = `${requestedChatId}\0${messageId}\0${message.swipe_id ?? 0}`;
+            rememberLimelightClip(cacheKey, {
+              index,
+              speaker: speakerId,
+              text: plan[index].text,
+              durationMs,
+              data: current.segment.data.slice(0),
+              mime: current.segment.mime || "audio/mpeg"
+            });
+          }
           await playMeasured(current.segment, "voice", speakerId);
         }
         const lastEvents = selectEventsAt(plan.length);

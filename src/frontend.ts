@@ -4562,6 +4562,194 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
 
+  interface LimelightCachedClip {
+    index: number
+    speaker: string
+    text: string
+    durationMs: number
+    data: ArrayBuffer
+    mime: string
+  }
+  const limelightCachedClips = new Map<string, LimelightCachedClip[]>()
+
+  function rememberLimelightClip(cacheKey: string, clip: LimelightCachedClip): void {
+    const existing = limelightCachedClips.get(cacheKey) ?? []
+    const idx = existing.findIndex(item => item.index === clip.index)
+    if (idx >= 0) existing[idx] = clip
+    else existing.push(clip)
+    existing.sort((a, b) => a.index - b.index)
+    if (!limelightCachedClips.has(cacheKey) && limelightCachedClips.size >= 20) {
+      const oldest = limelightCachedClips.keys().next().value
+      if (oldest !== undefined) limelightCachedClips.delete(oldest)
+    }
+    limelightCachedClips.set(cacheKey, existing)
+  }
+
+  function findSavedAudioAttachmentId(message: PlaybackMessage): string | null {
+    const attachments = message.extra?.attachments
+    if (!Array.isArray(attachments)) return null
+    const found = attachments.find((candidate) => {
+      if (!candidate || typeof candidate !== 'object') return false
+      const att = candidate as SavedAudioAttachment
+      return att.type === 'audio' && typeof att.image_id === 'string' && att.image_id.length > 0
+        && (att.swipe_id === undefined || att.swipe_id === message.swipe_id)
+    }) as SavedAudioAttachment | undefined
+    return found?.image_id ?? null
+  }
+
+  async function tryPlayLimelightSavedAudio(
+    chatId: string,
+    message: PlaybackMessage,
+    limelightOptions: LimelightPlayMessageOptions,
+  ): Promise<boolean> {
+    const messageId = message.id
+    const cacheKey = `${chatId}\u0000${messageId}\u0000${message.swipe_id ?? 0}`
+    const cached = limelightCachedClips.get(cacheKey)
+    const contextClass = window.AudioContext ?? (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!contextClass) return false
+
+    if (cached && cached.length > 0) {
+      const controller = new AbortController()
+      const audioContext = new contextClass()
+      let finishAudible = () => {}
+      const audibleDone = new Promise<void>((resolve) => { finishAudible = resolve })
+      const playback: NonNullable<typeof activePlayback> = {
+        messageId,
+        controller,
+        synthesisController: null,
+        context: audioContext,
+        source: null,
+        persistenceState: 'disabled',
+        persistenceError: null,
+        playbackStopped: false,
+        playbackFinished: false,
+        audibleDone,
+        finishAudible,
+      }
+      activePlayback = playback
+      try {
+        if (audioContext.state === 'suspended') await audioContext.resume()
+        emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-plan', {
+          messageId,
+          segments: cached.map(c => ({
+            index: c.index,
+            speaker: c.speaker,
+            text: c.text,
+            isNarrator: false,
+            estimatedDurationMs: c.durationMs,
+          })),
+        })
+        for (const clip of cached) {
+          if (controller.signal.aborted) break
+          if (limelightOptions.manualSegmentAdvance) {
+            await limelightGate.waitFor(messageId, clip.index, controller.signal)
+            if (controller.signal.aborted) break
+          }
+          const decoded = await audioContext.decodeAudioData(clip.data.slice(0))
+          const seg: SynthesizedVoiceSegment = {
+            data: clip.data.slice(0),
+            mime: clip.mime,
+            decodedBuffer: decoded,
+          }
+          const durationMs = Math.round(decoded.duration * 1000)
+          emitCustomVoiceEvent(ctx.events, 'custom_voice:segment-start', {
+            messageId,
+            index: clip.index,
+            speaker: clip.speaker,
+            durationMs,
+          })
+          const onRms = (rms: number) => emitCustomVoiceEvent(ctx.events, 'custom_voice:audio-frame', { speaker: clip.speaker, rms })
+          await playDecodedBuffer(playback, seg, 1, undefined, onRms)
+        }
+        playback.playbackFinished = true
+        emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-end', { messageId, reason: controller.signal.aborted ? 'stopped' : 'completed' })
+      } catch {
+        emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-end', { messageId, reason: 'error' })
+      } finally {
+        finishAudible()
+        if (activePlayback === playback) activePlayback = null
+        try { await audioContext.close() } catch { /* ignore */ }
+      }
+      setStatus('Replaying saved Limelight voice audio…', 'saved')
+      return true
+    }
+
+    const attachmentId = findSavedAudioAttachmentId(message)
+    if (!attachmentId) return false
+
+    let audioBytes: ArrayBuffer | null = null
+    const urls = [
+      `/api/v1/images/${encodeURIComponent(attachmentId)}`,
+      `/api/v1/media/${encodeURIComponent(attachmentId)}`,
+      `/api/v1/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    ]
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { credentials: 'same-origin' })
+        if (res.ok) {
+          const buf = await res.arrayBuffer()
+          if (buf.byteLength > 0) {
+            audioBytes = buf
+            break
+          }
+        }
+      } catch {
+        // Try next endpoint
+      }
+    }
+    if (!audioBytes) return false
+
+    const controller = new AbortController()
+    const audioContext = new contextClass()
+    let finishAudible = () => {}
+    const audibleDone = new Promise<void>((resolve) => { finishAudible = resolve })
+    const playback: NonNullable<typeof activePlayback> = {
+      messageId,
+      controller,
+      synthesisController: null,
+      context: audioContext,
+      source: null,
+      persistenceState: 'disabled',
+      persistenceError: null,
+      playbackStopped: false,
+      playbackFinished: false,
+      audibleDone,
+      finishAudible,
+    }
+    activePlayback = playback
+    try {
+      if (audioContext.state === 'suspended') await audioContext.resume()
+      const decoded = await audioContext.decodeAudioData(audioBytes.slice(0))
+      const durationMs = Math.round(decoded.duration * 1000)
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-plan', {
+        messageId,
+        segments: [{ index: 0, speaker: 'primary', text: message.content, isNarrator: false, estimatedDurationMs: durationMs }],
+      })
+      if (limelightOptions.manualSegmentAdvance) {
+        await limelightGate.waitFor(messageId, 0, controller.signal)
+        if (controller.signal.aborted) return true
+      }
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:segment-start', {
+        messageId,
+        index: 0,
+        speaker: 'primary',
+        durationMs,
+      })
+      const onRms = (rms: number) => emitCustomVoiceEvent(ctx.events, 'custom_voice:audio-frame', { speaker: 'primary', rms })
+      await playDecodedBuffer(playback, { data: audioBytes.slice(0), mime: 'audio/wav', decodedBuffer: decoded }, 1, undefined, onRms)
+      playback.playbackFinished = true
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-end', { messageId, reason: controller.signal.aborted ? 'stopped' : 'completed' })
+    } catch {
+      emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-end', { messageId, reason: 'error' })
+    } finally {
+      finishAudible()
+      if (activePlayback === playback) activePlayback = null
+      try { await audioContext.close() } catch { /* ignore */ }
+    }
+    setStatus('Replaying saved voice attachment…', 'saved')
+    return true
+  }
+
   function hasSavedAudioForCurrentSwipe(message: PlaybackMessage): boolean {
     const attachments = message.extra?.attachments
     if (!Array.isArray(attachments)) return false
@@ -4624,6 +4812,11 @@ export function setup(ctx: SpindleFrontendContext) {
       return
     }
     if (automatic) cancelPreviousWork()
+
+    if (limelightOptions?.preferSavedAudio && !message.is_user) {
+      const replayed = await tryPlayLimelightSavedAudio(requestedChatId, message, limelightOptions)
+      if (replayed) return
+    }
 
     const regeneratingSavedAudio = !message.is_user
       && (nativeRegenerationAction || (!automatic && hasSavedAudioForCurrentSwipe(message)))
@@ -6166,6 +6359,17 @@ export function setup(ctx: SpindleFrontendContext) {
           speaker: speakerId,
           durationMs,
         })
+        if (limelightOptions && current.segment.data && current.segment.data.byteLength > 0) {
+          const cacheKey = `${requestedChatId}\u0000${messageId}\u0000${message.swipe_id ?? 0}`
+          rememberLimelightClip(cacheKey, {
+            index,
+            speaker: speakerId,
+            text: plan[index].text,
+            durationMs,
+            data: current.segment.data.slice(0),
+            mime: current.segment.mime || 'audio/mpeg',
+          })
+        }
         await playMeasured(current.segment, 'voice', speakerId)
       }
       const lastEvents = selectEventsAt(plan.length)

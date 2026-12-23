@@ -10,6 +10,7 @@ export interface LimelightPlayMessageOptions {
   messageId: string;
   skipNarrator?: boolean;
   manualSegmentAdvance?: boolean;
+  preferSavedAudio?: boolean;
 }
 
 export interface LimelightEmitterLike {
