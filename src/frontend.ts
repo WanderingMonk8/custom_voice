@@ -6297,13 +6297,26 @@ export function setup(ctx: SpindleFrontendContext) {
       }
 
       const resolvedNarratorVoice = config.narratorVoice || activeChat?.narratorVoice || defaultNarratorVoice || ''
+      const resolveSpeakerMeta = (seg: { voice?: string; speakerId?: string | null }) => {
+        const sid = seg.speakerId ?? ''
+        const cleaned = sid.replace(/^(unconfigured|ghost|cast):/i, '').trim()
+        const castList = (activeChat as { characters?: Array<{ id?: string; name?: string }> } | null)?.characters
+        const castMatch = castList?.find(c => c.id === sid)
+        return {
+          speakerId: sid || seg.voice || 'narrator',
+          speakerName: castMatch?.name || cleaned || seg.voice || 'narrator',
+        }
+      }
       emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-plan', {
         messageId,
         segments: plan.map((seg, idx) => {
           const isNarrator = !seg.voice || (Boolean(resolvedNarratorVoice) && seg.voice === resolvedNarratorVoice)
+          const meta = resolveSpeakerMeta(seg as { voice?: string; speakerId?: string | null })
           return {
             index: idx,
             speaker: seg.voice || 'narrator',
+            speakerId: meta.speakerId,
+            speakerName: meta.speakerName,
             text: seg.text,
             isNarrator,
             estimatedDurationMs: Math.max(400, Math.round(seg.text.length * 55)),
@@ -6350,6 +6363,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (index === 0) appendSpeakerDebugLog(`Time from playback setup to first audio dispatch: ${Date.now() - playbackSetupFinishedAt}ms (includes speaker review, tag placement and buffering).`)
         setStatus(`Playing ${index + 1} of ${plan.length} voice segment${plan.length === 1 ? '' : 's'}…`)
         const speakerId = plan[index].voice || 'narrator'
+        const meta = resolveSpeakerMeta(plan[index] as { voice?: string; speakerId?: string | null })
         const durationMs = current.segment.decodedBuffer
           ? Math.round(current.segment.decodedBuffer.duration * 1000)
           : Math.max(400, Math.round(plan[index].text.length * 55))
@@ -6357,6 +6371,8 @@ export function setup(ctx: SpindleFrontendContext) {
           messageId,
           index,
           speaker: speakerId,
+          speakerId: meta.speakerId,
+          speakerName: meta.speakerName,
           durationMs,
         })
         if (limelightOptions && current.segment.data && current.segment.data.byteLength > 0) {
