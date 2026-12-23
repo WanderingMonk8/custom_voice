@@ -5120,9 +5120,10 @@ export function setup(ctx: SpindleFrontendContext) {
       for (const line of automaticDiagnostics) appendSpeakerDebugLog(line)
       automaticDiagnostics.length = 0
       for (const line of autoCastDiagnostics) appendSpeakerDebugLog(`Automatic casting: ${line}`)
-      const segments = filterNarrationSegments(reviewedSegments, preferences.skipNarration)
-      if (preferences.skipNarration) appendSpeakerDebugLog(`Narration audio skipped: ${reviewedSegments.length - segments.length} segment(s).`)
-      if (!segments.length && preferences.skipNarration) {
+      const effectiveSkipNarration = preferences.skipNarration || Boolean(limelightOptions?.skipNarrator)
+      const segments = filterNarrationSegments(reviewedSegments, effectiveSkipNarration)
+      if (effectiveSkipNarration) appendSpeakerDebugLog(`Narration audio skipped: ${reviewedSegments.length - segments.length} segment(s).`)
+      if (!segments.length && effectiveSkipNarration) {
         setStatus('No dialogue to play; narration audio is disabled.', 'saved')
         return
       }
@@ -6102,10 +6103,11 @@ export function setup(ctx: SpindleFrontendContext) {
         previousAudioEndedAt = Date.now()
       }
 
+      const resolvedNarratorVoice = config.narratorVoice || activeChat?.narratorVoice || defaultNarratorVoice || ''
       emitCustomVoiceEvent(ctx.events, 'custom_voice:playback-plan', {
         messageId,
         segments: plan.map((seg, idx) => {
-          const isNarrator = !seg.voice || seg.voice === activeChat?.narratorVoice
+          const isNarrator = !seg.voice || (Boolean(resolvedNarratorVoice) && seg.voice === resolvedNarratorVoice)
           return {
             index: idx,
             speaker: seg.voice || 'narrator',
@@ -6117,7 +6119,7 @@ export function setup(ctx: SpindleFrontendContext) {
       })
 
       for (let index = 0; index < plan.length; index += 1) {
-        const isNarratorSeg = !plan[index].voice || plan[index].voice === activeChat?.narratorVoice
+        const isNarratorSeg = !plan[index].voice || (Boolean(resolvedNarratorVoice) && plan[index].voice === resolvedNarratorVoice)
         if (limelightOptions?.skipNarrator && isNarratorSeg) continue
         if (limelightOptions?.manualSegmentAdvance) {
           await limelightGate.waitFor(messageId, index, playback.controller.signal)
