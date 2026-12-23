@@ -8369,7 +8369,7 @@ export function setup(ctx: SpindleFrontendContext) {
   const unsubscribeLimelightPlayMessage = ctx.events.on('custom_voice:play-message' as never, (rawPayload: unknown) => {
     const payload = rawPayload as LimelightPlayMessageOptions | undefined
     if (!payload?.messageId) return
-    void playMessage(payload.messageId, false, false, undefined, payload)
+    void playMessage(payload.messageId, false, true, undefined, payload)
   })
   const unsubscribeLimelightPlaySegment = ctx.events.on('custom_voice:play-segment' as never, (rawPayload: unknown) => {
     const payload = rawPayload as { messageId?: string; index?: number } | undefined

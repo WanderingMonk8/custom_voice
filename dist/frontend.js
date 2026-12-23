@@ -146887,7 +146887,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   const unsubscribeLimelightPlayMessage = ctx.events.on("custom_voice:play-message", (rawPayload) => {
     const payload = rawPayload;
     if (!payload?.messageId) return;
-    void playMessage(payload.messageId, false, false, void 0, payload);
+    void playMessage(payload.messageId, false, true, void 0, payload);
   });
   const unsubscribeLimelightPlaySegment = ctx.events.on("custom_voice:play-segment", (rawPayload) => {
     const payload = rawPayload;
