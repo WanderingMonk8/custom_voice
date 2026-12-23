@@ -8366,6 +8366,21 @@ export function setup(ctx: SpindleFrontendContext) {
   ensureSavedUserBubbleControls()
 
   const limelightGate = new ManualSegmentGate()
+  let limelightVoiceMode: { active: boolean; skipNarrator: boolean; manualSegmentAdvance: boolean } | null = null
+  const unsubscribeLimelightVoiceMode = ctx.events.on('limelight:voice-mode' as never, (rawPayload: unknown) => {
+    const payload = rawPayload as { active?: boolean; skipNarrator?: boolean; manualSegmentAdvance?: boolean } | undefined
+    limelightVoiceMode = payload?.active
+      ? {
+          active: true,
+          skipNarrator: payload.skipNarrator !== false,
+          manualSegmentAdvance: payload.manualSegmentAdvance !== false,
+        }
+      : null
+    if (!limelightVoiceMode) {
+      limelightGate.releaseAll()
+    }
+  })
+  emitCustomVoiceEvent(ctx.events, 'limelight:voice-mode-query', {})
   const unsubscribeLimelightPlayMessage = ctx.events.on('custom_voice:play-message' as never, (rawPayload: unknown) => {
     const payload = rawPayload as LimelightPlayMessageOptions | undefined
     if (!payload?.messageId) return
@@ -8398,6 +8413,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const isReroll = !!event.reroll || autoPlaybackSeenMessages.has(messageKey) || activePlayback?.messageId === event.messageId
     if (!claimAutoplayGeneration(event, autoPlaybackSeenGenerations, autoPlaybackSeenMessages)) { appendSpeakerDebugLog(`Autoplay ignored duplicate generation ${event.generationId}.`); return }
     if (!autoPlayback) { appendSpeakerDebugLog(`Autoplay ignored generation ${event.generationId}: autoplay is disabled.`); return }
+    if (limelightVoiceMode?.active) { appendSpeakerDebugLog(`Autoplay handed off to Limelight for generation ${event.generationId}.`); return }
     appendSpeakerDebugLog(`Autoplay queued: generation ${event.generationId}, message ${event.messageId}, reroll=${isReroll}, delay=${autoPlaybackDelaySeconds}s.`)
     const requestKey = `${event.chatId}\u0000${event.messageId}`
     const requestSignal = autoPlaybackRequests.begin(requestKey)
@@ -8467,6 +8483,8 @@ export function setup(ctx: SpindleFrontendContext) {
     if (saveTimer) clearTimeout(saveTimer)
     unsubscribeActivate()
     limelightGate.releaseAll()
+    limelightVoiceMode = null
+    unsubscribeLimelightVoiceMode()
     unsubscribeLimelightPlayMessage()
     unsubscribeLimelightPlaySegment()
     unsubscribeChatSwitched()

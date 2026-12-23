@@ -146884,6 +146884,19 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
   savedUserControlObserver.observe(hostDocument.body, { childList: true, subtree: true });
   ensureSavedUserBubbleControls();
   const limelightGate = new ManualSegmentGate();
+  let limelightVoiceMode = null;
+  const unsubscribeLimelightVoiceMode = ctx.events.on("limelight:voice-mode", (rawPayload) => {
+    const payload = rawPayload;
+    limelightVoiceMode = payload?.active ? {
+      active: true,
+      skipNarrator: payload.skipNarrator !== false,
+      manualSegmentAdvance: payload.manualSegmentAdvance !== false
+    } : null;
+    if (!limelightVoiceMode) {
+      limelightGate.releaseAll();
+    }
+  });
+  emitCustomVoiceEvent(ctx.events, "limelight:voice-mode-query", {});
   const unsubscribeLimelightPlayMessage = ctx.events.on("custom_voice:play-message", (rawPayload) => {
     const payload = rawPayload;
     if (!payload?.messageId) return;
@@ -146920,6 +146933,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     }
     if (!autoPlayback) {
       appendSpeakerDebugLog(`Autoplay ignored generation ${event.generationId}: autoplay is disabled.`);
+      return;
+    }
+    if (limelightVoiceMode?.active) {
+      appendSpeakerDebugLog(`Autoplay handed off to Limelight for generation ${event.generationId}.`);
       return;
     }
     appendSpeakerDebugLog(`Autoplay queued: generation ${event.generationId}, message ${event.messageId}, reroll=${isReroll}, delay=${autoPlaybackDelaySeconds}s.`);
@@ -146993,6 +147010,8 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     if (saveTimer) clearTimeout(saveTimer);
     unsubscribeActivate();
     limelightGate.releaseAll();
+    limelightVoiceMode = null;
+    unsubscribeLimelightVoiceMode();
     unsubscribeLimelightPlayMessage();
     unsubscribeLimelightPlaySegment();
     unsubscribeChatSwitched();
