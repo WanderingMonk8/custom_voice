@@ -77,6 +77,7 @@ import {
   upsertCommunityFavorite,
   voiceAge,
   voiceGender,
+  activeRequestWindowLimit,
   reducedRequestWindowLimit,
   rollingRequestWindowDelay,
   speakerAliases,
@@ -122,7 +123,8 @@ interface SynthesisPacer {
   nextStartAt: number
   startQueue: Promise<void>
   recentStarts: number[]
-  windowRequestLimit: number
+  windowRequestLimit: number | null
+  windowLimitExpiresAt: number
 }
 
 interface RateLimitBudget {
@@ -912,25 +914,36 @@ function normalizedVoiceGain(
   return Math.max(0, gain)
 }
 
+function activePacerWindowLimit(pacer: SynthesisPacer, now: number): number | null {
+  const limit = activeRequestWindowLimit(pacer.windowRequestLimit, pacer.windowLimitExpiresAt, now)
+  if (limit === null && pacer.windowRequestLimit !== null) {
+    pacer.windowRequestLimit = null
+    pacer.windowLimitExpiresAt = 0
+  }
+  return limit
+}
+
 async function waitForSynthesisSlot(pacer: SynthesisPacer, signal: AbortSignal): Promise<void> {
   const turn = pacer.startQueue.then(async () => {
     while (true) {
       const now = Date.now()
       pacer.recentStarts = pacer.recentStarts.filter(start => start > now - SYNTHESIS_REQUEST_WINDOW_MS)
-      const windowDelay = rollingRequestWindowDelay(
+      const windowLimit = activePacerWindowLimit(pacer, now)
+      const windowDelay = windowLimit === null ? 0 : rollingRequestWindowDelay(
         pacer.recentStarts,
         now,
-        pacer.windowRequestLimit,
+        windowLimit,
         SYNTHESIS_REQUEST_WINDOW_MS,
       )
       const delay = Math.max(0, pacer.nextStartAt - now, windowDelay)
       await abortableDelay(delay, signal)
       const readyAt = Date.now()
       if (readyAt < pacer.nextStartAt) continue
-      if (rollingRequestWindowDelay(
+      const readyWindowLimit = activePacerWindowLimit(pacer, readyAt)
+      if (readyWindowLimit !== null && rollingRequestWindowDelay(
         pacer.recentStarts,
         readyAt,
-        pacer.windowRequestLimit,
+        readyWindowLimit,
         SYNTHESIS_REQUEST_WINDOW_MS,
       ) > 0) continue
       pacer.recentStarts.push(readyAt)
@@ -1041,14 +1054,16 @@ async function synthesizeVoiceSegment(
     if (isTtsRateLimited(response.status, detail)) {
       rateLimitBudget.recovering = true
       const now = Date.now()
-      pacer.windowRequestLimit = reducedRequestWindowLimit(
-        pacer.windowRequestLimit,
+      const reducedLimit = reducedRequestWindowLimit(
+        activePacerWindowLimit(pacer, now) ?? DEFAULT_SYNTHESIS_REQUESTS_PER_WINDOW,
         MIN_SYNTHESIS_REQUESTS_PER_WINDOW,
       )
+      pacer.windowRequestLimit = reducedLimit
+      pacer.windowLimitExpiresAt = now + SYNTHESIS_REQUEST_WINDOW_MS
       const rollingDelay = rollingRequestWindowDelay(
         pacer.recentStarts,
         now,
-        pacer.windowRequestLimit,
+        reducedLimit,
         SYNTHESIS_REQUEST_WINDOW_MS,
       )
       const requestedDelay = Math.max(
@@ -2489,11 +2504,20 @@ export function setup(ctx: SpindleFrontendContext) {
   } | null = null
   const backgroundSynthesisControllers = new Set<AbortController>()
   const backgroundSynthesisByMessage = new Map<string, AbortController>()
-  const sharedSynthesisPacer: SynthesisPacer = {
-    nextStartAt: 0,
-    startQueue: Promise.resolve(),
-    recentStarts: [],
-    windowRequestLimit: DEFAULT_SYNTHESIS_REQUESTS_PER_WINDOW,
+  const synthesisPacers = new Map<string, SynthesisPacer>()
+  function synthesisPacerFor(connectionId: string): SynthesisPacer {
+    let pacer = synthesisPacers.get(connectionId)
+    if (!pacer) {
+      pacer = {
+        nextStartAt: 0,
+        startQueue: Promise.resolve(),
+        recentStarts: [],
+        windowRequestLimit: null,
+        windowLimitExpiresAt: 0,
+      }
+      synthesisPacers.set(connectionId, pacer)
+    }
+    return pacer
   }
   const connectionVoiceGates = new Map<string, ConnectionVoiceGate>()
   type SynthesisTask = () => Promise<void>
@@ -5685,6 +5709,7 @@ export function setup(ctx: SpindleFrontendContext) {
         appendSpeakerDebugLog(`Uncast voice ${group.id}: gender=${match.gender}, ghost=${match.ghostId ?? 'none'}, cast=${match.castSpeakerId ?? 'none'}, voice=${JSON.stringify(match.voiceId)}.`)
       }
       synthesisPlanFrozen = true
+      const synthesisPacer = synthesisPacerFor(connectionId)
       const splitPlan = splitLargeVoicePlanSegments(plan)
       if (splitPlan.length !== plan.length) {
         appendSpeakerDebugLog(
@@ -5694,12 +5719,14 @@ export function setup(ctx: SpindleFrontendContext) {
         plan.splice(0, plan.length, ...splitPlan)
       }
       if (preferences.eventSounds) {
-        const recentStarts = sharedSynthesisPacer.recentStarts.filter(start => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length
-        const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts)
+        const now = Date.now()
+        const recentStarts = synthesisPacer.recentStarts.filter(start => start > now - SYNTHESIS_REQUEST_WINDOW_MS).length
+        const learnedLimit = activePacerWindowLimit(synthesisPacer, now)
+        const remainingBudget = learnedLimit === null ? Number.POSITIVE_INFINITY : Math.max(1, learnedLimit - recentStarts)
         const tightBudget = remainingBudget <= plan.length
         const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget, tightBudget })
         if (narrationPlan.length !== plan.length) {
-          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`)
+          appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${Number.isFinite(remainingBudget) ? remainingBudget : 'unbounded'}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`)
           plan.splice(0, plan.length, ...narrationPlan)
         }
       }
@@ -5780,7 +5807,7 @@ export function setup(ctx: SpindleFrontendContext) {
               voice,
               plan[index].speed ?? preferences.speed,
               synthesisController.signal,
-              sharedSynthesisPacer,
+              synthesisPacer,
               rateLimitBudget,
               playbackVoiceGate,
               (delayMs, cumulativeWaitMs) => {
@@ -5940,7 +5967,7 @@ export function setup(ctx: SpindleFrontendContext) {
             }
             segment = await runSynthesisTask(() => synthesizeVoiceSegment(
               connectionId, applyPronunciationRules(guard.retryText, parsedPronunciations), entry.voice, entry.speed ?? preferences.speed,
-              synthesisController.signal, sharedSynthesisPacer, rateLimitBudget, playbackVoiceGate,
+              synthesisController.signal, synthesisPacer, rateLimitBudget, playbackVoiceGate,
               (delayMs, cumulativeWaitMs) => {
                 rateLimitedForRemainder = true
                 adaptiveConcurrency = 1
@@ -6706,7 +6733,7 @@ export function setup(ctx: SpindleFrontendContext) {
       const segment = await runSynthesisTask(() => synthesizeVoiceSegment(
         connectionId, 'Hello. This is a preview of my voice.', voiceId,
         combinedSpeechSpeed(previewBaseSpeed, globalSpeechSpeed, speakerId && activeChat ? speechSpeedOffsets[speechSpeedKey(activeChat.id, speakerId)] ?? 0 : 0),
-        controller.signal, sharedSynthesisPacer, budget, gate,
+        controller.signal, synthesisPacerFor(connectionId), budget, gate,
         delay => setStatus(`Preview rate limited; retrying in ${Math.ceil(delay / 1_000)}s…`),
       ), true)
       if (controller.signal.aborted || previewController !== controller) return

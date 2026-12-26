@@ -2531,6 +2531,12 @@ export function reducedRequestWindowLimit(current: number, minimum = 6): number 
   return Math.max(safeMinimum, Math.floor(Math.max(safeMinimum, current) / 2))
 }
 
+/** Return a learned rolling ceiling only while its rate-limit episode is current. */
+export function activeRequestWindowLimit(limit: number | null, expiresAt: number, now: number): number | null {
+  if (limit === null || !Number.isFinite(limit) || limit <= 0) return null
+  return now < expiresAt ? limit : null
+}
+
 /** Adjust TTS concurrency from fragmentation density while resisting rapid oscillation. */
 export function adaptiveGenerationConcurrency(
   current: number,

@@ -1428,6 +1428,7 @@ import {
   protectDefaultSpeakerSegments,
   previousAssistantSpeakerFallback,
   reducedRequestWindowLimit,
+  activeRequestWindowLimit,
   readConfig,
   readSavedAudioHistory,
   readFavoriteVoices,
@@ -2619,6 +2620,11 @@ test('paces synthesis starts inside a rolling request window', () => {
   assert.equal(rollingRequestWindowDelay([1_000, 2_000, 3_000, 4_000], 61_001, 4, 60_000), 0)
   assert.equal(reducedRequestWindowLimit(18), 9)
   assert.equal(reducedRequestWindowLimit(7), 6)
+  // A learned 429 ceiling only applies during its own episode, not forever.
+  assert.equal(activeRequestWindowLimit(null, 0, 5_000), null)
+  assert.equal(activeRequestWindowLimit(9, 60_000, 5_000), 9)
+  assert.equal(activeRequestWindowLimit(9, 60_000, 60_000), null)
+  assert.equal(activeRequestWindowLimit(9, 60_000, 61_000), null)
 })
 
 test('keeps adjacent same-voice segments as separate synthesis requests', () => {

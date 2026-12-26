@@ -997,6 +997,10 @@ function reducedRequestWindowLimit(current, minimum = 6) {
   const safeMinimum = Math.max(1, Math.round(minimum));
   return Math.max(safeMinimum, Math.floor(Math.max(safeMinimum, current) / 2));
 }
+function activeRequestWindowLimit(limit, expiresAt, now) {
+  if (limit === null || !Number.isFinite(limit) || limit <= 0) return null;
+  return now < expiresAt ? limit : null;
+}
 function adaptiveGenerationConcurrency(current, configuredMaximum, segmentLengths, shortCooldown = 0, longWindowStreak = 0, maximum = 10, voiceChanges = 0) {
   const safeMaximum = Math.max(1, Math.round(maximum));
   const safeConfiguredMaximum = Math.min(safeMaximum, Math.max(1, Math.round(configuredMaximum)));
@@ -139440,25 +139444,35 @@ function normalizedVoiceGain(buffer, voiceKey, profiles) {
   if (peak > 0) gain = Math.min(gain, NORMALIZATION_PEAK_CEILING / peak);
   return Math.max(0, gain);
 }
+function activePacerWindowLimit(pacer, now) {
+  const limit = activeRequestWindowLimit(pacer.windowRequestLimit, pacer.windowLimitExpiresAt, now);
+  if (limit === null && pacer.windowRequestLimit !== null) {
+    pacer.windowRequestLimit = null;
+    pacer.windowLimitExpiresAt = 0;
+  }
+  return limit;
+}
 async function waitForSynthesisSlot(pacer, signal) {
   const turn = pacer.startQueue.then(async () => {
     while (true) {
       const now = Date.now();
       pacer.recentStarts = pacer.recentStarts.filter((start) => start > now - SYNTHESIS_REQUEST_WINDOW_MS);
-      const windowDelay = rollingRequestWindowDelay(
+      const windowLimit = activePacerWindowLimit(pacer, now);
+      const windowDelay = windowLimit === null ? 0 : rollingRequestWindowDelay(
         pacer.recentStarts,
         now,
-        pacer.windowRequestLimit,
+        windowLimit,
         SYNTHESIS_REQUEST_WINDOW_MS
       );
       const delay = Math.max(0, pacer.nextStartAt - now, windowDelay);
       await abortableDelay(delay, signal);
       const readyAt = Date.now();
       if (readyAt < pacer.nextStartAt) continue;
-      if (rollingRequestWindowDelay(
+      const readyWindowLimit = activePacerWindowLimit(pacer, readyAt);
+      if (readyWindowLimit !== null && rollingRequestWindowDelay(
         pacer.recentStarts,
         readyAt,
-        pacer.windowRequestLimit,
+        readyWindowLimit,
         SYNTHESIS_REQUEST_WINDOW_MS
       ) > 0) continue;
       pacer.recentStarts.push(readyAt);
@@ -139555,14 +139569,16 @@ async function synthesizeVoiceSegment(connectionId, text, voice, speed, signal, 
     if (isTtsRateLimited(response.status, detail)) {
       rateLimitBudget.recovering = true;
       const now = Date.now();
-      pacer.windowRequestLimit = reducedRequestWindowLimit(
-        pacer.windowRequestLimit,
+      const reducedLimit = reducedRequestWindowLimit(
+        activePacerWindowLimit(pacer, now) ?? DEFAULT_SYNTHESIS_REQUESTS_PER_WINDOW,
         MIN_SYNTHESIS_REQUESTS_PER_WINDOW
       );
+      pacer.windowRequestLimit = reducedLimit;
+      pacer.windowLimitExpiresAt = now + SYNTHESIS_REQUEST_WINDOW_MS;
       const rollingDelay = rollingRequestWindowDelay(
         pacer.recentStarts,
         now,
-        pacer.windowRequestLimit,
+        reducedLimit,
         SYNTHESIS_REQUEST_WINDOW_MS
       );
       const requestedDelay = Math.max(
@@ -141109,12 +141125,21 @@ function setup(ctx) {
   let activePlayback = null;
   const backgroundSynthesisControllers = /* @__PURE__ */ new Set();
   const backgroundSynthesisByMessage = /* @__PURE__ */ new Map();
-  const sharedSynthesisPacer = {
-    nextStartAt: 0,
-    startQueue: Promise.resolve(),
-    recentStarts: [],
-    windowRequestLimit: DEFAULT_SYNTHESIS_REQUESTS_PER_WINDOW
-  };
+  const synthesisPacers = /* @__PURE__ */ new Map();
+  function synthesisPacerFor(connectionId) {
+    let pacer = synthesisPacers.get(connectionId);
+    if (!pacer) {
+      pacer = {
+        nextStartAt: 0,
+        startQueue: Promise.resolve(),
+        recentStarts: [],
+        windowRequestLimit: null,
+        windowLimitExpiresAt: 0
+      };
+      synthesisPacers.set(connectionId, pacer);
+    }
+    return pacer;
+  }
   const connectionVoiceGates = /* @__PURE__ */ new Map();
   const foregroundSynthesisQueue = [];
   const backgroundSynthesisQueue = [];
@@ -144275,6 +144300,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           appendSpeakerDebugLog(`Uncast voice ${group.id}: gender=${match.gender}, ghost=${match.ghostId ?? "none"}, cast=${match.castSpeakerId ?? "none"}, voice=${JSON.stringify(match.voiceId)}.`);
         }
         synthesisPlanFrozen = true;
+        const synthesisPacer = synthesisPacerFor(connectionId);
         const splitPlan = splitLargeVoicePlanSegments(plan);
         if (splitPlan.length !== plan.length) {
           appendSpeakerDebugLog(
@@ -144283,12 +144309,14 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           plan.splice(0, plan.length, ...splitPlan);
         }
         if (preferences.eventSounds) {
-          const recentStarts = sharedSynthesisPacer.recentStarts.filter((start) => start > Date.now() - SYNTHESIS_REQUEST_WINDOW_MS).length;
-          const remainingBudget = Math.max(1, sharedSynthesisPacer.windowRequestLimit - recentStarts);
+          const now = Date.now();
+          const recentStarts = synthesisPacer.recentStarts.filter((start) => start > now - SYNTHESIS_REQUEST_WINDOW_MS).length;
+          const learnedLimit = activePacerWindowLimit(synthesisPacer, now);
+          const remainingBudget = learnedLimit === null ? Number.POSITIVE_INFINITY : Math.max(1, learnedLimit - recentStarts);
           const tightBudget = remainingBudget <= plan.length;
           const narrationPlan = splitNarrationForSoundEvents(plan, { eventSounds: soundLibrarySnapshot ?? [], cues: eventCues, maxJobs: remainingBudget, tightBudget });
           if (narrationPlan.length !== plan.length) {
-            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${remainingBudget}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`);
+            appendSpeakerDebugLog(`Sound effects: added ${narrationPlan.length - plan.length} natural narration boundary/boundaries; event-aware=${soundLibrarySnapshot !== null}, planner-cues=${eventCues.length}, current-window-budget=${Number.isFinite(remainingBudget) ? remainingBudget : "unbounded"}, tight-budget=${tightBudget}, jobs=${narrationPlan.length}.`);
             plan.splice(0, plan.length, ...narrationPlan);
           }
         }
@@ -144356,7 +144384,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                 voice,
                 plan[index].speed ?? preferences.speed,
                 synthesisController.signal,
-                sharedSynthesisPacer,
+                synthesisPacer,
                 rateLimitBudget,
                 playbackVoiceGate,
                 (delayMs, cumulativeWaitMs) => {
@@ -144505,7 +144533,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
                 entry.voice,
                 entry.speed ?? preferences.speed,
                 synthesisController.signal,
-                sharedSynthesisPacer,
+                synthesisPacer,
                 rateLimitBudget,
                 playbackVoiceGate,
                 (delayMs, cumulativeWaitMs) => {
@@ -145260,7 +145288,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         voiceId,
         combinedSpeechSpeed(previewBaseSpeed, globalSpeechSpeed, speakerId && activeChat ? speechSpeedOffsets[speechSpeedKey(activeChat.id, speakerId)] ?? 0 : 0),
         controller.signal,
-        sharedSynthesisPacer,
+        synthesisPacerFor(connectionId),
         budget,
         gate,
         (delay) => setStatus(`Preview rate limited; retrying in ${Math.ceil(delay / 1e3)}s\u2026`)
