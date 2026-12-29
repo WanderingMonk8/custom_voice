@@ -8030,6 +8030,43 @@ test('normalizes slash-separated speaker aliases without duplicates', () => {
   assert.deepEqual(speakerAliases(' Scott / The sergeant / scott / '), ['Scott', 'The sergeant'])
 })
 
+test('parses quoted and parenthesized aliases from card names', () => {
+  assert.deepEqual(speakerAliases('Meredith “Mary” O’Reilly'), ['Meredith O’Reilly', 'Mary'])
+  assert.deepEqual(speakerAliases('Meredith (Mary) O’Reilly'), ['Meredith O’Reilly', 'Mary'])
+  assert.deepEqual(speakerAliases('Meredith O’Reilly (Mary)'), ['Meredith O’Reilly', 'Mary'])
+  assert.deepEqual(speakerAliases('Meredith (Mary) O’Reilly / Mary'), ['Meredith O’Reilly', 'Mary'])
+  assert.deepEqual(speakerAliases('Meredith “Mary” (Mere) O’Reilly'), ['Meredith O’Reilly', 'Mary', 'Mere'])
+  assert.deepEqual(speakerAliases('Meredith "Mary" O\'Reilly'), ["Meredith O'Reilly", 'Mary'])
+  assert.deepEqual(speakerAliases('Meredith ‘Mary’ O’Reilly'), ['Meredith O’Reilly', 'Mary'])
+  assert.deepEqual(speakerAliases('(Mary)'), ['Mary'])
+  // Ordinary names and suffixes stay intact.
+  assert.deepEqual(speakerAliases('Meredith O’Reilly'), ['Meredith O’Reilly'])
+  assert.deepEqual(speakerAliases('Smith, Jr.'), ['Smith, Jr.'])
+  assert.deepEqual(speakerAliases('Alice (born 1980) Smith'), ['Alice (born 1980) Smith'])
+  assert.deepEqual(addScannedFirstNameAliases([
+    { id: 'meredith', name: 'Meredith (Mary) O’Reilly' },
+  ]), [
+    { id: 'meredith', name: 'Meredith O’Reilly / Mary / Meredith' },
+  ])
+  assert.deepEqual(mergeScannedCardCast(
+    [{ id: 'meredith', name: 'Meredith “Mary” O’Reilly' }],
+    [{ cardId: 'meredith', name: 'Mary' }],
+  ), [
+    { id: 'meredith', name: 'Meredith O’Reilly / Mary / Meredith' },
+  ])
+  const speakers = [{ id: 'meredith', name: 'Meredith O’Reilly / Mary / Meredith' }]
+  assert.equal(speakerIdMatchingCardTitle('Meredith (Mary) O’Reilly', speakers), 'meredith')
+  assert.equal(preferredCardSpeakerId({ name: 'Meredith (Mary) O’Reilly' }, speakers, ['meredith']), 'meredith')
+  assert.deepEqual(detectCharacters(
+    [{ is_user: false, name: 'Meredith “Mary” O’Reilly' }],
+    [{ id: 'meredith', name: 'Meredith (Mary) O’Reilly' }],
+    20,
+    null,
+  ), [
+    { id: 'meredith', name: 'Meredith (Mary) O’Reilly', messageCount: 1 },
+  ])
+})
+
 test('adds unique first-name aliases to scanned full names', () => {
   assert.deepEqual(addScannedFirstNameAliases([
     { id: 'al', name: 'Al Neko' },

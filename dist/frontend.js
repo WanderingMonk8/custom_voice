@@ -1277,15 +1277,60 @@ function hashMessageContent(content) {
 function normalizeSpeakerName(value) {
   return value.normalize("NFKC").trim().replace(/\s+/g, " ");
 }
+var INLINE_ALIAS_PATTERN = /^(?:(?:["“„«‘])(\p{L}[\p{L}'\u2019 .-]{0,30})(?:["”»’])|\((\p{L}[\p{L}'\u2019 .-]{0,30})\))$/u;
+var INLINE_ALIAS_STOP_WORDS = /* @__PURE__ */ new Set([
+  "the",
+  "of",
+  "born",
+  "aka",
+  "also",
+  "known",
+  "called",
+  "n\xE9e",
+  "nee",
+  "a",
+  "an",
+  "and",
+  "or",
+  "world",
+  "rpg",
+  "scenario"
+]);
+function inlineAlias(value) {
+  const match = INLINE_ALIAS_PATTERN.exec(value.trim());
+  if (!match) return null;
+  const alias = normalizeSpeakerName(match[1] ?? match[2] ?? "");
+  if (!alias || alias.length > 32 || !/^[\p{L}]/u.test(alias)) return null;
+  const words = alias.split(/\s+/u);
+  if (words.length > 3 || words.some((word) => INLINE_ALIAS_STOP_WORDS.has(word.toLowerCase()))) return null;
+  return alias;
+}
+var INLINE_ALIAS_SPAN_PATTERN = /(^|\s)("(?:[^"]{1,32})"|“[^”]{1,32}”|‘[^‘’]{1,32}’|\([^)]{1,32}\))(?=$|\s|[,.])/gu;
+function splitInlineAliases(part) {
+  const aliases = [];
+  const source = normalizeSpeakerName(part);
+  const fullName = source.replace(INLINE_ALIAS_SPAN_PATTERN, (match, lead) => {
+    const candidate = inlineAlias(match.trim());
+    if (!candidate) return match;
+    aliases.push(candidate);
+    return lead;
+  });
+  return { fullName: normalizeSpeakerName(fullName), aliases };
+}
 function speakerAliases(value) {
   const aliases = [];
   const seen = /* @__PURE__ */ new Set();
-  for (const part of value.split("/")) {
-    const alias = normalizeSpeakerName(part);
+  const push = (raw) => {
+    const alias = normalizeSpeakerName(raw);
     const key = alias.toLowerCase();
-    if (!alias || seen.has(key)) continue;
+    if (!alias || seen.has(key)) return;
     seen.add(key);
     aliases.push(alias);
+  };
+  for (const part of value.split("/")) {
+    const { fullName, aliases: inline } = splitInlineAliases(part);
+    push(fullName);
+    for (const alias of inline) push(alias);
   }
   return aliases;
 }
@@ -146103,7 +146148,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       const renameForm = document.createElement("form");
       renameForm.hidden = true;
       const renameLabel = document.createElement("label");
-      renameLabel.textContent = "Name and aliases (separate with /)";
+      renameLabel.textContent = "Name and aliases (separate with /; inline nicknames like \u201CMary\u201D or (Mary) also work)";
       renameLabel.className = "chat-voice-hint";
       const renameInput = document.createElement("input");
       renameInput.className = "chat-voice-rename-input";

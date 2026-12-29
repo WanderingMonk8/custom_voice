@@ -1786,15 +1786,60 @@ function normalizeSpeakerName(value) {
 function isScenarioCardTitle(name) {
   return /\b(?:world|rpg|roleplay|scenario|simulator|simulation|sandbox)\b/iu.test(speakerAliases(name)[0] ?? name);
 }
+var INLINE_ALIAS_PATTERN = /^(?:(?:["“„«‘])(\p{L}[\p{L}'\u2019 .-]{0,30})(?:["”»’])|\((\p{L}[\p{L}'\u2019 .-]{0,30})\))$/u;
+var INLINE_ALIAS_STOP_WORDS = /* @__PURE__ */ new Set([
+  "the",
+  "of",
+  "born",
+  "aka",
+  "also",
+  "known",
+  "called",
+  "n\xE9e",
+  "nee",
+  "a",
+  "an",
+  "and",
+  "or",
+  "world",
+  "rpg",
+  "scenario"
+]);
+function inlineAlias(value) {
+  const match = INLINE_ALIAS_PATTERN.exec(value.trim());
+  if (!match) return null;
+  const alias = normalizeSpeakerName(match[1] ?? match[2] ?? "");
+  if (!alias || alias.length > 32 || !/^[\p{L}]/u.test(alias)) return null;
+  const words = alias.split(/\s+/u);
+  if (words.length > 3 || words.some((word) => INLINE_ALIAS_STOP_WORDS.has(word.toLowerCase()))) return null;
+  return alias;
+}
+var INLINE_ALIAS_SPAN_PATTERN = /(^|\s)("(?:[^"]{1,32})"|“[^”]{1,32}”|‘[^‘’]{1,32}’|\([^)]{1,32}\))(?=$|\s|[,.])/gu;
+function splitInlineAliases(part) {
+  const aliases = [];
+  const source = normalizeSpeakerName(part);
+  const fullName = source.replace(INLINE_ALIAS_SPAN_PATTERN, (match, lead) => {
+    const candidate = inlineAlias(match.trim());
+    if (!candidate) return match;
+    aliases.push(candidate);
+    return lead;
+  });
+  return { fullName: normalizeSpeakerName(fullName), aliases };
+}
 function speakerAliases(value) {
   const aliases = [];
   const seen = /* @__PURE__ */ new Set();
-  for (const part of value.split("/")) {
-    const alias = normalizeSpeakerName(part);
+  const push = (raw) => {
+    const alias = normalizeSpeakerName(raw);
     const key = alias.toLowerCase();
-    if (!alias || seen.has(key)) continue;
+    if (!alias || seen.has(key)) return;
     seen.add(key);
     aliases.push(alias);
+  };
+  for (const part of value.split("/")) {
+    const { fullName, aliases: inline } = splitInlineAliases(part);
+    push(fullName);
+    for (const alias of inline) push(alias);
   }
   return aliases;
 }
@@ -2082,10 +2127,11 @@ function addUnconfiguredDialogueSpeakers(content, speakers, skippedTrackerTagPai
 }
 function speakerIdMatchingCardTitle(cardTitle, speakers) {
   const normalizedTitle = normalizeSpeakerName(cardTitle);
+  const titleAliases = new Set(speakerAliases(cardTitle).map((alias) => alias.toLowerCase()));
   const matchingSpeakerIds = /* @__PURE__ */ new Set();
   for (const speaker of speakers) {
     for (const alias of speakerAliases(speaker.name)) {
-      if (!new RegExp(`\\b${escapedPattern(alias)}\\b`, "iu").test(normalizedTitle)) continue;
+      if (!titleAliases.has(alias.toLowerCase()) && !new RegExp(`\\b${escapedPattern(alias)}\\b`, "iu").test(normalizedTitle)) continue;
       matchingSpeakerIds.add(speaker.id);
       break;
     }
@@ -2104,8 +2150,8 @@ function preferredCardSpeakerId(message, speakers, cardCharacterIds) {
   const speakerIds = new Set(speakers.map((speaker) => speaker.id));
   const explicitId = typeof message.extra?.character_id === "string" ? message.extra.character_id : "";
   if (explicitId && speakerIds.has(explicitId)) return explicitId;
-  const messageName = normalizeSpeakerName(message.name ?? "").toLowerCase();
-  const namedSpeaker = messageName ? speakers.find((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLowerCase() === messageName)) : void 0;
+  const messageAliases = new Set(speakerAliases(message.name ?? "").map((alias) => alias.toLowerCase()));
+  const namedSpeaker = messageAliases.size ? speakers.find((speaker) => speakerAliases(speaker.name).some((alias) => messageAliases.has(alias.toLowerCase()))) : void 0;
   if (namedSpeaker) return namedSpeaker.id;
   const availableCardIds = [...new Set(cardCharacterIds)].filter((characterId) => speakerIds.has(characterId));
   return availableCardIds.length === 1 ? availableCardIds[0] : null;

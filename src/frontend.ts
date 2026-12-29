@@ -7549,7 +7549,7 @@ export function setup(ctx: SpindleFrontendContext) {
       const renameForm = document.createElement('form')
       renameForm.hidden = true
       const renameLabel = document.createElement('label')
-      renameLabel.textContent = 'Name and aliases (separate with /)'
+      renameLabel.textContent = 'Name and aliases (separate with /; inline nicknames like “Mary” or (Mary) also work)'
       renameLabel.className = 'chat-voice-hint'
       const renameInput = document.createElement('input')
       renameInput.className = 'chat-voice-rename-input'

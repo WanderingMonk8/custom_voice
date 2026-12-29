@@ -3302,15 +3302,56 @@ export function isScenarioCardTitle(name: string): boolean {
   return /\b(?:world|rpg|roleplay|scenario|simulator|simulation|sandbox)\b/iu.test(speakerAliases(name)[0] ?? name)
 }
 
+/**
+ * Inline nicknames inside a card or roster name: Meredith “Mary” O’Reilly,
+ * Meredith "Mary" O'Reilly, Meredith (Mary) O'Reilly. Only a short,
+ * name-like quoted/parenthesized insertion is treated as a nickname; legal or
+ * world suffixes such as "Smith, Jr.", "(born 1980)" or "the Great" stay in
+ * the full name.
+ */
+const INLINE_ALIAS_PATTERN = /^(?:(?:["“„«‘])(\p{L}[\p{L}'\u2019 .-]{0,30})(?:["”»’])|\((\p{L}[\p{L}'\u2019 .-]{0,30})\))$/u
+const INLINE_ALIAS_STOP_WORDS = new Set([
+  'the', 'of', 'born', 'aka', 'also', 'known', 'called', 'née', 'nee', 'a', 'an', 'and',
+  'or', 'world', 'rpg', 'scenario',
+])
+function inlineAlias(value: string): string | null {
+  const match = INLINE_ALIAS_PATTERN.exec(value.trim())
+  if (!match) return null
+  const alias = normalizeSpeakerName(match[1] ?? match[2] ?? '')
+  if (!alias || alias.length > 32 || !/^[\p{L}]/u.test(alias)) return null
+  const words = alias.split(/\s+/u)
+  if (words.length > 3 || words.some(word => INLINE_ALIAS_STOP_WORDS.has(word.toLowerCase()))) return null
+  return alias
+}
+
+const INLINE_ALIAS_SPAN_PATTERN = /(^|\s)("(?:[^"]{1,32})"|“[^”]{1,32}”|‘[^‘’]{1,32}’|\([^)]{1,32}\))(?=$|\s|[,.])/gu
+
+function splitInlineAliases(part: string): { fullName: string; aliases: string[] } {
+  const aliases: string[] = []
+  const source = normalizeSpeakerName(part)
+  const fullName = source.replace(INLINE_ALIAS_SPAN_PATTERN, (match, lead: string) => {
+    const candidate = inlineAlias(match.trim())
+    if (!candidate) return match
+    aliases.push(candidate)
+    return lead
+  })
+  return { fullName: normalizeSpeakerName(fullName), aliases }
+}
+
 export function speakerAliases(value: string): string[] {
   const aliases: string[] = []
   const seen = new Set<string>()
-  for (const part of value.split('/')) {
-    const alias = normalizeSpeakerName(part)
+  const push = (raw: string) => {
+    const alias = normalizeSpeakerName(raw)
     const key = alias.toLowerCase()
-    if (!alias || seen.has(key)) continue
+    if (!alias || seen.has(key)) return
     seen.add(key)
     aliases.push(alias)
+  }
+  for (const part of value.split('/')) {
+    const { fullName, aliases: inline } = splitInlineAliases(part)
+    push(fullName)
+    for (const alias of inline) push(alias)
   }
   return aliases
 }
@@ -3503,10 +3544,11 @@ export function speakerIdMatchingCardTitle(
   speakers: CharacterLike[],
 ): string | null {
   const normalizedTitle = normalizeSpeakerName(cardTitle)
+  const titleAliases = new Set(speakerAliases(cardTitle).map(alias => alias.toLowerCase()))
   const matchingSpeakerIds = new Set<string>()
   for (const speaker of speakers) {
     for (const alias of speakerAliases(speaker.name)) {
-      if (!new RegExp(`\\b${escapedPattern(alias)}\\b`, 'iu').test(normalizedTitle)) continue
+      if (!titleAliases.has(alias.toLowerCase()) && !new RegExp(`\\b${escapedPattern(alias)}\\b`, 'iu').test(normalizedTitle)) continue
       matchingSpeakerIds.add(speaker.id)
       break
     }
@@ -3542,10 +3584,10 @@ export function preferredCardSpeakerId(
     : ''
   if (explicitId && speakerIds.has(explicitId)) return explicitId
 
-  const messageName = normalizeSpeakerName(message.name ?? '').toLowerCase()
-  const namedSpeaker = messageName
+  const messageAliases = new Set(speakerAliases(message.name ?? '').map(alias => alias.toLowerCase()))
+  const namedSpeaker = messageAliases.size
     ? speakers.find(speaker => (
-        speakerAliases(speaker.name).some(alias => alias.toLowerCase() === messageName)
+        speakerAliases(speaker.name).some(alias => messageAliases.has(alias.toLowerCase()))
       ))
     : undefined
   if (namedSpeaker) return namedSpeaker.id
@@ -10319,12 +10361,14 @@ export function detectCharacters(
       if (!counts.has(character.id)) order.push(character.id)
       counts.set(character.id, (counts.get(character.id) ?? 0) + 1)
     }
-    const normalizedName = message.name?.trim().toLowerCase() ?? ''
+    const messageAliases = speakerAliases(message.name ?? '').map(alias => alias.toLowerCase())
     const explicitCharacterId = typeof message.extra?.character_id === 'string'
       ? message.extra.character_id
       : ''
     let character = explicitCharacterId ? byId.get(explicitCharacterId) : undefined
-    if (!character) character = normalizedName ? byName.get(normalizedName) : undefined
+    if (!character) {
+      character = messageAliases.map(alias => byName.get(alias)).find((candidate): candidate is CharacterLike => !!candidate)
+    }
     if (!character && candidates.length === 1 && fallbackCharacterId) {
       character = byId.get(fallbackCharacterId)
     }
