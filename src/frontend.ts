@@ -461,6 +461,7 @@ interface PlaybackPreferences {
   savedAudioLimit: number
   skippedTrackerTags: string
   explicitSpeakerTags: string
+  customSpeechMarkings: string
   pronunciationRules: string
   speakerParsingMode: 'off' | 'ambiguous'
   ttsTagStyle: 'off' | 'gemini' | 'gemini38' | 'fish' | 'fish3'
@@ -558,6 +559,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: '',
     explicitSpeakerTags: '',
+    customSpeechMarkings: '',
     pronunciationRules: '',
     speakerParsingMode: 'ambiguous',
     ttsTagStyle: 'off',
@@ -620,6 +622,7 @@ async function loadPlaybackPreferences(): Promise<PlaybackPreferences> {
       ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4_000)
       : '',
     explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === 'string' ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4_000) : '',
+    customSpeechMarkings: typeof row.value?.chatVoiceCustomSpeechMarkings === 'string' ? row.value.chatVoiceCustomSpeechMarkings.slice(0, 4_000) : '',
     pronunciationRules: typeof row.value?.chatVoicePronunciationRules === 'string' ? row.value.chatVoicePronunciationRules.slice(0, 8_000) : '',
     speakerParsingMode,
     ttsTagStyle,
@@ -1471,6 +1474,7 @@ export function setup(ctx: SpindleFrontendContext) {
   scanRow.append(scanButton)
   const skippedTagsField = createCollapsibleField('Skipped text and tags (global)')
   const explicitSpeakerTagsField = createCollapsibleField('Explicit speaker tags (global)')
+  const customSpeechMarkingsField = createCollapsibleField('Custom speech markings (global)')
   const pronunciationField = createCollapsibleField('Pronunciation rules (global)')
   const speakerParsingField = createField('Jev speaker assignment (global)')
   const ttsTagField = createField('TTS vocal tags (global)')
@@ -2166,6 +2170,7 @@ export function setup(ctx: SpindleFrontendContext) {
     tagLlmModelField.field,
     skippedTagsField.field,
     explicitSpeakerTagsField.field,
+    customSpeechMarkingsField.field,
     pronunciationField.field,
   )
   castSection.body.append(
@@ -2450,6 +2455,9 @@ export function setup(ctx: SpindleFrontendContext) {
   let savingSkippedTrackerTags = false
   let skippedTrackerTagsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let explicitSpeakerTags = ''
+  let customSpeechMarkings = ''
+  let customSpeechMarkingsDirty = false
+  let customSpeechMarkingsSaveTimer: ReturnType<typeof setTimeout> | null = null
   let pronunciationRules = ''
   let pronunciationDirty = false
   let pronunciationSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -3539,6 +3547,28 @@ export function setup(ctx: SpindleFrontendContext) {
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save explicit speaker tags.', 'error') }
   }
 
+  const customSpeechMarkingsInput = ctx.components.mountTextArea(customSpeechMarkingsField.slot, {
+    value: '', placeholder: '`', rows: 2,
+    ariaLabel: 'Custom speech markings, separated by commas',
+    onChange: () => {
+      customSpeechMarkings = customSpeechMarkingsInput.getValue().slice(0, 4_000)
+      customSpeechMarkingsDirty = true
+      if (customSpeechMarkingsSaveTimer) clearTimeout(customSpeechMarkingsSaveTimer)
+      customSpeechMarkingsSaveTimer = setTimeout(() => { customSpeechMarkingsSaveTimer = null; void saveCustomSpeechMarkings(customSpeechMarkings) }, 500)
+    },
+  })
+  const customSpeechMarkingsHint = document.createElement('div')
+  customSpeechMarkingsHint.className = 'chat-voice-hint'
+  customSpeechMarkingsHint.textContent = 'Separate speech markings with commas. Text wrapped between matching markings is played as speech in the character\u2019s voice, without reading the markings aloud. For example, enter ` to treat `Hey you are finally here!` as speech. Standard quotation marks always work.'
+  customSpeechMarkingsField.slot.append(customSpeechMarkingsHint)
+  async function saveCustomSpeechMarkings(value: string): Promise<void> {
+    try {
+      await updateVoiceSettings(current => ({ ...current, chatVoiceCustomSpeechMarkings: value }))
+      if (customSpeechMarkings === value) customSpeechMarkingsDirty = false
+      setStatus('Custom speech markings saved.', 'saved')
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save custom speech markings.', 'error') }
+  }
+
   const pronunciationInput = ctx.components.mountTextArea(pronunciationField.slot, {
     value: '', placeholder: 'Naruto : na-ROO-to\n(eBay) : ee-bay', rows: 3,
     ariaLabel: 'Pronunciation rules, separated by commas or line breaks',
@@ -3890,6 +3920,7 @@ export function setup(ctx: SpindleFrontendContext) {
         tagLlmConnectionId: preferences.tagLlmConnectionId,
         tagLlmModel: preferences.tagLlmModel,
         skippedTrackerTags: preferences.skippedTrackerTags,
+        speechMarkings: preferences.customSpeechMarkings,
         ghostVoiceLifetime: preferences.ghostVoiceLifetime,
         speakerLookback: preferences.speakerLookback,
         debug: preferences.speakerAssignmentDebug,
@@ -3909,7 +3940,7 @@ export function setup(ctx: SpindleFrontendContext) {
     })
   }
 
-  function requestUncastVoiceMatches(chatId: string, messageId: string, message: string, sourceHash: string, groups: UncastVoiceGroup[], voices: FavoriteVoice[], reserved: string[], lifetime: number, speakerLookback: number, skippedTrackerTags: string, reduction: ReductionComponentMap, cast: CastSpeaker[]): Promise<UncastVoiceAssignment[]> {
+  function requestUncastVoiceMatches(chatId: string, messageId: string, message: string, sourceHash: string, groups: UncastVoiceGroup[], voices: FavoriteVoice[], reserved: string[], lifetime: number, speakerLookback: number, skippedTrackerTags: string, speechMarkings: string, reduction: ReductionComponentMap, cast: CastSpeaker[]): Promise<UncastVoiceAssignment[]> {
     const requestId = `uncast-${Date.now().toString(36)}-${++uncastRequestSequence}`
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -3917,7 +3948,7 @@ export function setup(ctx: SpindleFrontendContext) {
         reject(new Error('Uncast voice matching timed out.'))
       }, 35_000)
       pendingUncastRequests.set(requestId, { resolve, reject, timer })
-      ctx.sendToBackend({ type: 'chat_voice_match_uncast', requestId, chatId, messageId, message, sourceHash, groups, voices, reserved, lifetime, speakerLookback, skippedTrackerTags, reduction, cast })
+      ctx.sendToBackend({ type: 'chat_voice_match_uncast', requestId, chatId, messageId, message, sourceHash, groups, voices, reserved, lifetime, speakerLookback, skippedTrackerTags, speechMarkings, reduction, cast })
     })
   }
 
@@ -4880,6 +4911,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const connectionVersionAtLoad = globalConnectionVersion
     const preferences = await loadPlaybackPreferences()
     if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags
+    if (customSpeechMarkingsDirty) preferences.customSpeechMarkings = customSpeechMarkings
     if (pronunciationDirty) preferences.pronunciationRules = pronunciationRules
     if (speedSettingsDirty) {
       preferences.globalSpeechSpeed = globalSpeechSpeed
@@ -4932,7 +4964,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     // Start the independent scene plan before auto-casting and audio-context setup.
     // Resolve failures into a value so an abandoned startup never leaks a rejection.
-    const eventSourceText = preparePlaybackContent(message.content, preferences.skippedTrackerTags)
+    const eventSourceText = preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings)
     const soundPlanStarted = Date.now()
     const soundPlanProgress: Array<{ stage: string; elapsedMs: number }> = []
     const earlySoundPlan = (preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 30000 && eventSourceText.trim()
@@ -5290,6 +5322,7 @@ export function setup(ctx: SpindleFrontendContext) {
           message.is_user ? message.name : 'User',
         ),
         preferences.skippedTrackerTags,
+        preferences.customSpeechMarkings,
       )
       const defaultSpeakerId = message.is_user
         ? USER_SPEAKER_ID
@@ -5302,6 +5335,7 @@ export function setup(ctx: SpindleFrontendContext) {
         preferences.skippedTrackerTags,
         null,
         true,
+        preferences.customSpeechMarkings,
       ), preferences.speakerAssignmentDebug)
       let review: SpeakerParseReview = { segments: localSegments, usedLlm: null, failed: false }
       if (preferences.speakerParsingMode !== 'off' || preferences.ttsTagStyle !== 'off') {
@@ -5324,7 +5358,7 @@ export function setup(ctx: SpindleFrontendContext) {
         review = { segments: localSegments, usedLlm: null, failed: true }
         setStatus('Historical speaker lookup unavailable; using the message-local parser.')
       }
-      const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers)
+      const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers, preferences.customSpeechMarkings)
       config.characterVoices[LUMIA_OOC_SPEAKER_ID] = config.lumiaOocVoice
       updateSpeakerDebugLog(
         messageId,
@@ -5372,8 +5406,8 @@ export function setup(ctx: SpindleFrontendContext) {
         })).values()]
       const uncastMatchPromise = preferences.autoVoiceCasting && uncastGroups.length
         ? requestUncastVoiceMatches(
-            playbackChat.id, messageId, preparePlaybackContent(message.content, preferences.skippedTrackerTags), hashMessageContent(message.content),
-            uncastGroups, uncastVoices, reservedVoices, preferences.ghostVoiceLifetime, preferences.speakerLookback, preferences.skippedTrackerTags,
+            playbackChat.id, messageId, preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings), hashMessageContent(message.content),
+            uncastGroups, uncastVoices, reservedVoices, preferences.ghostVoiceLifetime, preferences.speakerLookback, preferences.skippedTrackerTags, preferences.customSpeechMarkings,
             preferences.reductionComponents, castSpeakers,
           ).catch(error => {
             appendSpeakerDebugLog(`Uncast voice matching failed; using connection default: ${error instanceof Error ? error.message : String(error)}`)
@@ -5627,7 +5661,7 @@ export function setup(ctx: SpindleFrontendContext) {
             `TTS tag placement chunk 1/${chunks.length} started with ${chunks[0].length} speeches.`,
           )
           const firstPlacement = requestTagPlacements(
-            preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+            preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings),
             placementStyle,
             preferences.tagLlmConnectionId,
             preferences.tagLlmModel,
@@ -5669,7 +5703,7 @@ export function setup(ctx: SpindleFrontendContext) {
               const chunkStarted = Date.now()
               try {
                 const placements = await requestTagPlacements(
-                  preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+                  preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings),
                   placementStyle,
                   preferences.tagLlmConnectionId,
                   preferences.tagLlmModel,
@@ -5731,7 +5765,7 @@ export function setup(ctx: SpindleFrontendContext) {
         }
       }
       if (preferences.ttsTagStyle === 'fish3') {
-        restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags)
+        restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings)
       }
       if (plan.length === 0) throw new Error('This message has no playable narration or dialogue.')
       if (preferences.speakerAssignmentDebug) {
@@ -7922,6 +7956,10 @@ export function setup(ctx: SpindleFrontendContext) {
         explicitSpeakerTags = preferences.explicitSpeakerTags
         explicitSpeakerTagsInput.update({ value: explicitSpeakerTags })
       }
+      if (!customSpeechMarkingsDirty) {
+        customSpeechMarkings = preferences.customSpeechMarkings
+        customSpeechMarkingsInput.update({ value: customSpeechMarkings })
+      }
       if (!pronunciationDirty) {
         pronunciationRules = preferences.pronunciationRules
         pronunciationInput.update({ value: pronunciationRules })
@@ -8813,6 +8851,7 @@ export function setup(ctx: SpindleFrontendContext) {
       void saveSkippedTrackerTagsPreference(skippedTrackerTags)
     }
     if (explicitSpeakerTagsSaveTimer) { clearTimeout(explicitSpeakerTagsSaveTimer); void saveExplicitSpeakerTags(explicitSpeakerTags) }
+    if (customSpeechMarkingsSaveTimer) { clearTimeout(customSpeechMarkingsSaveTimer); void saveCustomSpeechMarkings(customSpeechMarkings) }
     if (pronunciationSaveTimer) { clearTimeout(pronunciationSaveTimer); void savePronunciationRules(pronunciationRules) }
     if (llmSettingsSaveTimer) {
       clearTimeout(llmSettingsSaveTimer)
@@ -8838,6 +8877,7 @@ export function setup(ctx: SpindleFrontendContext) {
     }
     skippedTrackerTagsInput.destroy()
     explicitSpeakerTagsInput.destroy()
+    customSpeechMarkingsInput.destroy()
     pronunciationInput.destroy()
     speakerParsingPicker.destroy()
     ttsTagPicker.destroy()

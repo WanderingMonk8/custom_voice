@@ -197,7 +197,7 @@ type FrontendMessage =
   | { type: 'chat_voice_auto_cast'; requestId: string; chatId: string; voices: FavoriteVoice[]; reserved: string[]; narratorMissing: boolean; userMissing: boolean; ghostLifetime: number }
   | { type: 'chat_voice_ghost_edit'; chatId: string; ghostId: string; voice?: string; promote?: boolean; remove?: boolean }
   | { type: 'chat_voice_get_message'; chatId: string; messageId: string; requestId: string }
-  | { type: 'chat_voice_match_uncast'; requestId: string; chatId: string; messageId: string; message: string; sourceHash: string; groups: UncastVoiceGroup[]; voices: FavoriteVoice[]; reserved: string[]; lifetime: number; speakerLookback?: number; skippedTrackerTags?: string; reduction?: Partial<Record<string, boolean>>; cast?: CastSpeaker[] }
+  | { type: 'chat_voice_match_uncast'; requestId: string; chatId: string; messageId: string; message: string; sourceHash: string; groups: UncastVoiceGroup[]; voices: FavoriteVoice[]; reserved: string[]; lifetime: number; speakerLookback?: number; skippedTrackerTags?: string; speechMarkings?: string; reduction?: Partial<Record<string, boolean>>; cast?: CastSpeaker[] }
   | {
       type: 'chat_voice_parse_message'
       chatId: string
@@ -209,6 +209,7 @@ type FrontendMessage =
       tagLlmConnectionId: string
       tagLlmModel: string
       skippedTrackerTags: string
+      speechMarkings?: string
       ghostVoiceLifetime: number
       speakerLookback: number
       debug: boolean
@@ -1212,6 +1213,7 @@ function queueSpeakerParse(
       userAliases.join(' / ') || 'User',
     )
     const skippedTrackerTags = payload.skippedTrackerTags.slice(0, 4_000)
+    const speechMarkings = typeof payload.speechMarkings === 'string' ? payload.speechMarkings.slice(0, 4_000) : ''
     const reduction = readReductionComponents(payload.reduction)
     const assistantIds = messages.filter(item => !item.is_user).map(item => item.id)
     const anchor = message.is_user
@@ -1220,7 +1222,7 @@ function queueSpeakerParse(
     const lifetime = Number.isFinite(payload.ghostVoiceLifetime) ? Math.min(1000, Math.max(1, Math.round(payload.ghostVoiceLifetime))) : 10
     const speakerLookback = Number.isFinite(payload.speakerLookback) ? Math.min(MAX_SPEAKER_LOOKBACK, Math.max(1, Math.round(payload.speakerLookback))) : DEFAULT_SPEAKER_LOOKBACK
     const activeGhostsForReview = activeGhostVoices(readGhostVoices(chat.metadata?.chat_voice_ghost_cast), assistantIds, anchor, lifetime)
-    const relationshipContext = relationshipReviewContext(messages, message.id, activeGhostsForReview, skippedTrackerTags, speakerLookback)
+    const relationshipContext = relationshipReviewContext(messages, message.id, activeGhostsForReview, skippedTrackerTags, speakerLookback, speechMarkings)
     const continuitySpeakerId: string | null = null
     for (const ghost of activeGhostsForReview) {
       if (!ghost.speakerId.startsWith('unconfigured:')) continue
@@ -1235,11 +1237,13 @@ function queueSpeakerParse(
       message.content ?? '',
       configuredSpeakers,
       skippedTrackerTags,
+      speechMarkings,
     )
     const namedSpeakerSubject = hasNamedSpeakerSubject(
       message.content ?? '',
       speakers,
       skippedTrackerTags,
+      speechMarkings,
     )
     const messageCardId = !message.is_user
       ? defaultMessageSpeakerId(message, cards, cards.map(card => card.id))
@@ -1259,6 +1263,7 @@ function queueSpeakerParse(
       skippedTrackerTags,
       historicalSpeakerId,
       true,
+      speechMarkings,
     ), payload.debug)
     const hasDecisionCapability = (spindle.host.capabilities['decisions-v1'] ?? 0) >= 1
     const tagStyle: TtsTagStyle = payload.tagStyle === 'gemini'
@@ -1273,6 +1278,7 @@ function queueSpeakerParse(
           speakers,
           message.is_user,
           skippedTrackerTags,
+          speechMarkings,
         )
       : null
     let decisionFallbackReason = payload.mode === 'off'
@@ -1308,6 +1314,7 @@ function queueSpeakerParse(
           relationshipReview: { version: 'cross-message-run-23', context: relationshipContext, speakerLookback, strategy: payload.runReview !== false ? 'run' : 'scene', focusedOpeningFallback: payload.focusedOpeningFallback === true, bestAvailableSpeaker: payload.bestAvailableSpeaker !== false },
           reduction,
           skippedTrackerTags,
+          speechMarkings,
         }))
         const cached = config.parsedMessages[payload.messageId]
         if (!payload.debug && !payload.shadowEvaluation && cached?.contentHash === decisionCacheHash) {
@@ -1687,6 +1694,7 @@ function queueSpeakerParse(
               historicalSpeakerId,
               evidenceOnly: true,
               skippedTrackerTagPairs: skippedTrackerTags,
+              speechMarkings,
               includeDebug: payload.debug,
               discourse: {
                 assessment: discourseAssessment,
@@ -1710,7 +1718,7 @@ function queueSpeakerParse(
                   applyRelationshipSpeakerReview(shadowPlan, shadowAnswers, reviewed, shadowReview.ghostOptions, null, null, true)
                   const shadowSegments = resolveSpeakerDecisionSegments(message.content ?? '', shadowPlan, shadowAnswers, speakers, {
                     isUserMessage: message.is_user, cardSpeakerId: null, historicalSpeakerId, evidenceOnly: true,
-                    skippedTrackerTagPairs: skippedTrackerTags, includeDebug: payload.debug,
+                    skippedTrackerTagPairs: skippedTrackerTags, speechMarkings, includeDebug: payload.debug,
                     discourse: { assessment: discourseAssessment, answers: discourse.answers, status: discourse.status },
                   })
                   const aligned = segments.length === shadowSegments.length && segments.every((segment, index) => segment.text === shadowSegments[index].text)
@@ -1742,7 +1750,7 @@ function queueSpeakerParse(
           const latestMessages = await spindle.chat.getMessages(payload.chatId) as Array<{ id: string; is_user: boolean; content?: string }>
           const latestChat = await spindle.chats.get(payload.chatId, userId) as ChatLike | null
           const latestMessage = latestMessages.find(item => item.id === payload.messageId)
-          const latestContext = relationshipReviewContext(latestMessages, payload.messageId, activeGhostsForReview, skippedTrackerTags, speakerLookback)
+          const latestContext = relationshipReviewContext(latestMessages, payload.messageId, activeGhostsForReview, skippedTrackerTags, speakerLookback, speechMarkings)
           if (!latestMessage || !latestChat || hashMessageContent(latestMessage.content ?? '') !== hashMessageContent(message.content ?? '')
             || JSON.stringify(latestContext.previousMessages) !== JSON.stringify(relationshipContext.previousMessages)
             || hashMessageContent(JSON.stringify(latestChat.metadata ?? {})) !== hashMessageContent(JSON.stringify(chat.metadata ?? {}))) {
@@ -2347,7 +2355,7 @@ spindle.onFrontendMessage(async (rawPayload: unknown, userId, frontendSessionId)
         const savedGhosts = readGhostVoices(chat.metadata?.chat_voice_ghost_cast)
         const lifetime = Number.isFinite(payload.lifetime) ? Math.min(1000, Math.max(1, Math.round(payload.lifetime))) : 10
         const eligibleGhosts = activeGhostVoices(savedGhosts, assistantIds, anchor, lifetime)
-        const matchingContext = relationshipReviewContext(messages, payload.messageId, eligibleGhosts, payload.skippedTrackerTags ?? '', payload.speakerLookback ?? DEFAULT_SPEAKER_LOOKBACK)
+        const matchingContext = relationshipReviewContext(messages, payload.messageId, eligibleGhosts, payload.skippedTrackerTags ?? '', payload.speakerLookback ?? DEFAULT_SPEAKER_LOOKBACK, typeof payload.speechMarkings === 'string' ? payload.speechMarkings.slice(0, 4_000) : '')
         const safeGhostContext = matchingContext.ghosts
         const ghosts = eligibleGhosts.flatMap(ghost => {
           const safe = safeGhostContext.find(item => item.id === ghost.id)

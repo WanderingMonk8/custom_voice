@@ -3441,8 +3441,9 @@ export function addUnconfiguredDialogueSpeakers(
   content: string,
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
+  speechMarkings = '',
 ): CharacterLike[] {
-  const preparedContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+  const preparedContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   const result = [...speakers]
   const knownAliases = new Set(result.flatMap(speaker => (
     speakerAliases(speaker.name).map(alias => alias.toLowerCase())
@@ -3531,8 +3532,9 @@ export function hasNamedSpeakerMention(
   content: string,
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
+  speechMarkings = '',
 ): boolean {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   return speakers.some(speaker => speakerAliases(speaker.name).some(alias => (
     new RegExp(`\\b${escapedPattern(alias)}\\b`, 'iu').test(playbackContent)
   )))
@@ -4007,8 +4009,35 @@ export function stripSkippedTrackerBlocks(content: string, tagPairs: string): st
   return result
 }
 
-export function preparePlaybackContent(content: string, skippedTrackerTagPairs = ''): string {
-  return stripPlaybackMarkup(stripSkippedTrackerBlocks(content, skippedTrackerTagPairs))
+/** Parse comma-separated custom speech delimiters, longest first. */
+function customSpeechMarkings(settings: string): string[] {
+  const markers: string[] = []
+  const seen = new Set<string>()
+  for (const entry of settings.split(',')) {
+    const marker = entry.trim()
+    if (!marker || marker.length > 16 || /[<>\s]/u.test(marker) || seen.has(marker)) continue
+    seen.add(marker)
+    markers.push(marker)
+    if (markers.length >= 32) break
+  }
+  return markers.sort((left, right) => right.length - left.length)
+}
+
+/**
+ * Turn paired custom speech delimiters into standard quote delimiters before
+ * markup stripping and quote parsing. Replacing each marker with a padded quote
+ * keeps text offsets stable for sound and explicit-speaker alignment.
+ */
+export function applyCustomSpeechMarkings(content: string, settings: string): string {
+  const markers = customSpeechMarkings(settings)
+  if (!markers.length) return content
+  const pattern = new RegExp(markers.map(marker => escapedPattern(marker)).join('|'), 'gu')
+  return content.replace(pattern, marker => `"${' '.repeat(marker.length - 1)}`)
+}
+
+export function preparePlaybackContent(content: string, skippedTrackerTagPairs = '', speechMarkings = ''): string {
+  const visible = stripSkippedTrackerBlocks(content, skippedTrackerTagPairs)
+  return stripPlaybackMarkup(applyCustomSpeechMarkings(visible, speechMarkings))
     // Rich-text sources may preserve quote entities, and some model outputs emit
     // the same opening mark twice. A doubled opener shifts a global quote regex
     // by one delimiter, turning later dialogue into narration and vice versa.
@@ -4135,17 +4164,18 @@ function appendGenericSegments(result: PlaybackSegment[], text: string, defaultS
   if (narration) result.push({ text: narration, speakerId: null })
 }
 
-export function parseMultiVoiceSegments(content: string, defaultSpeakerId: string | null): PlaybackSegment[] {
-  const named = extractNamedDialogue(content)
+export function parseMultiVoiceSegments(content: string, defaultSpeakerId: string | null, speechMarkings = ''): PlaybackSegment[] {
+  const markedContent = applyCustomSpeechMarkings(content, speechMarkings)
+  const named = extractNamedDialogue(markedContent)
   const result: PlaybackSegment[] = []
   let cursor = 0
   for (const dialogue of named) {
-    appendGenericSegments(result, content.slice(cursor, dialogue.start), defaultSpeakerId)
+    appendGenericSegments(result, markedContent.slice(cursor, dialogue.start), defaultSpeakerId)
     const speech = cleanPlaybackText(dialogue.text)
     if (speech) result.push({ text: speech, speakerId: npcSpeakerId(dialogue.name) })
     cursor = dialogue.end
   }
-  appendGenericSegments(result, content.slice(cursor), defaultSpeakerId)
+  appendGenericSegments(result, markedContent.slice(cursor), defaultSpeakerId)
 
   const merged: PlaybackSegment[] = []
   for (const segment of result) {
@@ -4469,8 +4499,9 @@ export function hasNamedSpeakerSubject(
   content: string,
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
+  speechMarkings = '',
 ): boolean {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   return playbackParagraphs(playbackContent).some(paragraph => {
     const mentions = mentionedSpeakers(paragraph.text, speakers)
     return preferredMentionedSpeaker(paragraph.text, speakers, mentions) !== null
@@ -4490,11 +4521,12 @@ export function eligibleCardFallbackSpeakerId(
   cardSpeakerId: string | null,
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
+  speechMarkings = '',
 ): string | null {
   if (!cardSpeakerId) return null
   const alternativeSpeakers = speakers.filter(speaker => speaker.id !== cardSpeakerId)
-  if (hasNamedSpeakerSubject(content, alternativeSpeakers, skippedTrackerTagPairs)) return null
-  return hasExplicitUncastCue(content, skippedTrackerTagPairs) ? null : cardSpeakerId
+  if (hasNamedSpeakerSubject(content, alternativeSpeakers, skippedTrackerTagPairs, speechMarkings)) return null
+  return hasExplicitUncastCue(content, skippedTrackerTagPairs, speechMarkings) ? null : cardSpeakerId
 }
 
 function currentParagraphSpeaker(
@@ -4935,8 +4967,8 @@ function canContinueSpeaker(
   return true
 }
 
-export function speakerReviewQuotes(content: string, skippedTrackerTagPairs = ''): string[] {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+export function speakerReviewQuotes(content: string, skippedTrackerTagPairs = '', speechMarkings = ''): string[] {
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   return playbackQuotes(playbackContent).map(quote => cleanPlaybackText(quote.text))
 }
 
@@ -5010,8 +5042,9 @@ export function buildSpeakerDecisionPlan(
   speakers: CharacterLike[],
   isUserMessage: boolean,
   skippedTrackerTagPairs = '',
+  speechMarkings = '',
 ): SpeakerDecisionPlan {
-  const message = preparePlaybackContent(content, skippedTrackerTagPairs)
+  const message = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   const paragraphs = playbackParagraphs(message)
   const quotes = playbackQuotes(message)
   const optionSpeakerIds: Record<string, string> = {}
@@ -5356,13 +5389,13 @@ export function previousContinuitySpeaker(messages: Array<{ id: string; is_user:
 }
 
 /** Recover pre-continuity records only when cached speech and a ghost occurrence agree. */
-export function recoverPreviousGhostContinuity(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, parsed: Record<string, CachedMessageParse>, ghosts: GhostVoice[], skippedTags = ''): string | null {
+export function recoverPreviousGhostContinuity(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, parsed: Record<string, CachedMessageParse>, ghosts: GhostVoice[], skippedTags = '', speechMarkings = ''): string | null {
   const index = messages.findIndex(message => message.id === targetId)
   if (index < 0) return null
   const prior = messages.slice(0, index).filter(message => !message.is_user).at(-1)
   if (!prior) return null
   const segments = parsed[prior.id]?.segments
-  const expected = buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags).state.speeches
+  const expected = buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags, speechMarkings).state.speeches
   if (!expected.length || expected.length > 64) return null
   // Occurrences encode the exact spoken text; require one ghost to cover every
   // quote so a mixed-speaker message cannot create a false continuation.
@@ -5390,19 +5423,19 @@ export function recoverPreviousGhostContinuity(messages: Array<{ id: string; is_
 }
 
 /** Bootstrap continuity from an unambiguous named subject in the prior turn. */
-export function previousNamedGhostContinuity(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, ghosts: GhostVoice[], configured: CharacterLike[], skippedTags = ''): string | null {
+export function previousNamedGhostContinuity(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, ghosts: GhostVoice[], configured: CharacterLike[], skippedTags = '', speechMarkings = ''): string | null {
   const index = messages.findIndex(message => message.id === targetId)
   if (index < 0) return null
   const prior = messages.slice(0, index).filter(message => !message.is_user).at(-1)
-  if (!prior || !buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags).state.speeches.length) return null
+  if (!prior || !buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags, speechMarkings).state.speeches.length) return null
   const candidates = ghosts.flatMap(ghost => {
     const names = ghostCastAliases(ghost).filter(alias => !isDescriptiveGhostLabel(alias))
     return names.length ? [{ id: `ghost:${ghost.id}`, name: names.join(' / ') }] : []
   })
-  const active = candidates.filter(candidate => hasNamedSpeakerSubject(prior.content ?? '', [candidate], skippedTags))
+  const active = candidates.filter(candidate => hasNamedSpeakerSubject(prior.content ?? '', [candidate], skippedTags, speechMarkings))
   if (active.length !== 1) return null
   const otherCast = configured.filter(speaker => speaker.id !== USER_SPEAKER_ID)
-  const priorNarration = narrativeOnly(preparePlaybackContent(prior.content ?? '', skippedTags))
+  const priorNarration = narrativeOnly(preparePlaybackContent(prior.content ?? '', skippedTags, speechMarkings))
   if (hasSpeakerMentions(mentionedSpeakers(priorNarration, otherCast))) return null
   return active[0].id
 }
@@ -5412,14 +5445,14 @@ export const DEFAULT_SPEAKER_LOOKBACK = 6
 export const MAX_SPEAKER_LOOKBACK = 100
 
 /** Look back through assistant turns, stopping at clear or conflicting evidence. */
-export function lookbackSpeakerContinuity(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, records: unknown, parsed: Record<string, CachedMessageParse>, ghosts: GhostVoice[], configured: CharacterLike[], skippedTags = '', limit = DEFAULT_SPEAKER_LOOKBACK, diagnostics?: string[]): string | null {
+export function lookbackSpeakerContinuity(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, records: unknown, parsed: Record<string, CachedMessageParse>, ghosts: GhostVoice[], configured: CharacterLike[], skippedTags = '', limit = DEFAULT_SPEAKER_LOOKBACK, diagnostics?: string[], speechMarkings = ''): string | null {
   const index = messages.findIndex(message => message.id === targetId)
   if (index < 0) return null
   const target = messages[index]
   const count = Number.isFinite(limit) ? Math.max(1, Math.min(MAX_SPEAKER_LOOKBACK, Math.round(limit))) : DEFAULT_SPEAKER_LOOKBACK
   const preceding = messages.slice(0, index).filter(message => !message.is_user).slice(-count).reverse()
   for (const prior of preceding) {
-    if (!buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags).state.speeches.length) continue
+    if (!buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags, speechMarkings).state.speeches.length) continue
     const view = [prior, target]
     // Names introduced after this turn must not leak into earlier replays.
     const priorIndex = messages.findIndex(message => message.id === prior.id)
@@ -5440,7 +5473,7 @@ export function lookbackSpeakerContinuity(messages: Array<{ id: string; is_user:
     const cast = configured.filter(speaker => speaker.id !== USER_SPEAKER_ID)
     const record = previousContinuitySpeaker(view, targetId, records)
     if (record) { diagnostics?.push(`${prior.id}: saved continuity -> ${record}`); return record }
-    const priorPlan = buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags)
+    const priorPlan = buildSpeakerDecisionPlan(prior.content ?? '', [], false, skippedTags, speechMarkings)
     const lastSpeech = priorPlan.state.speeches.at(-1)
     const ghostSpeakers = availableGhosts.flatMap(ghost => {
       const aliases = ghostCastAliases(ghost).filter(alias => !isDescriptiveGhostLabel(alias))
@@ -5456,7 +5489,7 @@ export function lookbackSpeakerContinuity(messages: Array<{ id: string; is_user:
     }
     // Walk the closing run backwards: an earlier interruption should not
     // obscure a named speaker who subsequently resumes the conversation.
-    const priorContent = preparePlaybackContent(prior.content ?? '', skippedTags)
+    const priorContent = preparePlaybackContent(prior.content ?? '', skippedTags, speechMarkings)
     const lastQuote = playbackQuotes(priorContent).at(-1)
     const candidates = [...cast, ...ghostSpeakers]
     if (lastQuote) {
@@ -5476,32 +5509,32 @@ export function lookbackSpeakerContinuity(messages: Array<{ id: string; is_user:
         if (mentions.clean.size > 1) break
       }
     }
-    const named = previousNamedGhostContinuity(view, targetId, availableGhosts, cast, skippedTags)
+    const named = previousNamedGhostContinuity(view, targetId, availableGhosts, cast, skippedTags, speechMarkings)
     if (named) { diagnostics?.push(`${prior.id}: named subject -> ${named}`); return named }
-    const matchedCast = cast.filter(speaker => hasNamedSpeakerSubject(prior.content ?? '', [speaker], skippedTags))
-    const matchedGhosts = availableGhosts.filter(ghost => ghostCastAliases(ghost).some(alias => !isDescriptiveGhostLabel(alias) && hasNamedSpeakerSubject(prior.content ?? '', [{ id: `ghost:${ghost.id}`, name: alias }], skippedTags)))
+    const matchedCast = cast.filter(speaker => hasNamedSpeakerSubject(prior.content ?? '', [speaker], skippedTags, speechMarkings))
+    const matchedGhosts = availableGhosts.filter(ghost => ghostCastAliases(ghost).some(alias => !isDescriptiveGhostLabel(alias) && hasNamedSpeakerSubject(prior.content ?? '', [{ id: `ghost:${ghost.id}`, name: alias }], skippedTags, speechMarkings)))
     if (matchedCast.length + matchedGhosts.length > 1) { diagnostics?.push(`${prior.id}: conflicting named subjects`); return CONTINUITY_LOOKBACK_BLOCKED }
     if (matchedCast.length === 1) { diagnostics?.push(`${prior.id}: named cast subject -> ${matchedCast[0].id}`); return matchedCast[0].id }
     if (matchedGhosts.length === 1) {
-      if (hasSpeakerMentions(mentionedSpeakers(narrativeOnly(preparePlaybackContent(prior.content ?? '', skippedTags)), cast))) { diagnostics?.push(`${prior.id}: named cast conflict`); return CONTINUITY_LOOKBACK_BLOCKED }
+      if (hasSpeakerMentions(mentionedSpeakers(narrativeOnly(preparePlaybackContent(prior.content ?? '', skippedTags, speechMarkings)), cast))) { diagnostics?.push(`${prior.id}: named cast conflict`); return CONTINUITY_LOOKBACK_BLOCKED }
       const id = `ghost:${matchedGhosts[0].id}`
       diagnostics?.push(`${prior.id}: named temporary subject -> ${id}`)
       return id
     }
-    const recovered = recoverPreviousGhostContinuity(view, targetId, parsed, availableGhosts, skippedTags)
+    const recovered = recoverPreviousGhostContinuity(view, targetId, parsed, availableGhosts, skippedTags, speechMarkings)
     if (recovered) { diagnostics?.push(`${prior.id}: recorded speech -> ${recovered}`); return recovered }
     const rawRecord = records && typeof records === 'object' && !Array.isArray(records) ? (records as Record<string, unknown>)[prior.id] : null
     if (rawRecord && typeof rawRecord === 'object' && (rawRecord as Record<string, unknown>).contentHash === hashMessageContent(prior.content ?? '') && (rawRecord as Record<string, unknown>).speakerId === null) { diagnostics?.push(`${prior.id}: saved ambiguous or mixed speaker`); return CONTINUITY_LOOKBACK_BLOCKED }
-    const discovered = addUnconfiguredDialogueSpeakers(prior.content ?? '', configured, skippedTags)
+    const discovered = addUnconfiguredDialogueSpeakers(prior.content ?? '', configured, skippedTags, speechMarkings)
       .filter(speaker => speaker.id.startsWith('unconfigured:') && !/^(?:what|who|where|when|why|how)$/iu.test(speaker.name))
-    if (discovered.some(speaker => hasNamedSpeakerSubject(prior.content ?? '', [speaker], skippedTags)) || hasAnonymousSpeechAttribution(preparePlaybackContent(prior.content ?? '', skippedTags))) { diagnostics?.push(`${prior.id}: another unconfigured speaker`); return CONTINUITY_LOOKBACK_BLOCKED }
+    if (discovered.some(speaker => hasNamedSpeakerSubject(prior.content ?? '', [speaker], skippedTags, speechMarkings)) || hasAnonymousSpeechAttribution(preparePlaybackContent(prior.content ?? '', skippedTags, speechMarkings))) { diagnostics?.push(`${prior.id}: another unconfigured speaker`); return CONTINUITY_LOOKBACK_BLOCKED }
     diagnostics?.push(`${prior.id}: no clear speaker`)
   }
   return null
 }
 
 /** Prepare only earlier, tracker-free context, including when replaying old messages. */
-export function relationshipReviewContext(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, ghosts: GhostVoice[], skippedTags = '', limit = DEFAULT_SPEAKER_LOOKBACK): RelationshipReviewContext {
+export function relationshipReviewContext(messages: Array<{ id: string; is_user: boolean; content?: string }>, targetId: string, ghosts: GhostVoice[], skippedTags = '', limit = DEFAULT_SPEAKER_LOOKBACK, speechMarkings = ''): RelationshipReviewContext {
   const target = messages.findIndex(message => message.id === targetId)
   if (target < 0) return { previousMessages: [], ghosts: [] }
   const prior = messages.slice(0, target)
@@ -5510,14 +5543,14 @@ export function relationshipReviewContext(messages: Array<{ id: string; is_user:
   let remaining = 24_000
   const previousMessages = prior.slice(-count).reverse().flatMap(message => {
     if (remaining <= 0) return []
-    const text = preparePlaybackContent(message.content ?? '', skippedTags).slice(-Math.min(4_000, remaining))
+    const text = preparePlaybackContent(message.content ?? '', skippedTags, speechMarkings).slice(-Math.min(4_000, remaining))
     remaining -= text.length
     return text ? [{ id: message.id, role: message.is_user ? 'user' as const : 'assistant' as const, text, anchors: interactionAnchors(text, 8) }] : []
   }).reverse()
   let ghostBudget = 12_000
   const takeGhostText = (text: string, limit: number): string => {
     if (ghostBudget <= 0) return ''
-    const selected = preparePlaybackContent(text, skippedTags).slice(-Math.min(limit, ghostBudget))
+    const selected = preparePlaybackContent(text, skippedTags, speechMarkings).slice(-Math.min(limit, ghostBudget))
     ghostBudget -= selected.length
     return selected
   }
@@ -6670,11 +6703,11 @@ export function applyFishScopedCues(text: string, cues: unknown): string {
 }
 
 /** Restore authored Fish scopes only when their full text maps to one job. */
-export function restoreFishScopedCues<T extends { text: string }>(plan: T[], content: string, skippedTags: string): void {
+export function restoreFishScopedCues<T extends { text: string }>(plan: T[], content: string, skippedTags: string, speechMarkings = ''): void {
   const visible = stripSkippedTrackerBlocks(content, skippedTags)
   const pattern = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>([^<>]+)<\/\1>/giu
   for (const match of visible.matchAll(pattern)) {
-    const phrase = preparePlaybackContent(match[2], '').trim()
+    const phrase = preparePlaybackContent(match[2], '', speechMarkings).trim()
     if (!phrase) continue
     const indexes = plan.flatMap((item, index) => item.text.includes(phrase) ? [index] : [])
     if (indexes.length !== 1) continue
@@ -9404,8 +9437,8 @@ export function decodeSpeakerChain(
  * an anonymous role or an unnamed turn. Pronoun-only scenes do not count, so a
  * unique card can still own a whole-message uncast identity.
  */
-function hasExplicitUncastCue(content: string, skippedTrackerTagPairs = ''): boolean {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+function hasExplicitUncastCue(content: string, skippedTrackerTagPairs = '', speechMarkings = ''): boolean {
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   const narration = cleanPlaybackText(narrativeOnly(playbackContent))
   return ANONYMOUS_ROLE_IDENTITY_PATTERN.test(narration)
     || hasAnonymousHumanSubject(narration)
@@ -9506,6 +9539,7 @@ export function resolveSpeakerDecisionSegments(
     historicalSpeakerId: string | null
     evidenceOnly?: boolean
     skippedTrackerTagPairs?: string
+    speechMarkings?: string
     includeDebug?: boolean
     /**
      * Discourse escalation results. The assessment keeps rejected runs so
@@ -9596,12 +9630,12 @@ export function resolveSpeakerDecisionSegments(
     .some(identity => identity !== undefined)
   const hasUncastIdentity = [...paragraphIdentities.values(), ...speechIdentities]
     .some(identity => identity === UNCAST_SPEAKER_ID)
-  const explicitUncastCue = hasExplicitUncastCue(content, options.skippedTrackerTagPairs ?? '')
+  const explicitUncastCue = hasExplicitUncastCue(content, options.skippedTrackerTagPairs ?? '', options.speechMarkings ?? '')
   const alternativeSpeakers = plan.state.speakers
     .filter(speaker => speaker.id !== options.cardSpeakerId)
     .map(speaker => ({ id: speaker.id, name: speaker.name }))
   const namedAlternative = alternativeSpeakers.length > 0
-    && hasNamedSpeakerSubject(content, alternativeSpeakers, options.skippedTrackerTagPairs ?? '')
+    && hasNamedSpeakerSubject(content, alternativeSpeakers, options.skippedTrackerTagPairs ?? '', options.speechMarkings ?? '')
   const speechEvaluations = new Map(plan.state.speeches.map(speech => [
     speech.id,
     evaluateSpeakerDecisionAnswer(answers[`speech_${speech.id}`], plan.optionSpeakerIds),
@@ -9742,6 +9776,7 @@ export function resolveSpeakerDecisionSegments(
     options.skippedTrackerTagPairs ?? '',
     null,
     true,
+    options.speechMarkings ?? '',
   ).map(segment => {
     if (!segment.debugPath?.some(step => step.startsWith('segment-type:speech'))) {
       return options.includeDebug ? segment : { text: segment.text, speakerId: segment.speakerId }
@@ -9937,6 +9972,7 @@ export function needsLlmSpeakerReview(
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
   historicalSpeakerId: string | null = null,
+  speechMarkings = '',
 ): boolean {
   return speakerReviewQuoteIndexes(
     content,
@@ -9944,6 +9980,7 @@ export function needsLlmSpeakerReview(
     speakers,
     skippedTrackerTagPairs,
     historicalSpeakerId,
+    speechMarkings,
   ).length > 0
 }
 
@@ -9953,6 +9990,7 @@ export function speakerReviewQuoteIndexes(
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
   historicalSpeakerId: string | null = null,
+  speechMarkings = '',
 ): number[] {
   const indexes = new Set<number>()
   parseRosterVoiceSegmentsInternal(
@@ -9964,6 +10002,8 @@ export function speakerReviewQuoteIndexes(
     historicalSpeakerId,
     false,
     indexes,
+    false,
+    speechMarkings,
   )
   return [...indexes]
 }
@@ -9978,8 +10018,9 @@ function parseRosterVoiceSegmentsInternal(
   preserveLocalOnNullOverride = false,
   lowConfidenceQuoteIndexes?: Set<number>,
   includeDebug = false,
+  speechMarkings = '',
 ): PlaybackSegment[] {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   const result: PlaybackSegment[] = []
   const quotes = playbackQuotes(playbackContent)
   const paragraphs = playbackParagraphs(playbackContent)
@@ -10192,6 +10233,7 @@ export function parseRosterVoiceSegments(
   skippedTrackerTagPairs = '',
   historicalSpeakerId: string | null = null,
   includeDebug = false,
+  speechMarkings = '',
 ): PlaybackSegment[] {
   return parseRosterVoiceSegmentsInternal(
     content,
@@ -10203,6 +10245,7 @@ export function parseRosterVoiceSegments(
     false,
     undefined,
     includeDebug,
+    speechMarkings,
   )
 }
 
@@ -10215,6 +10258,7 @@ export function parseRosterVoiceSegmentsWithAssignments(
   historicalSpeakerId: string | null = null,
   preserveLocalOnNullOverride = false,
   includeDebug = false,
+  speechMarkings = '',
 ): PlaybackSegment[] {
   return parseRosterVoiceSegmentsInternal(
     content,
@@ -10226,6 +10270,7 @@ export function parseRosterVoiceSegmentsWithAssignments(
     preserveLocalOnNullOverride,
     undefined,
     includeDebug,
+    speechMarkings,
   )
 }
 
@@ -10236,13 +10281,14 @@ export function previousAssistantSpeakerFallback(
   previousDefaultSpeakerId: string | null,
   speakers: CharacterLike[],
   skippedTrackerTagPairs = '',
+  speechMarkings = '',
 ): string | null {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs)
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings)
   const quoteMatches = playbackQuotes(playbackContent)
     .filter(quote => !!cleanPlaybackText(quote.text))
   if (quoteMatches.length === 0) return null
 
-  const previousContent = preparePlaybackContent(previousAssistantContent, skippedTrackerTagPairs)
+  const previousContent = preparePlaybackContent(previousAssistantContent, skippedTrackerTagPairs, speechMarkings)
   const previousParagraphs = playbackParagraphs(previousContent)
   let previousSpeakerId: string | null = null
   for (let index = previousParagraphs.length - 1; index >= 0; index--) {
@@ -10263,6 +10309,12 @@ export function previousAssistantSpeakerFallback(
       previousDefaultSpeakerId,
       speakers,
       skippedTrackerTagPairs,
+      undefined,
+      null,
+      false,
+      undefined,
+      false,
+      speechMarkings,
     )
     for (let index = previousSegments.length - 1; index >= 0; index--) {
       if (previousSegments[index].speakerId) {
@@ -10334,6 +10386,7 @@ export function detectCharacters(
   candidates: CharacterLike[],
   messageLimit: number,
   fallbackCharacterId: string | null,
+  speechMarkings = '',
 ): DetectedCharacter[] {
   const byName = new Map<string, CharacterLike>()
   for (const character of candidates) {
@@ -10352,7 +10405,7 @@ export function detectCharacters(
 
   for (let index = window.length - 1; index >= 0; index--) {
     const message = window[index]
-    const namedDialogue = extractNamedDialogue(message.content ?? '')
+    const namedDialogue = extractNamedDialogue(applyCustomSpeechMarkings(message.content ?? '', speechMarkings))
     for (let dialogueIndex = namedDialogue.length - 1; dialogueIndex >= 0; dialogueIndex--) {
       const dialogue = namedDialogue[dialogueIndex]
       const matchingCard = byName.get(dialogue.name.toLowerCase())

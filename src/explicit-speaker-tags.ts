@@ -13,7 +13,7 @@ export function explicitSpeakerTagRules(settings: string): Array<{ tag: string; 
 }
 
 /** Apply names only to safely aligned portions; leave unrelated segments untouched. */
-export function applyExplicitSpeakerTags(content: string, skipped: string, settings: string, segments: PlaybackSegment[], speakers: CharacterLike[]): PlaybackSegment[] {
+export function applyExplicitSpeakerTags(content: string, skipped: string, settings: string, segments: PlaybackSegment[], speakers: CharacterLike[], speechMarkings = ''): PlaybackSegment[] {
   const rules = explicitSpeakerTagRules(settings)
   if (!rules.some(rule => rule.tag === 'lumia_ooc')) rules.push({ tag: 'lumia_ooc', attribute: 'name' })
   const raw = stripSkippedTrackerBlocks(content, skipped)
@@ -26,8 +26,8 @@ export function applyExplicitSpeakerTags(content: string, skipped: string, setti
       const name = named?.[2]?.trim()
       if ((!name && tag !== 'lumia_ooc') || (name && (name.length > 64 || /[<>]/u.test(name))) || !match[2].trim()) continue
       const bodyStart = match.index! + match[0].indexOf('>') + 1
-      const start = preparePlaybackContent(raw.slice(0, bodyStart)).length
-      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length
+      const start = preparePlaybackContent(raw.slice(0, bodyStart), '', speechMarkings).length
+      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length), '', speechMarkings).length
       const matches = name ? speakers.filter(speaker => speakerAliases(speaker.name).some(alias => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : []
       ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) })
     }
@@ -35,7 +35,7 @@ export function applyExplicitSpeakerTags(content: string, skipped: string, setti
   if (!ranges.length) return segments
   ranges.sort((a, b) => a.start - b.start)
   if (ranges.some((range, index) => index > 0 && range.start < ranges[index - 1].end)) throw new Error('Overlapping explicit speaker tags cannot be safely assigned.')
-  const source = preparePlaybackContent(raw)
+  const source = preparePlaybackContent(raw, '', speechMarkings)
   const output: PlaybackSegment[] = []
   let cursor = 0
   const mapped = new Set<typeof ranges[number]>()

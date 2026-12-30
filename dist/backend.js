@@ -2053,8 +2053,8 @@ var INTRODUCTORY_PREPOSITIONAL_PHRASE_PATTERN = new RegExp(
 function unconfiguredSpeakerId(name) {
   return `unconfigured:${normalizeSpeakerName(name).toLowerCase()}`;
 }
-function addUnconfiguredDialogueSpeakers(content, speakers, skippedTrackerTagPairs = "") {
-  const preparedContent = preparePlaybackContent(content, skippedTrackerTagPairs);
+function addUnconfiguredDialogueSpeakers(content, speakers, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const preparedContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   const result = [...speakers];
   const knownAliases = new Set(result.flatMap((speaker) => speakerAliases(speaker.name).map((alias) => alias.toLowerCase())));
   const narrationForNames = narrativeOnly(preparedContent);
@@ -2469,8 +2469,27 @@ function stripSkippedTrackerBlocks(content, tagPairs) {
   }
   return result;
 }
-function preparePlaybackContent(content, skippedTrackerTagPairs = "") {
-  return stripPlaybackMarkup(stripSkippedTrackerBlocks(content, skippedTrackerTagPairs)).replace(/&quot;|&#34;|&#x22;/giu, '"').replace(/["“”]{2,}/gu, '"');
+function customSpeechMarkings(settings) {
+  const markers = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of settings.split(",")) {
+    const marker = entry.trim();
+    if (!marker || marker.length > 16 || /[<>\s]/u.test(marker) || seen.has(marker)) continue;
+    seen.add(marker);
+    markers.push(marker);
+    if (markers.length >= 32) break;
+  }
+  return markers.sort((left, right) => right.length - left.length);
+}
+function applyCustomSpeechMarkings(content, settings) {
+  const markers = customSpeechMarkings(settings);
+  if (!markers.length) return content;
+  const pattern = new RegExp(markers.map((marker) => escapedPattern(marker)).join("|"), "gu");
+  return content.replace(pattern, (marker) => `"${" ".repeat(marker.length - 1)}`);
+}
+function preparePlaybackContent(content, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const visible = stripSkippedTrackerBlocks(content, skippedTrackerTagPairs);
+  return stripPlaybackMarkup(applyCustomSpeechMarkings(visible, speechMarkings)).replace(/&quot;|&#34;|&#x22;/giu, '"').replace(/["“”]{2,}/gu, '"');
 }
 function cleanPlaybackText(value) {
   return decodePlaybackEntities(stripPlaybackMarkup(value)).replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ").replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -3153,8 +3172,8 @@ function hasAnonymousSpeechAttribution(text) {
 function hasLeadingPronounSubject(text) {
   return /^(?:he|she|they)\b/iu.test(narrativeOnly(text).trimStart());
 }
-function hasNamedSpeakerSubject(content, speakers, skippedTrackerTagPairs = "") {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs);
+function hasNamedSpeakerSubject(content, speakers, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   return playbackParagraphs(playbackContent).some((paragraph) => {
     const mentions = mentionedSpeakers(paragraph.text, speakers);
     return preferredMentionedSpeaker(paragraph.text, speakers, mentions) !== null;
@@ -3477,8 +3496,8 @@ function speakerDecisionCriteria(stateSpeakers) {
     [DECISION_UNCLEAR_OPTION, "The text does not establish a reliable character identity."]
   ]);
 }
-function buildSpeakerDecisionPlan(content, speakers, isUserMessage, skippedTrackerTagPairs = "") {
-  const message = preparePlaybackContent(content, skippedTrackerTagPairs);
+function buildSpeakerDecisionPlan(content, speakers, isUserMessage, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const message = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   const paragraphs = playbackParagraphs(message);
   const quotes = playbackQuotes(message);
   const optionSpeakerIds = {};
@@ -3727,7 +3746,7 @@ function normalizedQuoteText(text) {
 }
 var DEFAULT_SPEAKER_LOOKBACK = 6;
 var MAX_SPEAKER_LOOKBACK = 100;
-function relationshipReviewContext(messages, targetId, ghosts, skippedTags = "", limit = DEFAULT_SPEAKER_LOOKBACK) {
+function relationshipReviewContext(messages, targetId, ghosts, skippedTags = "", limit = DEFAULT_SPEAKER_LOOKBACK, speechMarkings = "") {
   const target = messages.findIndex((message) => message.id === targetId);
   if (target < 0) return { previousMessages: [], ghosts: [] };
   const prior = messages.slice(0, target);
@@ -3736,14 +3755,14 @@ function relationshipReviewContext(messages, targetId, ghosts, skippedTags = "",
   let remaining = 24e3;
   const previousMessages = prior.slice(-count).reverse().flatMap((message) => {
     if (remaining <= 0) return [];
-    const text = preparePlaybackContent(message.content ?? "", skippedTags).slice(-Math.min(4e3, remaining));
+    const text = preparePlaybackContent(message.content ?? "", skippedTags, speechMarkings).slice(-Math.min(4e3, remaining));
     remaining -= text.length;
     return text ? [{ id: message.id, role: message.is_user ? "user" : "assistant", text, anchors: interactionAnchors(text, 8) }] : [];
   }).reverse();
   let ghostBudget = 12e3;
   const takeGhostText = (text, limit2) => {
     if (ghostBudget <= 0) return "";
-    const selected = preparePlaybackContent(text, skippedTags).slice(-Math.min(limit2, ghostBudget));
+    const selected = preparePlaybackContent(text, skippedTags, speechMarkings).slice(-Math.min(limit2, ghostBudget));
     ghostBudget -= selected.length;
     return selected;
   };
@@ -6661,8 +6680,8 @@ function decodeSpeakerChain(plan, answers) {
   }
   return decisions;
 }
-function hasExplicitUncastCue(content, skippedTrackerTagPairs = "") {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs);
+function hasExplicitUncastCue(content, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   const narration = cleanPlaybackText(narrativeOnly(playbackContent));
   return ANONYMOUS_ROLE_IDENTITY_PATTERN.test(narration) || hasAnonymousHumanSubject(narration) || SPEAKER_TURN_SWITCH_PATTERN.test(narration);
 }
@@ -6774,9 +6793,9 @@ function resolveSpeakerDecisionSegments(content, plan, answers, speakers, option
   applyConversationFlow(plan, answers, speechIdentities, conversationFlowPaths);
   const hasLocalIdentity = [...paragraphIdentities.values(), ...speechIdentities].some((identity) => identity !== void 0);
   const hasUncastIdentity = [...paragraphIdentities.values(), ...speechIdentities].some((identity) => identity === UNCAST_SPEAKER_ID);
-  const explicitUncastCue = hasExplicitUncastCue(content, options.skippedTrackerTagPairs ?? "");
+  const explicitUncastCue = hasExplicitUncastCue(content, options.skippedTrackerTagPairs ?? "", options.speechMarkings ?? "");
   const alternativeSpeakers = plan.state.speakers.filter((speaker) => speaker.id !== options.cardSpeakerId).map((speaker) => ({ id: speaker.id, name: speaker.name }));
-  const namedAlternative = alternativeSpeakers.length > 0 && hasNamedSpeakerSubject(content, alternativeSpeakers, options.skippedTrackerTagPairs ?? "");
+  const namedAlternative = alternativeSpeakers.length > 0 && hasNamedSpeakerSubject(content, alternativeSpeakers, options.skippedTrackerTagPairs ?? "", options.speechMarkings ?? "");
   const speechEvaluations = new Map(plan.state.speeches.map((speech) => [
     speech.id,
     evaluateSpeakerDecisionAnswer(answers[`speech_${speech.id}`], plan.optionSpeakerIds)
@@ -6873,7 +6892,8 @@ function resolveSpeakerDecisionSegments(content, plan, answers, speakers, option
     speakers,
     options.skippedTrackerTagPairs ?? "",
     null,
-    true
+    true,
+    options.speechMarkings ?? ""
   ).map((segment) => {
     if (!segment.debugPath?.some((step) => step.startsWith("segment-type:speech"))) {
       return options.includeDebug ? segment : { text: segment.text, speakerId: segment.speakerId };
@@ -7010,8 +7030,8 @@ function discourseSpeechDebug(input) {
   }
   return lines;
 }
-function parseRosterVoiceSegmentsInternal(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", quoteSpeakerOverrides, historicalSpeakerId = null, preserveLocalOnNullOverride = false, lowConfidenceQuoteIndexes, includeDebug = false) {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs);
+function parseRosterVoiceSegmentsInternal(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", quoteSpeakerOverrides, historicalSpeakerId = null, preserveLocalOnNullOverride = false, lowConfidenceQuoteIndexes, includeDebug = false, speechMarkings = "") {
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   const result = [];
   const quotes = playbackQuotes(playbackContent);
   const paragraphs = playbackParagraphs(playbackContent);
@@ -7133,7 +7153,7 @@ function parseRosterVoiceSegmentsInternal(content, defaultSpeakerId, speakers, s
   });
   return result;
 }
-function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", historicalSpeakerId = null, includeDebug = false) {
+function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", historicalSpeakerId = null, includeDebug = false, speechMarkings = "") {
   return parseRosterVoiceSegmentsInternal(
     content,
     defaultSpeakerId,
@@ -7143,7 +7163,8 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
     historicalSpeakerId,
     false,
     void 0,
-    includeDebug
+    includeDebug,
+    speechMarkings
   );
 }
 function applyConfigToMetadata(metadata, config) {
@@ -8012,13 +8033,14 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
       userAliases.join(" / ") || "User"
     );
     const skippedTrackerTags = payload.skippedTrackerTags.slice(0, 4e3);
+    const speechMarkings = typeof payload.speechMarkings === "string" ? payload.speechMarkings.slice(0, 4e3) : "";
     const reduction = readReductionComponents(payload.reduction);
     const assistantIds = messages.filter((item) => !item.is_user).map((item) => item.id);
     const anchor = message.is_user ? messages.slice(0, messageIndex).filter((item) => !item.is_user).at(-1)?.id ?? "" : message.id;
     const lifetime = Number.isFinite(payload.ghostVoiceLifetime) ? Math.min(1e3, Math.max(1, Math.round(payload.ghostVoiceLifetime))) : 10;
     const speakerLookback = Number.isFinite(payload.speakerLookback) ? Math.min(MAX_SPEAKER_LOOKBACK, Math.max(1, Math.round(payload.speakerLookback))) : DEFAULT_SPEAKER_LOOKBACK;
     const activeGhostsForReview = activeGhostVoices(readGhostVoices(chat.metadata?.chat_voice_ghost_cast), assistantIds, anchor, lifetime);
-    const relationshipContext = relationshipReviewContext(messages, message.id, activeGhostsForReview, skippedTrackerTags, speakerLookback);
+    const relationshipContext = relationshipReviewContext(messages, message.id, activeGhostsForReview, skippedTrackerTags, speakerLookback, speechMarkings);
     const continuitySpeakerId = null;
     for (const ghost of activeGhostsForReview) {
       if (!ghost.speakerId.startsWith("unconfigured:")) continue;
@@ -8031,12 +8053,14 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
     const speakers = addUnconfiguredDialogueSpeakers(
       message.content ?? "",
       configuredSpeakers,
-      skippedTrackerTags
+      skippedTrackerTags,
+      speechMarkings
     );
     const namedSpeakerSubject = hasNamedSpeakerSubject(
       message.content ?? "",
       speakers,
-      skippedTrackerTags
+      skippedTrackerTags,
+      speechMarkings
     );
     const messageCardId = !message.is_user ? defaultMessageSpeakerId(message, cards, cards.map((card) => card.id)) : null;
     const messageCard = messageCardId ? cards.find((card) => card.id === messageCardId) : void 0;
@@ -8049,7 +8073,8 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
       speakers,
       skippedTrackerTags,
       historicalSpeakerId,
-      true
+      true,
+      speechMarkings
     ), payload.debug);
     const hasDecisionCapability = (spindle.host.capabilities["decisions-v1"] ?? 0) >= 1;
     const tagStyle = payload.tagStyle === "gemini" || payload.tagStyle === "gemini38" || payload.tagStyle === "fish" ? payload.tagStyle : "off";
@@ -8058,7 +8083,8 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
       message.content ?? "",
       speakers,
       message.is_user,
-      skippedTrackerTags
+      skippedTrackerTags,
+      speechMarkings
     ) : null;
     let decisionFallbackReason = payload.mode === "off" ? "jev-disabled:local parser selected" : "jev-fallback:decisions-v1 capability unavailable";
     if (payload.mode !== "off" && hasDecisionCapability && structurePlan) {
@@ -8088,7 +8114,8 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
           historicalSpeakerId,
           relationshipReview: { version: "cross-message-run-23", context: relationshipContext, speakerLookback, strategy: payload.runReview !== false ? "run" : "scene", focusedOpeningFallback: payload.focusedOpeningFallback === true, bestAvailableSpeaker: payload.bestAvailableSpeaker !== false },
           reduction,
-          skippedTrackerTags
+          skippedTrackerTags,
+          speechMarkings
         }));
         const cached = config.parsedMessages[payload.messageId];
         if (!payload.debug && !payload.shadowEvaluation && cached?.contentHash === decisionCacheHash) {
@@ -8465,6 +8492,7 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
               historicalSpeakerId,
               evidenceOnly: true,
               skippedTrackerTagPairs: skippedTrackerTags,
+              speechMarkings,
               includeDebug: payload.debug,
               discourse: {
                 assessment: discourseAssessment,
@@ -8492,6 +8520,7 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
                     historicalSpeakerId,
                     evidenceOnly: true,
                     skippedTrackerTagPairs: skippedTrackerTags,
+                    speechMarkings,
                     includeDebug: payload.debug,
                     discourse: { assessment: discourseAssessment, answers: discourse.answers, status: discourse.status }
                   });
@@ -8523,7 +8552,7 @@ function queueSpeakerParse(payload, userId, frontendSessionId) {
           const latestMessages = await spindle.chat.getMessages(payload.chatId);
           const latestChat = await spindle.chats.get(payload.chatId, userId);
           const latestMessage = latestMessages.find((item) => item.id === payload.messageId);
-          const latestContext = relationshipReviewContext(latestMessages, payload.messageId, activeGhostsForReview, skippedTrackerTags, speakerLookback);
+          const latestContext = relationshipReviewContext(latestMessages, payload.messageId, activeGhostsForReview, skippedTrackerTags, speakerLookback, speechMarkings);
           if (!latestMessage || !latestChat || hashMessageContent(latestMessage.content ?? "") !== hashMessageContent(message.content ?? "") || JSON.stringify(latestContext.previousMessages) !== JSON.stringify(relationshipContext.previousMessages) || hashMessageContent(JSON.stringify(latestChat.metadata ?? {})) !== hashMessageContent(JSON.stringify(chat.metadata ?? {}))) {
             sendSpeakerParse({ requestId: payload.requestId, chatId: payload.chatId, messageId: payload.messageId, error: "Message or cast changed during speaker review; regenerate audio to retry." }, userId, frontendSessionId);
             return;
@@ -9091,7 +9120,7 @@ spindle.onFrontendMessage(async (rawPayload, userId, frontendSessionId) => {
         const savedGhosts = readGhostVoices(chat.metadata?.chat_voice_ghost_cast);
         const lifetime = Number.isFinite(payload.lifetime) ? Math.min(1e3, Math.max(1, Math.round(payload.lifetime))) : 10;
         const eligibleGhosts = activeGhostVoices(savedGhosts, assistantIds, anchor, lifetime);
-        const matchingContext = relationshipReviewContext(messages, payload.messageId, eligibleGhosts, payload.skippedTrackerTags ?? "", payload.speakerLookback ?? DEFAULT_SPEAKER_LOOKBACK);
+        const matchingContext = relationshipReviewContext(messages, payload.messageId, eligibleGhosts, payload.skippedTrackerTags ?? "", payload.speakerLookback ?? DEFAULT_SPEAKER_LOOKBACK, typeof payload.speechMarkings === "string" ? payload.speechMarkings.slice(0, 4e3) : "");
         const safeGhostContext = matchingContext.ghosts;
         const ghosts = eligibleGhosts.flatMap((ghost) => {
           const safe = safeGhostContext.find((item) => item.id === ghost.id);

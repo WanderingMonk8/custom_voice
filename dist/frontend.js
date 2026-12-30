@@ -1537,8 +1537,8 @@ var INTRODUCTORY_PREPOSITIONAL_PHRASE_PATTERN = new RegExp(
 function unconfiguredSpeakerId(name) {
   return `unconfigured:${normalizeSpeakerName(name).toLowerCase()}`;
 }
-function addUnconfiguredDialogueSpeakers(content, speakers, skippedTrackerTagPairs = "") {
-  const preparedContent = preparePlaybackContent(content, skippedTrackerTagPairs);
+function addUnconfiguredDialogueSpeakers(content, speakers, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const preparedContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   const result = [...speakers];
   const knownAliases = new Set(result.flatMap((speaker) => speakerAliases(speaker.name).map((alias) => alias.toLowerCase())));
   const narrationForNames = narrativeOnly(preparedContent);
@@ -1845,8 +1845,27 @@ function stripSkippedTrackerBlocks(content, tagPairs) {
   }
   return result;
 }
-function preparePlaybackContent(content, skippedTrackerTagPairs = "") {
-  return stripPlaybackMarkup(stripSkippedTrackerBlocks(content, skippedTrackerTagPairs)).replace(/&quot;|&#34;|&#x22;/giu, '"').replace(/["“”]{2,}/gu, '"');
+function customSpeechMarkings(settings) {
+  const markers = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of settings.split(",")) {
+    const marker = entry.trim();
+    if (!marker || marker.length > 16 || /[<>\s]/u.test(marker) || seen.has(marker)) continue;
+    seen.add(marker);
+    markers.push(marker);
+    if (markers.length >= 32) break;
+  }
+  return markers.sort((left, right) => right.length - left.length);
+}
+function applyCustomSpeechMarkings(content, settings) {
+  const markers = customSpeechMarkings(settings);
+  if (!markers.length) return content;
+  const pattern = new RegExp(markers.map((marker) => escapedPattern(marker)).join("|"), "gu");
+  return content.replace(pattern, (marker) => `"${" ".repeat(marker.length - 1)}`);
+}
+function preparePlaybackContent(content, skippedTrackerTagPairs = "", speechMarkings = "") {
+  const visible = stripSkippedTrackerBlocks(content, skippedTrackerTagPairs);
+  return stripPlaybackMarkup(applyCustomSpeechMarkings(visible, speechMarkings)).replace(/&quot;|&#34;|&#x22;/giu, '"').replace(/["“”]{2,}/gu, '"');
 }
 function cleanPlaybackText(value) {
   return decodePlaybackEntities(stripPlaybackMarkup(value)).replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ").replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -2423,11 +2442,11 @@ function applyFishScopedCue(text, cue) {
   }
   return `${before}<${tag}>${phrase}</${tag}>${text.slice(start + phrase.length)}`;
 }
-function restoreFishScopedCues(plan, content, skippedTags) {
+function restoreFishScopedCues(plan, content, skippedTags, speechMarkings = "") {
   const visible = stripSkippedTrackerBlocks(content, skippedTags);
   const pattern = /<(whisper|emphasis|soft|fast|slow|stress|forceful)>([^<>]+)<\/\1>/giu;
   for (const match of visible.matchAll(pattern)) {
-    const phrase = preparePlaybackContent(match[2], "").trim();
+    const phrase = preparePlaybackContent(match[2], "", speechMarkings).trim();
     if (!phrase) continue;
     const indexes = plan.flatMap((item, index2) => item.text.includes(phrase) ? [index2] : []);
     if (indexes.length !== 1) continue;
@@ -2690,8 +2709,8 @@ var NARRATIVE_SPEECH_VERB_PATTERN = new RegExp(
   `\\b(?:${SPEECH_VERBS}|blurt(?:s|ed)|laugh(?:s|ed)|mutter(?:s|ed)|hiss(?:es|ed)|snap(?:s|ped))\\b`,
   "iu"
 );
-function parseRosterVoiceSegmentsInternal(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", quoteSpeakerOverrides, historicalSpeakerId = null, preserveLocalOnNullOverride = false, lowConfidenceQuoteIndexes, includeDebug = false) {
-  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs);
+function parseRosterVoiceSegmentsInternal(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", quoteSpeakerOverrides, historicalSpeakerId = null, preserveLocalOnNullOverride = false, lowConfidenceQuoteIndexes, includeDebug = false, speechMarkings = "") {
+  const playbackContent = preparePlaybackContent(content, skippedTrackerTagPairs, speechMarkings);
   const result = [];
   const quotes = playbackQuotes(playbackContent);
   const paragraphs = playbackParagraphs(playbackContent);
@@ -2813,7 +2832,7 @@ function parseRosterVoiceSegmentsInternal(content, defaultSpeakerId, speakers, s
   });
   return result;
 }
-function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", historicalSpeakerId = null, includeDebug = false) {
+function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTrackerTagPairs = "", historicalSpeakerId = null, includeDebug = false, speechMarkings = "") {
   return parseRosterVoiceSegmentsInternal(
     content,
     defaultSpeakerId,
@@ -2823,7 +2842,8 @@ function parseRosterVoiceSegments(content, defaultSpeakerId, speakers, skippedTr
     historicalSpeakerId,
     false,
     void 0,
-    includeDebug
+    includeDebug,
+    speechMarkings
   );
 }
 
@@ -138544,7 +138564,7 @@ function explicitSpeakerTagRules(settings) {
   }
   return rules;
 }
-function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers) {
+function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers, speechMarkings = "") {
   const rules = explicitSpeakerTagRules(settings);
   if (!rules.some((rule) => rule.tag === "lumia_ooc")) rules.push({ tag: "lumia_ooc", attribute: "name" });
   const raw = stripSkippedTrackerBlocks(content, skipped);
@@ -138557,8 +138577,8 @@ function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers
       const name = named?.[2]?.trim();
       if (!name && tag !== "lumia_ooc" || name && (name.length > 64 || /[<>]/u.test(name)) || !match[2].trim()) continue;
       const bodyStart = match.index + match[0].indexOf(">") + 1;
-      const start = preparePlaybackContent(raw.slice(0, bodyStart)).length;
-      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length)).length;
+      const start = preparePlaybackContent(raw.slice(0, bodyStart), "", speechMarkings).length;
+      const end = preparePlaybackContent(raw.slice(0, bodyStart + match[2].length), "", speechMarkings).length;
       const matches = name ? speakers.filter((speaker) => speakerAliases(speaker.name).some((alias) => alias.toLocaleLowerCase() === name.toLocaleLowerCase())) : [];
       ranges.push({ start, end, id: !name ? LUMIA_OOC_SPEAKER_ID : matches.length === 1 ? matches[0].id : unconfiguredSpeakerId(name) });
     }
@@ -138566,7 +138586,7 @@ function applyExplicitSpeakerTags(content, skipped, settings, segments, speakers
   if (!ranges.length) return segments;
   ranges.sort((a, b) => a.start - b.start);
   if (ranges.some((range, index) => index > 0 && range.start < ranges[index - 1].end)) throw new Error("Overlapping explicit speaker tags cannot be safely assigned.");
-  const source = preparePlaybackContent(raw);
+  const source = preparePlaybackContent(raw, "", speechMarkings);
   const output = [];
   let cursor = 0;
   const mapped = /* @__PURE__ */ new Set();
@@ -139209,6 +139229,7 @@ async function loadPlaybackPreferences() {
     savedAudioLimit: DEFAULT_SAVED_AUDIO_LIMIT,
     skippedTrackerTags: "",
     explicitSpeakerTags: "",
+    customSpeechMarkings: "",
     pronunciationRules: "",
     speakerParsingMode: "ambiguous",
     ttsTagStyle: "off",
@@ -139263,6 +139284,7 @@ async function loadPlaybackPreferences() {
     savedAudioLimit: clampSavedAudioLimit(row.value?.chatVoiceSavedAudioLimit),
     skippedTrackerTags: typeof row.value?.chatVoiceSkippedTrackerTags === "string" ? row.value.chatVoiceSkippedTrackerTags.slice(0, 4e3) : "",
     explicitSpeakerTags: typeof row.value?.chatVoiceExplicitSpeakerTags === "string" ? row.value.chatVoiceExplicitSpeakerTags.slice(0, 4e3) : "",
+    customSpeechMarkings: typeof row.value?.chatVoiceCustomSpeechMarkings === "string" ? row.value.chatVoiceCustomSpeechMarkings.slice(0, 4e3) : "",
     pronunciationRules: typeof row.value?.chatVoicePronunciationRules === "string" ? row.value.chatVoicePronunciationRules.slice(0, 8e3) : "",
     speakerParsingMode,
     ttsTagStyle,
@@ -140016,6 +140038,7 @@ function setup(ctx) {
   scanRow.append(scanButton);
   const skippedTagsField = createCollapsibleField("Skipped text and tags (global)");
   const explicitSpeakerTagsField = createCollapsibleField("Explicit speaker tags (global)");
+  const customSpeechMarkingsField = createCollapsibleField("Custom speech markings (global)");
   const pronunciationField = createCollapsibleField("Pronunciation rules (global)");
   const speakerParsingField = createField("Jev speaker assignment (global)");
   const ttsTagField = createField("TTS vocal tags (global)");
@@ -140852,6 +140875,7 @@ function setup(ctx) {
     tagLlmModelField.field,
     skippedTagsField.field,
     explicitSpeakerTagsField.field,
+    customSpeechMarkingsField.field,
     pronunciationField.field
   );
   castSection.body.append(
@@ -141129,6 +141153,9 @@ function setup(ctx) {
   let savingSkippedTrackerTags = false;
   let skippedTrackerTagsSaveTimer = null;
   let explicitSpeakerTags = "";
+  let customSpeechMarkings2 = "";
+  let customSpeechMarkingsDirty = false;
+  let customSpeechMarkingsSaveTimer = null;
   let pronunciationRules = "";
   let pronunciationDirty = false;
   let pronunciationSaveTimer = null;
@@ -142437,6 +142464,34 @@ function setup(ctx) {
       setStatus(error instanceof Error ? error.message : "Could not save explicit speaker tags.", "error");
     }
   }
+  const customSpeechMarkingsInput = ctx.components.mountTextArea(customSpeechMarkingsField.slot, {
+    value: "",
+    placeholder: "`",
+    rows: 2,
+    ariaLabel: "Custom speech markings, separated by commas",
+    onChange: () => {
+      customSpeechMarkings2 = customSpeechMarkingsInput.getValue().slice(0, 4e3);
+      customSpeechMarkingsDirty = true;
+      if (customSpeechMarkingsSaveTimer) clearTimeout(customSpeechMarkingsSaveTimer);
+      customSpeechMarkingsSaveTimer = setTimeout(() => {
+        customSpeechMarkingsSaveTimer = null;
+        void saveCustomSpeechMarkings(customSpeechMarkings2);
+      }, 500);
+    }
+  });
+  const customSpeechMarkingsHint = document.createElement("div");
+  customSpeechMarkingsHint.className = "chat-voice-hint";
+  customSpeechMarkingsHint.textContent = "Separate speech markings with commas. Text wrapped between matching markings is played as speech in the character\u2019s voice, without reading the markings aloud. For example, enter ` to treat `Hey you are finally here!` as speech. Standard quotation marks always work.";
+  customSpeechMarkingsField.slot.append(customSpeechMarkingsHint);
+  async function saveCustomSpeechMarkings(value) {
+    try {
+      await updateVoiceSettings((current) => ({ ...current, chatVoiceCustomSpeechMarkings: value }));
+      if (customSpeechMarkings2 === value) customSpeechMarkingsDirty = false;
+      setStatus("Custom speech markings saved.", "saved");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save custom speech markings.", "error");
+    }
+  }
   const pronunciationInput = ctx.components.mountTextArea(pronunciationField.slot, {
     value: "",
     placeholder: "Naruto : na-ROO-to\n(eBay) : ee-bay",
@@ -142781,6 +142836,7 @@ function setup(ctx) {
         tagLlmConnectionId: preferences.tagLlmConnectionId,
         tagLlmModel: preferences.tagLlmModel,
         skippedTrackerTags: preferences.skippedTrackerTags,
+        speechMarkings: preferences.customSpeechMarkings,
         ghostVoiceLifetime: preferences.ghostVoiceLifetime,
         speakerLookback: preferences.speakerLookback,
         debug: preferences.speakerAssignmentDebug,
@@ -142801,7 +142857,7 @@ function setup(ctx) {
       ctx.sendToBackend({ type: "chat_voice_auto_cast", requestId, chatId, voices, reserved, narratorMissing, userMissing, ghostLifetime: ghostVoiceLifetime });
     });
   }
-  function requestUncastVoiceMatches(chatId, messageId, message, sourceHash, groups, voices, reserved, lifetime, speakerLookback2, skippedTrackerTags2, reduction, cast) {
+  function requestUncastVoiceMatches(chatId, messageId, message, sourceHash, groups, voices, reserved, lifetime, speakerLookback2, skippedTrackerTags2, speechMarkings, reduction, cast) {
     const requestId = `uncast-${Date.now().toString(36)}-${++uncastRequestSequence}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -142809,7 +142865,7 @@ function setup(ctx) {
         reject(new Error("Uncast voice matching timed out."));
       }, 35e3);
       pendingUncastRequests.set(requestId, { resolve, reject, timer });
-      ctx.sendToBackend({ type: "chat_voice_match_uncast", requestId, chatId, messageId, message, sourceHash, groups, voices, reserved, lifetime, speakerLookback: speakerLookback2, skippedTrackerTags: skippedTrackerTags2, reduction, cast });
+      ctx.sendToBackend({ type: "chat_voice_match_uncast", requestId, chatId, messageId, message, sourceHash, groups, voices, reserved, lifetime, speakerLookback: speakerLookback2, skippedTrackerTags: skippedTrackerTags2, speechMarkings, reduction, cast });
     });
   }
   const pendingCommunityRequests = /* @__PURE__ */ new Map();
@@ -143574,6 +143630,7 @@ function setup(ctx) {
       const connectionVersionAtLoad = globalConnectionVersion;
       const preferences = await loadPlaybackPreferences();
       if (explicitSpeakerTagsDirty) preferences.explicitSpeakerTags = explicitSpeakerTags;
+      if (customSpeechMarkingsDirty) preferences.customSpeechMarkings = customSpeechMarkings2;
       if (pronunciationDirty) preferences.pronunciationRules = pronunciationRules;
       if (speedSettingsDirty) {
         preferences.globalSpeechSpeed = globalSpeechSpeed;
@@ -143622,7 +143679,7 @@ function setup(ctx) {
         setStatus("Choose a TTS connection before playing.", "error");
         return;
       }
-      const eventSourceText = preparePlaybackContent(message.content, preferences.skippedTrackerTags);
+      const eventSourceText = preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings);
       const soundPlanStarted = Date.now();
       const soundPlanProgress = [];
       const earlySoundPlan = (preferences.eventSounds || preferences.ambienceSounds) && eventSourceText.length <= 3e4 && eventSourceText.trim() ? soundLibraryRequest("chat_voice_sound_scene_plan", { message: eventSourceText, connectionId: preferences.tagLlmConnectionId, model: preferences.tagLlmModel, suggestMissing: preferences.suggestMissingSounds || preferences.autoSoundLookup }, (progress) => {
@@ -144047,7 +144104,8 @@ function setup(ctx) {
             message.is_user,
             message.is_user ? message.name : "User"
           ),
-          preferences.skippedTrackerTags
+          preferences.skippedTrackerTags,
+          preferences.customSpeechMarkings
         );
         const defaultSpeakerId = message.is_user ? USER_SPEAKER_ID : null;
         const aliases = speakerAliasIdLookup(playbackChat.characters);
@@ -144057,7 +144115,8 @@ function setup(ctx) {
           playbackSpeakers,
           preferences.skippedTrackerTags,
           null,
-          true
+          true,
+          preferences.customSpeechMarkings
         ), preferences.speakerAssignmentDebug);
         let review = { segments: localSegments, usedLlm: null, failed: false };
         if (preferences.speakerParsingMode !== "off" || preferences.ttsTagStyle !== "off") {
@@ -144078,7 +144137,7 @@ function setup(ctx) {
           review = { segments: localSegments, usedLlm: null, failed: true };
           setStatus("Historical speaker lookup unavailable; using the message-local parser.");
         }
-        const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers);
+        const reviewedSegments = applyExplicitSpeakerTags(message.content, preferences.skippedTrackerTags, preferences.explicitSpeakerTags, review.segments, playbackSpeakers, preferences.customSpeechMarkings);
         config.characterVoices[LUMIA_OOC_SPEAKER_ID] = config.lumiaOocVoice;
         updateSpeakerDebugLog(
           messageId,
@@ -144125,7 +144184,7 @@ function setup(ctx) {
         const uncastMatchPromise = preferences.autoVoiceCasting && uncastGroups.length ? requestUncastVoiceMatches(
           playbackChat.id,
           messageId,
-          preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+          preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings),
           hashMessageContent(message.content),
           uncastGroups,
           uncastVoices,
@@ -144133,6 +144192,7 @@ function setup(ctx) {
           preferences.ghostVoiceLifetime,
           preferences.speakerLookback,
           preferences.skippedTrackerTags,
+          preferences.customSpeechMarkings,
           preferences.reductionComponents,
           castSpeakers
         ).catch((error) => {
@@ -144272,7 +144332,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               `TTS tag placement chunk 1/${chunks.length} started with ${chunks[0].length} speeches.`
             );
             const firstPlacement = requestTagPlacements(
-              preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+              preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings),
               placementStyle,
               preferences.tagLlmConnectionId,
               preferences.tagLlmModel,
@@ -144310,7 +144370,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
               const chunkStarted = Date.now();
               try {
                 const placements = await requestTagPlacements(
-                  preparePlaybackContent(message.content, preferences.skippedTrackerTags),
+                  preparePlaybackContent(message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings),
                   placementStyle,
                   preferences.tagLlmConnectionId,
                   preferences.tagLlmModel,
@@ -144366,7 +144426,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
           }
         }
         if (preferences.ttsTagStyle === "fish3") {
-          restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags);
+          restoreFishScopedCues(plan, message.content, preferences.skippedTrackerTags, preferences.customSpeechMarkings);
         }
         if (plan.length === 0) throw new Error("This message has no playable narration or dialogue.");
         if (preferences.speakerAssignmentDebug) {
@@ -146538,6 +146598,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
         explicitSpeakerTags = preferences.explicitSpeakerTags;
         explicitSpeakerTagsInput.update({ value: explicitSpeakerTags });
       }
+      if (!customSpeechMarkingsDirty) {
+        customSpeechMarkings2 = preferences.customSpeechMarkings;
+        customSpeechMarkingsInput.update({ value: customSpeechMarkings2 });
+      }
       if (!pronunciationDirty) {
         pronunciationRules = preferences.pronunciationRules;
         pronunciationInput.update({ value: pronunciationRules });
@@ -147394,6 +147458,10 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
       clearTimeout(explicitSpeakerTagsSaveTimer);
       void saveExplicitSpeakerTags(explicitSpeakerTags);
     }
+    if (customSpeechMarkingsSaveTimer) {
+      clearTimeout(customSpeechMarkingsSaveTimer);
+      void saveCustomSpeechMarkings(customSpeechMarkings2);
+    }
     if (pronunciationSaveTimer) {
       clearTimeout(pronunciationSaveTimer);
       void savePronunciationRules(pronunciationRules);
@@ -147422,6 +147490,7 @@ TTS tag placement: style=${placementStyle}, mode=llm, speeches=${tagSources.size
     }
     skippedTrackerTagsInput.destroy();
     explicitSpeakerTagsInput.destroy();
+    customSpeechMarkingsInput.destroy();
     pronunciationInput.destroy();
     speakerParsingPicker.destroy();
     ttsTagPicker.destroy();

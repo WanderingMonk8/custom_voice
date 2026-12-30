@@ -539,6 +539,42 @@ test('large sound uploads are ordered, bounded and isolated by frontend session'
   assert.throws(() => uploads.begin('alice/session-a', MAX_FAVORITE_SOUND_BYTES + 1), /Invalid upload/)
 })
 
+test('parses custom speech markings as quoted dialogue', () => {
+  const speakers = [
+    { id: 'alice', name: 'Alice' },
+    { id: 'bob', name: 'Bob' },
+  ]
+  assert.equal(applyCustomSpeechMarkings('He said `Hi.`', '`'), 'He said "Hi."')
+  assert.deepEqual(
+    parseRosterVoiceSegments('Alice smiles. `Hey you are finally here!`', null, speakers, '', null, false, '`'),
+    [
+      { text: 'Alice smiles.', speakerId: null },
+      { text: 'Hey you are finally here!', speakerId: 'alice' },
+    ],
+  )
+  const plan = buildSpeakerDecisionPlan('Alice smiles. **Hey you are finally here!**', speakers, false, '', '**')
+  assert.deepEqual(plan.state.speeches.map(speech => speech.text), ['Hey you are finally here!'])
+  const multi = parseRosterVoiceSegments(
+    'Alice says, "One." Bob says, `Two.` Alice says, **Three.**',
+    null,
+    speakers,
+    '',
+    null,
+    false,
+    '**, `',
+  )
+  assert.deepEqual(multi.filter(segment => segment.speakerId !== null).map(segment => [segment.text, segment.speakerId]), [
+    ['One.', 'alice'],
+    ['Two.', 'bob'],
+    ['Three.', 'alice'],
+  ])
+  // Markers inside skipped blocks are removed with the skipped content.
+  assert.deepEqual(
+    parseRosterVoiceSegments('<notes>`Ignore.`</notes> `Keep.`', null, [{ id: 'alice', name: 'Alice' }], 'notes', null, false, '`'),
+    [{ text: 'Keep.', speakerId: null }],
+  )
+})
+
 test('sound library accepts an ambience file larger than the old 24 MiB limit', async () => {
   const storage = new FakeSoundStorage()
   const audio = new Uint8Array(24 * 1024 * 1024 + 12)
@@ -1282,6 +1318,7 @@ test('sound preparation never waits for a late asset or replays an elapsed bound
   assert.deepEqual(preparation.take(3), [])
 })
 import {
+  applyCustomSpeechMarkings,
   adaptiveGenerationConcurrency,
   addScannedFirstNameAliases,
   addUnconfiguredDialogueSpeakers,
